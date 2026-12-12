@@ -33,7 +33,7 @@ logger = logging.getLogger(__name__)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_SETTINGS_PATH = ROOT_DIR / "config" / "settings.json"
-RECENT_1D_BARS = 1250
+RECENT_1D_BARS = 400
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -137,7 +137,7 @@ def _analyze_one_item(
     result["change_pct"] = _compute_change_pct(data_by_tf.get("1d"))
     result["_raw_factors"] = compute_raw_factors(data_by_tf.get("1d"))
 
-    # Replace 250-bar window bars with full history for 1w/1h and recent 1250 bars for 1d
+    # Replace 250-bar window bars with full history for 1w/1M/1h and recent 400 bars for 1d
     # (exporting older 1d bars to history_1d/<id>.json for lazy loading).
     lookback = int(settings.get("analysis", {}).get("lookback_bars", 250))
     tf_map = result.get("timeframes", {})
@@ -203,9 +203,33 @@ def _build_report_entry(item: dict[str, Any], ai_note: Any) -> dict[str, Any]:
     }
 
 
-def _compact_symbol_for_bundle(item: dict[str, Any]) -> dict[str, Any]:
-    """Compact one symbol payload for board bundle export (array bars + shared_vp)."""
+def _compact_vp(vp: Any) -> Any:
+    """Compress volume_profile bins from 5-key dicts into compact 3-tuples [price_low, price_high, pct]."""
+    if not isinstance(vp, dict):
+        return vp
+    vp_copy = dict(vp)
+    bins = vp_copy.get("bins")
+    if isinstance(bins, list) and bins and isinstance(bins[0], dict):
+        max_vol = max((float(b.get("volume", 0.0) or 0.0) for b in bins), default=0.0)
+        vp_copy["bins"] = [
+            [
+                round(float(b["price_low"]), 4),
+                round(float(b["price_high"]), 4),
+                round((float(b.get("volume", 0.0) or 0.0) / max_vol) if max_vol > 0 else 0.0, 4),
+            ]
+            for b in bins
+        ]
+    vp_copy["bins_format"] = "tuple3"
+    return vp_copy
+
+
+def _compact_symbol_for_bundle(item: dict[str, Any], keep_near_levels: bool = False) -> dict[str, Any]:
+    """Compact one symbol payload (array bars, tuple3 shared_vp, strip unused swings/clusters)."""
     compact = dict(item)
+    compact.pop("confluence_clusters", None)
+    if not keep_near_levels:
+        compact.pop("near_levels", None)
+
     tfs = item.get("timeframes")
     if not isinstance(tfs, dict):
         return compact
@@ -219,6 +243,7 @@ def _compact_symbol_for_bundle(item: dict[str, Any]) -> dict[str, Any]:
             compact_tfs[tf_key] = tf_res
             continue
         tf_copy = dict(tf_res)
+        tf_copy.pop("swings", None)
         bars = tf_copy.get("bars")
         if isinstance(bars, list) and bars and isinstance(bars[0], dict):
             tf_copy["bars"] = [
@@ -238,9 +263,12 @@ def _compact_symbol_for_bundle(item: dict[str, Any]) -> dict[str, Any]:
         compact_tfs[tf_key] = tf_copy
 
     if vp_list and all(vp == vp_list[0] for vp in vp_list[1:]):
-        compact["shared_vp"] = vp_list[0]
+        compact["shared_vp"] = _compact_vp(vp_list[0])
         for tf_key in vp_keys:
             compact_tfs[tf_key].pop("volume_profile", None)
+    else:
+        for tf_key in vp_keys:
+            compact_tfs[tf_key]["volume_profile"] = _compact_vp(compact_tfs[tf_key]["volume_profile"])
 
     compact["timeframes"] = compact_tfs
     return compact
@@ -580,7 +608,9 @@ def run_pipeline(
             item["ai_note"] = ai_note
             item["generated_at"] = generated_at
 
-            _atomic_write_json(symbols_dir / f"{item_id}.json", item)
+            compact_single = _compact_symbol_for_bundle(item, keep_near_levels=True)
+            compact_single["format"] = "compact_v1"
+            _atomic_write_json(symbols_dir / f"{item_id}.json", compact_single)
             board_entries.append(_build_report_entry(item, ai_note))
             bundle_items[item_id] = _compact_symbol_for_bundle(item)
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 from collections import Counter
 from pathlib import Path
 
@@ -312,8 +313,24 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
     report_size = report_path.stat().st_size
     assert report_size < 250 * 1024, f"latest_report.json too large: {report_size} bytes (>= 250 KB)"
 
+    def _validate_compact_vp(vp: object, ctx: str) -> None:
+        assert isinstance(vp, dict), f"{ctx}: vp must be dict"
+        assert vp.get("bins_format") == "tuple3", f"{ctx}: bins_format != 'tuple3'"
+        bins = vp.get("bins")
+        assert isinstance(bins, list), f"{ctx}: bins must be list"
+        for idx, b in enumerate(bins):
+            assert isinstance(b, list) and len(b) == 3, f"{ctx}: bin[{idx}] not 3-tuple: {b!r}"
+            low, high, pct = b
+            for val in (low, high, pct):
+                assert isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val), (
+                    f"{ctx}: bin[{idx}] non-finite value {b!r}"
+                )
+            assert low <= high, f"{ctx}: bin[{idx}] low > high ({low} > {high})"
+            assert 0.0 <= pct <= 1.0, f"{ctx}: bin[{idx}] pct out of [0, 1]: {pct}"
+
     # 2. bundle_{etf,sector,index}.json compact_v1 validation
     expected_counts = {"etf": 120, "sector": 52, "index": 21}
+    bundle_1d_map: dict[str, dict] = {}
     for b_name, exp_cnt in expected_counts.items():
         bundle_path = data_dir / f"bundle_{b_name}.json"
         assert bundle_path.exists(), f"Missing {bundle_path}"
@@ -325,14 +342,22 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
         assert isinstance(syms_map, dict)
         assert bundle.get("count") == len(syms_map) == exp_cnt
         for sym_id, payload in syms_map.items():
+            assert "confluence_clusters" not in payload, f"{b_name}:{sym_id} still has confluence_clusters"
+            if payload.get("shared_vp") is not None:
+                _validate_compact_vp(payload["shared_vp"], f"{b_name}:{sym_id}.shared_vp")
             tfs = payload.get("timeframes", {})
             assert isinstance(tfs, dict) and len(tfs) >= 1, f"{b_name}:{sym_id} missing timeframes"
             for tf_name, tf_obj in tfs.items():
+                assert "swings" not in tf_obj, f"{b_name}:{sym_id}[{tf_name}] still has swings"
+                if tf_obj.get("volume_profile") is not None:
+                    _validate_compact_vp(tf_obj["volume_profile"], f"{b_name}:{sym_id}[{tf_name}].volume_profile")
                 bars = tf_obj.get("bars", [])
                 if bars:
-                    assert isinstance(bars[0], list) and len(bars[0]) >= 5, (
-                        f"{b_name}:{sym_id}[{tf_name}] bars not compact_v1 array tuples"
+                    assert isinstance(bars[0], list) and len(bars[0]) == 6, (
+                        f"{b_name}:{sym_id}[{tf_name}] bars not compact_v1 6-tuple"
                     )
+            if "1d" in tfs:
+                bundle_1d_map[sym_id] = tfs["1d"]
 
     # 3. etf_extra_index.json: 0 money-market funds and 0 overlap with 120 in-pool ETFs
     extra_index_path = data_dir / "etf_extra_index.json"
@@ -370,6 +395,9 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
         with h_path.open("r", encoding="utf-8") as f:
             hist_bars = json.load(f)
         assert isinstance(hist_bars, list) and len(hist_bars) > 0, f"Empty history file {h_path.name}"
+        assert isinstance(hist_bars[0], list) and len(hist_bars[0]) == 6, (
+            f"{h_path.name}: history_1d bars not 6-tuple"
+        )
         hist_dates = [str(row[0]) for row in hist_bars]
         assert all(a < b for a, b in zip(hist_dates, hist_dates[1:])), (
             f"{h_path.name}: history_1d dates not strictly increasing"
@@ -381,11 +409,30 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
         if main_path.exists():
             with main_path.open("r", encoding="utf-8") as f:
                 main_data = json.load(f)
-            d1_bars = main_data.get("timeframes", {}).get("1d", {}).get("bars", [])
-            assert len(d1_bars) > 0, f"{main_path.name}: missing 1d bars"
-            first_main_date = str(d1_bars[0][0] if isinstance(d1_bars[0], list) else d1_bars[0]["time"])
-            assert hist_dates[-1] < first_main_date, (
-                f"{h_path.name}: history_1d last={hist_dates[-1]} >= main first={first_main_date}"
+            d1_obj = main_data.get("timeframes", {}).get("1d", {})
+            d1_bars = d1_obj.get("bars", [])
+            assert len(d1_bars) == 400, f"{main_path.name}: expected 400 recent 1d bars, got {len(d1_bars)}"
+            assert d1_obj.get("has_older_1d") is True, f"{main_path.name}: missing has_older_1d=True"
+            assert len(hist_bars) + len(d1_bars) == d1_obj.get("total_1d_bars"), (
+                f"{main_path.name}: history({len(hist_bars)}) + main({len(d1_bars)}) != total_1d_bars({d1_obj.get('total_1d_bars')})"
+            )
+            main_dates = [str(row[0] if isinstance(row, list) else row["time"]) for row in d1_bars]
+            combined_dates = hist_dates + main_dates
+            assert all(a < b for a, b in zip(combined_dates, combined_dates[1:])), (
+                f"{h_path.name}: concatenated history_1d + main 400 bars not strictly increasing"
+            )
+
+        sym_id = h_path.stem
+        if sym_id in bundle_1d_map:
+            b_d1 = bundle_1d_map[sym_id]
+            b_bars = b_d1.get("bars", [])
+            assert len(b_bars) == 400, f"bundle:{sym_id}: expected 400 recent 1d bars, got {len(b_bars)}"
+            assert len(hist_bars) + len(b_bars) == b_d1.get("total_1d_bars"), (
+                f"bundle:{sym_id}: history + bundle 1d != total_1d_bars"
+            )
+            b_dates = [str(row[0]) for row in b_bars]
+            assert hist_dates[-1] < b_dates[0], (
+                f"bundle:{sym_id}: history_1d last={hist_dates[-1]} >= bundle first={b_dates[0]}"
             )
 
 

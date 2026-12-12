@@ -74,6 +74,9 @@ AUDIT_INIT_SCRIPT = """
                       if (prim && '_zigzags' in prim) {
                         window.__auditTpPrim = prim;
                       }
+                      if (prim && '_binsRaw' in prim) {
+                        window.__auditVpPrim = prim;
+                      }
                       return origAttach(prim);
                     };
                   }
@@ -470,6 +473,82 @@ JS_FOCUSED_PATTERN_IDS = """
 """
 
 
+def verify_volume_profile(page: Page) -> dict[str, Any]:
+    """Verify shared_vp tuple3 unpacked into _binsRaw and rendered to canvas + hit registry."""
+    return page.evaluate(
+        """() => {
+            const vp = window.__auditVpPrim;
+            if (!vp) return { ok: false, reason: 'missing __auditVpPrim' };
+            const raw = Array.isArray(vp._binsRaw) ? vp._binsRaw : [];
+            const rd = vp._renderData || {};
+            const rendered = Array.isArray(rd.bins) ? rd.bins : [];
+            const reg = window.PAHitRegistry;
+            const hitEntries = reg && reg._sources ? (reg._sources.get('vp') || []).length : 0;
+            const validRaw = raw.every(b => Number.isFinite(b.pLow) && Number.isFinite(b.pHigh) && Number.isFinite(b.ratio));
+            return {
+                ok: raw.length > 0 && validRaw && rendered.length > 0 && hitEntries > 0,
+                raw_bins: raw.length,
+                rendered_bins: rendered.length,
+                hit_entries: hitEntries,
+                valid_raw: validRaw,
+            };
+        }"""
+    )
+
+
+def measure_board_switches(
+    page: Page,
+    board: str,
+    by_id: dict[str, dict],
+    count: int,
+    max_avg_ms: float,
+    net: list[str],
+) -> dict[str, Any]:
+    """Switch to `board` (1d), click `count` cached symbols, measure render latency & 0 symbols/*.json requests."""
+    switch_board(page, board)
+    switch_timeframe(page, "1d")
+    cur = page.locator(".etf-item.active").get_attribute("data-symbol")
+    dom_ids = [d["id"] for d in list_dom_items(page)]
+    picks = [i for i in dom_ids if i != cur][:count]
+    mark = len(net)
+    timings = []
+    for sym in picks:
+        code = str(by_id[sym].get("code") or sym)
+        r = page.evaluate(
+            """async ([sym, code]) => {
+                const el = document.querySelector(`.etf-item[data-symbol="${sym}"]`);
+                el.scrollIntoView({ block: 'nearest' });
+                await new Promise(r => requestAnimationFrame(() => r()));
+                const n0 = window.__auditSetDataCount || 0;
+                const t0 = performance.now();
+                el.click();
+                let ok = false;
+                for (let i = 0; i < 200; i++) {
+                    await new Promise(r => requestAnimationFrame(() => r()));
+                    if (document.getElementById('hdrCode').textContent === code && (window.__auditSetDataCount || 0) > n0) { ok = true; break; }
+                }
+                return { ms: performance.now() - t0, ok, bars: (window.__auditBars || []).length };
+            }""",
+            [sym, code],
+        )
+        timings.append({"symbol": sym, **r})
+        page.wait_for_timeout(120)
+    rx = re.compile(r"/data/symbols/[^/]+\.json")
+    sym_reqs = [u for u in net[mark:] if rx.search(u)]
+    avg_ms = sum(t["ms"] for t in timings) / max(1, len(timings))
+    return {
+        "board": board,
+        "count": len(timings),
+        "avg_ms": round(avg_ms, 2),
+        "max_ms": round(max(t["ms"] for t in timings), 2) if timings else 0.0,
+        "threshold_ms": max_avg_ms,
+        "symbols_requests": len(sym_reqs),
+        "all_rendered": all(t["ok"] for t in timings),
+        "passed": len(timings) == count and avg_ms < max_avg_ms and not sym_reqs and all(t["ok"] for t in timings),
+        "timings": [(t["symbol"], round(t["ms"], 1)) for t in timings],
+    }
+
+
 def hover_pattern_lines(page: Page) -> list[dict[str, Any]]:
     results = []
     park_mouse(page)
@@ -494,8 +573,13 @@ def hover_pattern_lines(page: Page) -> list[dict[str, Any]]:
 
 def run_audit() -> dict[str, Any]:
     report = load_json(DATA_DIR / "latest_report.json")
+    pool_index: list[dict] = report["boards"]["index"]
+    pool_sector: list[dict] = report["boards"]["sector"]
     pool_etf: list[dict] = report["boards"]["etf"]
+    index_by_id = {str(it["id"]): it for it in pool_index}
+    sector_by_id = {str(it["id"]): it for it in pool_sector}
     pool_by_id = {str(it["id"]): it for it in pool_etf}
+    total_unique_pool = len(set(index_by_id) | set(sector_by_id) | set(pool_by_id))
     extra_raw = load_json(DATA_DIR / "etf_extra_index.json")
     extras: list[dict] = extra_raw if isinstance(extra_raw, list) else extra_raw.get("items", [])
     extra_by_id = {str(it["id"]): it for it in extras}
@@ -551,21 +635,37 @@ def run_audit() -> dict[str, Any]:
             page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
             metrics["first_paint_list_s"] = round(time.perf_counter() - t_load0, 3)
 
-            # Wait for bundle_etf preload -> IndexedDB, and extra index meta
+            # Wait for all 3 boards (index, sector, etf) preload -> IndexedDB, extra index meta, and #cacheStatusPill hidden
             idb: dict[str, Any] = {}
-            deadline = time.time() + 60
+            pill_hidden = False
+            required_board_keys = {"board_loaded_index", "board_loaded_sector", "board_loaded_etf"}
+            deadline = time.time() + 90
             while time.time() < deadline:
                 idb = page.evaluate(JS_IDB_STATE)
-                keys = idb.get("metaKeys") or []
-                if (idb.get("symbols") or 0) >= len(pool_etf) and "board_loaded_etf" in keys and "etf_extra_index" in keys:
+                keys = set(idb.get("metaKeys") or [])
+                pill_hidden = page.locator("#cacheStatusPill").is_hidden()
+                if (
+                    (idb.get("symbols") or 0) >= total_unique_pool
+                    and required_board_keys.issubset(keys)
+                    and "etf_extra_index" in keys
+                    and pill_hidden
+                ):
                     break
-                page.wait_for_timeout(500)
+                page.wait_for_timeout(400)
             metrics["bundle_preload_s"] = round(time.perf_counter() - t_load0, 3)
             metrics["idb_after_preload"] = idb
-            if "board_loaded_etf" not in (idb.get("metaKeys") or []):
-                fail("Cache", f"bundle_etf not persisted to IndexedDB: {idb}")
-            metrics["bundle_etf_requests_first_load"] = len(net_since(0, r"/data/bundle_etf\.json"))
-            page.wait_for_timeout(1500)  # let in-memory warm finish
+            metrics["cache_pill_hidden_after_preload"] = pill_hidden
+            metrics["total_unique_pool"] = total_unique_pool
+            missing_keys = sorted(required_board_keys - set(idb.get("metaKeys") or []))
+            if missing_keys or (idb.get("symbols") or 0) < total_unique_pool or not pill_hidden:
+                fail(
+                    "Cache",
+                    f"3-board preload incomplete: missing={missing_keys}, symbols={idb.get('symbols')}/{total_unique_pool}, pill_hidden={pill_hidden}",
+                )
+            metrics["bundle_requests_first_load"] = {
+                b: len(net_since(0, rf"/data/bundle_{b}\.json")) for b in ("index", "sector", "etf")
+            }
+            page.wait_for_timeout(1000)  # let in-memory warm finish
 
             # ---------- 1. Timeframe switching ----------
             first_sym = page.locator(".etf-item.active").get_attribute("data-symbol")
@@ -671,45 +771,19 @@ def run_audit() -> dict[str, Any]:
                 page.locator('#sortBar .sort-btn[data-sort="score"]').click()
             metrics["sort"] = sort_res
 
-            # ---------- 5. Cached switching speed (10 ETFs, 0 symbols/*.json) ----------
-            switch_timeframe(page, "1d")
-            cur = page.locator(".etf-item.active").get_attribute("data-symbol")
-            dom_ids = [d["id"] for d in list_dom_items(page)]
-            ten = [i for i in dom_ids if i != cur][:10]
-            mark = len(net)
-            timings = []
-            for sym in ten:
-                code = str(pool_by_id[sym].get("code") or sym)
-                r = page.evaluate(
-                    """async ([sym, code]) => {
-                        const el = document.querySelector(`.etf-item[data-symbol="${sym}"]`);
-                        el.scrollIntoView({ block: 'nearest' });
-                        await new Promise(r => requestAnimationFrame(() => r()));
-                        const n0 = window.__auditSetDataCount || 0;
-                        const t0 = performance.now();
-                        el.click();
-                        let ok = false;
-                        for (let i = 0; i < 200; i++) {
-                            await new Promise(r => requestAnimationFrame(() => r()));
-                            if (document.getElementById('hdrCode').textContent === code && (window.__auditSetDataCount || 0) > n0) { ok = true; break; }
-                        }
-                        return { ms: performance.now() - t0, ok, bars: (window.__auditBars || []).length };
-                    }""",
-                    [sym, code],
-                )
-                timings.append({"symbol": sym, **r})
-                page.wait_for_timeout(120)
-            sym_reqs = net_since(mark, r"/data/symbols/[^/]+\.json")
-            avg_ms = sum(t["ms"] for t in timings) / max(1, len(timings))
+            # ---------- 5. Cached switching speed (ETF 10, Index 5 < 25ms, Sector 5 < 25ms, 0 symbols/*.json) ----------
+            etf_sw = measure_board_switches(page, "etf", pool_by_id, 10, 50.0, net)
+            idx_sw = measure_board_switches(page, "index", index_by_id, 5, 25.0, net)
+            sec_sw = measure_board_switches(page, "sector", sector_by_id, 5, 25.0, net)
+            switch_board(page, "etf")
             metrics["cache_switch"] = {
-                "avg_ms": round(avg_ms, 2),
-                "max_ms": round(max(t["ms"] for t in timings), 2),
-                "symbols_requests": len(sym_reqs),
-                "all_rendered": all(t["ok"] for t in timings),
-                "timings": [(t["symbol"], round(t["ms"], 1)) for t in timings],
+                "etf": etf_sw,
+                "index": idx_sw,
+                "sector": sec_sw,
             }
-            if avg_ms >= 50 or sym_reqs or not all(t["ok"] for t in timings):
-                fail("CacheSwitch", metrics["cache_switch"])
+            for sw in (etf_sw, idx_sw, sec_sw):
+                if not sw["passed"]:
+                    fail("CacheSwitch", sw)
 
             # ---------- 6. Extra-pool ETF search ----------
             clear_search(page)
@@ -784,7 +858,7 @@ def run_audit() -> dict[str, Any]:
             metrics["history_lazy"] = {"before": n0, "after": hres["n"], "expected_total": exp_total,
                                        "strict_asc": hres["asc"], "first": hres["first"], "last": hres["last"],
                                        "history_requests": len(h_reqs), "has_older_1d": main_1d.get("has_older_1d")}
-            if not h_reqs or hres["n"] != exp_total or not hres["asc"] or hres["n"] <= n0:
+            if not h_reqs or hres["n"] != exp_total or not hres["asc"] or hres["n"] <= n0 or n0 != 400 or exp_total != 8610:
                 fail("History", metrics["history_lazy"])
             set_viewport(page, "150")
             switch_board(page, "etf")
@@ -797,7 +871,7 @@ def run_audit() -> dict[str, Any]:
                 two_raf(page)
                 r = verify_1h_zigzag_alignment(page)
                 align[sym] = {k: r.get(k) for k in ("ok", "vertexCount", "max_dx", "max_price_err_pct", "by_tf", "bad_vertices", "reason")}
-                if not r.get("ok") or (r.get("max_dx") or 0) > 0.5:
+                if not r.get("ok") or (r.get("max_dx") or 0) > 0.0:
                     fail("1H Align", f"{sym}: {align[sym]}")
             metrics["zigzag_1h"] = align
             metrics["zigzag_1h_max_dx"] = max((a.get("max_dx") or 0) for a in align.values())
@@ -812,12 +886,17 @@ def run_audit() -> dict[str, Any]:
                 ("159866", "1h", "audit_v9_rounding_1h.png", "159866 日经ETF工银 1h 圆弧顶"),
             ]
             hover_all: dict[str, Any] = {}
+            vp_checks: dict[str, Any] = {}
             for sym, tf, fname, desc in shots:
                 select_symbol(page, sym)
                 switch_timeframe(page, tf)
                 park_mouse(page)
                 two_raf(page)
                 page.wait_for_timeout(500)
+                vp_st = verify_volume_profile(page)
+                vp_checks[f"{sym}@{tf}"] = vp_st
+                if not vp_st.get("ok"):
+                    fail("VP", f"{sym}@{tf}: {vp_st}")
                 screenshots.append({"file": take_shot(page, fname), "desc": desc})
                 hv = hover_pattern_lines(page)
                 hover_all[f"{sym}@{tf}"] = [
@@ -830,27 +909,39 @@ def run_audit() -> dict[str, Any]:
                         fail("Hover", f"{sym}@{tf} {h['cat']} {h['id']}: focusedPatternIds empty ({h.get('focusedIds')})")
                 if not hv:
                     fail("Hover", f"{sym}@{tf}: no hoverable pattern line found")
+            metrics["volume_profile"] = vp_checks
             metrics["hover_linkage"] = hover_all
 
-            # ---------- 10. Reload -> IndexedDB hit ----------
+            # ---------- 10. Reload -> SWR + IndexedDB hit across all 3 boards ----------
             mark = len(net)
+            t_reload0 = time.perf_counter()
             page.reload(wait_until="load", timeout=30000)
             page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
             page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
-            page.wait_for_timeout(3500)
+            reload_first_paint_s = round(time.perf_counter() - t_reload0, 3)
+            page.wait_for_timeout(1500)
+            reload_pill_hidden = page.locator("#cacheStatusPill").is_hidden()
             for sym in ["159309", "159131", "512170"]:
                 select_symbol(page, sym)
+            switch_board(page, "index")
+            for sym in [str(it["id"]) for it in pool_index[:2]]:
+                select_symbol(page, sym)
+            switch_board(page, "sector")
+            for sym in [str(it["id"]) for it in pool_sector[:2]]:
+                select_symbol(page, sym)
             reload_reqs = [u.split("?")[0].replace(BASE_URL, "") for u in net[mark:]]
-            bundle_reqs = net_since(mark, r"/data/bundle_etf\.json")
+            bundle_reqs = net_since(mark, r"/data/bundle_(?:index|sector|etf)\.json")
             sym_reqs = net_since(mark, r"/data/symbols/[^/]+\.json")
             extra_idx_reqs = net_since(mark, r"/data/etf_extra_index\.json")
             metrics["reload_idb"] = {
-                "bundle_etf_requests": len(bundle_reqs),
+                "reload_first_paint_s": reload_first_paint_s,
+                "cache_pill_hidden": reload_pill_hidden,
+                "bundle_requests": len(bundle_reqs),
                 "symbols_requests": len(sym_reqs),
                 "etf_extra_index_requests": len(extra_idx_reqs),
                 "data_requests": sorted({u for u in reload_reqs if u.startswith("/data/")}),
             }
-            if bundle_reqs or sym_reqs:
+            if bundle_reqs or sym_reqs or not reload_pill_hidden:
                 fail("ReloadIDB", metrics["reload_idb"])
 
             browser.close()

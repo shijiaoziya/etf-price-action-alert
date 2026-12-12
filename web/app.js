@@ -124,21 +124,30 @@
       try {
         const db = await open();
         if (!db) return false;
-        return await new Promise((resolve) => {
-          try {
-            const tx = db.transaction('symbols', 'readwrite');
-            const store = tx.objectStore('symbols');
-            for (const entry of entries) {
-              const id = Array.isArray(entry) ? entry[0] : entry && entry.id;
-              const raw = Array.isArray(entry) ? entry[1] : entry && entry.raw;
-              if (id && raw) store.put(raw, id);
+        const CHUNK_SIZE = 10;
+        for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
+          const chunk = entries.slice(i, i + CHUNK_SIZE);
+          const ok = await new Promise((resolve) => {
+            try {
+              const tx = db.transaction('symbols', 'readwrite');
+              const store = tx.objectStore('symbols');
+              for (const entry of chunk) {
+                const id = Array.isArray(entry) ? entry[0] : entry && entry.id;
+                const raw = Array.isArray(entry) ? entry[1] : entry && entry.raw;
+                if (id && raw) store.put(raw, id);
+              }
+              tx.oncomplete = () => resolve(true);
+              tx.onerror = () => resolve(false);
+            } catch (_) {
+              resolve(false);
             }
-            tx.oncomplete = () => resolve(true);
-            tx.onerror = () => resolve(false);
-          } catch (_) {
-            resolve(false);
+          });
+          if (!ok) return false;
+          if (i + CHUNK_SIZE < entries.length) {
+            await new Promise((resolve) => setTimeout(resolve, 0));
           }
-        });
+        }
+        return true;
       } catch (_) {
         return false;
       }
@@ -278,6 +287,27 @@
     };
   })();
 
+  function normalizeVpObj(vp) {
+    if (!vp || typeof vp !== 'object') return vp;
+    if (vp.bins_format === 'tuple3' && Array.isArray(vp.bins)) {
+      vp.bins = vp.bins.map((b) => {
+        if (!Array.isArray(b)) return b;
+        const low = Number(b[0]);
+        const high = Number(b[1]);
+        const pct = Number(b[2] !== undefined ? b[2] : 0);
+        return {
+          price_low: low,
+          price_high: high,
+          price_mid: (low + high) / 2,
+          pct,
+          volume: pct,
+        };
+      });
+      delete vp.bins_format;
+    }
+    return vp;
+  }
+
   function unpackSymbolDetail(raw) {
     if (!raw || typeof raw !== 'object') return raw;
     if (raw._unpacked) return raw;
@@ -289,11 +319,24 @@
     }
 
     const sharedVp = raw.shared_vp;
+    if (sharedVp && typeof sharedVp === 'object') {
+      if (Array.isArray(sharedVp.bins)) {
+        normalizeVpObj(sharedVp);
+      } else {
+        for (const v of Object.values(sharedVp)) {
+          normalizeVpObj(v);
+        }
+      }
+    }
+
     for (const [tfKey, tfData] of Object.entries(tfs)) {
       if (!tfData || typeof tfData !== 'object') continue;
       if (sharedVp && !tfData.volume_profile) {
         tfData.volume_profile = sharedVp[tfKey] !== undefined ? sharedVp[tfKey] : sharedVp;
       }
+      if (tfData.vp) normalizeVpObj(tfData.vp);
+      if (tfData.volume_profile) normalizeVpObj(tfData.volume_profile);
+      if (!tfData.vp && tfData.volume_profile) tfData.vp = tfData.volume_profile;
       const rawBars = tfData.bars;
       if (!Array.isArray(rawBars)) continue;
 
@@ -364,10 +407,14 @@
     items: [],
     filteredItems: [],
     selectedSymbol: null,
+    rawDetailCache: new Map(),
     symbolDetailCache: new Map(),
     cacheVersion: '',
     loadedBoards: new Set(),
     preloadingBoards: new Set(),
+    preloadQueue: [],
+    preloadRunning: false,
+    activePreloadBoard: null,
     extraEtfs: [],
     extraEtfMap: new Map(),
     extraEtfsLoaded: false,
@@ -430,6 +477,7 @@
     layersBar: document.getElementById('layersBar'),
     indicatorBtn: document.getElementById('indicatorBtn'),
     indicatorMenu: document.getElementById('indicatorMenu'),
+    cacheStatusPill: document.getElementById('cacheStatusPill'),
     refreshBtn: document.getElementById('refreshBtn'),
     refreshBtnText: document.getElementById('refreshBtnText'),
     boardTabs: document.getElementById('boardTabs'),
@@ -862,6 +910,54 @@
     return Number.isFinite(num) ? num : null;
   }
 
+  const BOARD_PRELOAD_ORDER = ['index', 'sector', 'etf'];
+  const CACHE_PILL_LABELS = {
+    index: '缓存指数…',
+    sector: '缓存行业…',
+    etf: '缓存ETF…',
+  };
+
+  function updateCacheStatusPill() {
+    if (!els.cacheStatusPill) return;
+    const allDone = BOARD_PRELOAD_ORDER.every((b) => state.loadedBoards.has(b));
+    if (allDone || !state.activePreloadBoard) {
+      els.cacheStatusPill.classList.add('hidden');
+      els.cacheStatusPill.textContent = '';
+      return;
+    }
+    els.cacheStatusPill.textContent = CACHE_PILL_LABELS[state.activePreloadBoard] || '缓存中…';
+    els.cacheStatusPill.classList.remove('hidden');
+  }
+
+  function scheduleAllBoardsPreload(priorityBoard) {
+    const ordered = priorityBoard && BOARD_PRELOAD_ORDER.includes(priorityBoard)
+      ? [priorityBoard, ...BOARD_PRELOAD_ORDER.filter((b) => b !== priorityBoard)]
+      : [...BOARD_PRELOAD_ORDER];
+    state.preloadQueue = ordered.filter((b) => !state.loadedBoards.has(b));
+    updateCacheStatusPill();
+    if (!state.preloadRunning && state.preloadQueue.length > 0) {
+      runPreloadQueue();
+    }
+  }
+
+  async function runPreloadQueue() {
+    if (state.preloadRunning) return;
+    state.preloadRunning = true;
+    try {
+      while (state.preloadQueue.length > 0) {
+        const board = state.preloadQueue.shift();
+        if (!board || state.loadedBoards.has(board)) continue;
+        state.activePreloadBoard = board;
+        updateCacheStatusPill();
+        await preloadBoardBundle(board);
+      }
+    } finally {
+      state.activePreloadBoard = null;
+      state.preloadRunning = false;
+      updateCacheStatusPill();
+    }
+  }
+
   async function switchBoard(board) {
     if (!board || board === state.board) return;
     state.board = board;
@@ -883,7 +979,7 @@
     } else {
       state.selectedSymbol = null;
     }
-    preloadBoardBundle(board);
+    scheduleAllBoardsPreload(board);
   }
 
   async function preloadBoardBundle(board) {
@@ -892,38 +988,8 @@
     try {
       const diskLoaded = await DiskCache.hasBoardLoaded(board);
       if (diskLoaded) {
-        const boardItems = getBoardItems(state.report, board);
-        const idsToWarm = boardItems
-          .map((it) => getItemId(it))
-          .filter((id) => id && !state.symbolDetailCache.has(id));
-        const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 30));
-        let idx = 0;
-        const warmChunk = () => {
-          const end = Math.min(idx + 12, idsToWarm.length);
-          const batch = [];
-          for (; idx < end; idx++) {
-            const id = idsToWarm[idx];
-            batch.push(
-              DiskCache.getSymbol(id).then((raw) => {
-                if (raw && !state.symbolDetailCache.has(id)) {
-                  state.symbolDetailCache.set(id, unpackSymbolDetail(raw));
-                }
-              })
-            );
-          }
-          Promise.all(batch).then(() => {
-            if (idx < idsToWarm.length) {
-              idleFn(warmChunk);
-            } else {
-              state.loadedBoards.add(board);
-            }
-          });
-        };
-        if (idsToWarm.length > 0) {
-          idleFn(warmChunk);
-        } else {
-          state.loadedBoards.add(board);
-        }
+        state.loadedBoards.add(board);
+        updateCacheStatusPill();
         return;
       }
 
@@ -942,24 +1008,31 @@
       if (Array.isArray(rawContainer)) {
         for (const raw of rawContainer) {
           const id = raw && getItemId(raw);
-          if (id) entries.push([id, raw]);
+          if (id) {
+            entries.push([id, raw]);
+            if (!state.rawDetailCache.has(id)) {
+              state.rawDetailCache.set(id, raw);
+            }
+          }
         }
       } else {
         for (const [id, raw] of Object.entries(rawContainer)) {
           if (!id || !raw || typeof raw !== 'object') continue;
           entries.push([id, raw]);
-        }
-      }
-      if (entries.length > 0) {
-        await DiskCache.putSymbolsBatch(entries);
-        for (const [id, raw] of entries) {
-          if (!state.symbolDetailCache.has(id)) {
-            state.symbolDetailCache.set(id, unpackSymbolDetail(raw));
+          if (!state.rawDetailCache.has(id)) {
+            state.rawDetailCache.set(id, raw);
           }
         }
-        await DiskCache.markBoardLoaded(board);
       }
+
       state.loadedBoards.add(board);
+      updateCacheStatusPill();
+
+      if (entries.length > 0) {
+        DiskCache.putSymbolsBatch(entries).then((ok) => {
+          if (ok) DiskCache.markBoardLoaded(board);
+        });
+      }
     } catch (_) {
       // 网络/缓存异常静默降级为单标的按需拉取
     } finally {
@@ -1005,39 +1078,68 @@
     }
   }
 
+  function getReportVersion(data) {
+    if (!data || typeof data !== 'object') return '';
+    return `${data.trading_date || ''}|${data.generated_at || ''}`;
+  }
+
+  async function applyReportData(data, forceSymbolReload) {
+    state.report = data;
+    const cacheVersion = getReportVersion(data);
+    state.cacheVersion = cacheVersion;
+    await DiskCache.syncVersion(cacheVersion);
+    DiskCache.putMeta('latest_report', data);
+
+    state.items = getBoardItems(data, state.board);
+    applyFilters();
+
+    const hasSelected = state.selectedSymbol && (
+      state.items.some((it) => getItemId(it) === state.selectedSymbol) ||
+      state.extraEtfMap.has(state.selectedSymbol)
+    );
+    if ((!state.selectedSymbol || !hasSelected) && state.filteredItems.length > 0) {
+      await selectSymbol(getItemId(state.filteredItems[0]), forceSymbolReload);
+    } else if (state.selectedSymbol) {
+      await selectSymbol(state.selectedSymbol, forceSymbolReload);
+    }
+
+    scheduleAllBoardsPreload();
+    const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 200));
+    idleFn(() => loadExtraEtfsIndex());
+  }
+
   async function loadReport(bustCache) {
+    let renderedFromCache = false;
     try {
+      if (!bustCache) {
+        const cachedReport = await DiskCache.getMeta('latest_report');
+        if (cachedReport && typeof cachedReport === 'object') {
+          renderedFromCache = true;
+          await applyReportData(cachedReport, false);
+        }
+      }
+
       const resp = await fetch(`./data/latest_report.json?t=${Date.now()}`, { cache: 'no-store' });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
-      state.report = data;
-      const cacheVersion = `${data.trading_date || ''}|${data.generated_at || ''}`;
-      state.cacheVersion = cacheVersion;
-      if (bustCache) {
+      const netVersion = getReportVersion(data);
+
+      if (renderedFromCache && netVersion && netVersion === state.cacheVersion) {
+        return;
+      }
+
+      if (bustCache || renderedFromCache) {
+        state.rawDetailCache.clear();
         state.symbolDetailCache.clear();
         state.loadedBoards.clear();
         state.extraEtfsLoaded = false;
       }
-      await DiskCache.syncVersion(cacheVersion);
 
-      state.items = getBoardItems(data, state.board);
-      applyFilters();
-
-      const hasSelected = state.selectedSymbol && (
-        state.items.some((it) => getItemId(it) === state.selectedSymbol) ||
-        state.extraEtfMap.has(state.selectedSymbol)
-      );
-      if ((!state.selectedSymbol || !hasSelected) && state.filteredItems.length > 0) {
-        await selectSymbol(getItemId(state.filteredItems[0]));
-      } else if (state.selectedSymbol) {
-        await selectSymbol(state.selectedSymbol, bustCache);
-      }
-
-      preloadBoardBundle(state.board);
-      const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 200));
-      idleFn(() => loadExtraEtfsIndex());
+      await applyReportData(data, Boolean(bustCache || renderedFromCache));
     } catch (err) {
-      els.etfList.innerHTML = `<div class="empty-hint">加载失败: ${err.message}</div>`;
+      if (!renderedFromCache) {
+        els.etfList.innerHTML = `<div class="empty-hint">加载失败: ${err.message}</div>`;
+      }
     }
   }
 
@@ -1164,9 +1266,17 @@
     try {
       let detail = !forceReload ? state.symbolDetailCache.get(symbol) : null;
       if (!detail && !forceReload) {
+        const rawMem = state.rawDetailCache.get(symbol);
+        if (rawMem) {
+          detail = unpackSymbolDetail(rawMem);
+          state.symbolDetailCache.set(symbol, detail);
+        }
+      }
+      if (!detail && !forceReload) {
         const rawDisk = await DiskCache.getSymbol(symbol);
         if (seq !== state.selectSeq) return;
         if (rawDisk) {
+          state.rawDetailCache.set(symbol, rawDisk);
           detail = unpackSymbolDetail(rawDisk);
           state.symbolDetailCache.set(symbol, detail);
         }
@@ -1179,12 +1289,13 @@
         const url = isExtra
           ? `./data/symbols_extra/${symbol}.json?v=${ver}${forceReload ? `&t=${Date.now()}` : ''}`
           : `./data/symbols/${symbol}.json${forceReload ? `?t=${Date.now()}` : ''}`;
-        const resp = await fetch(url, { cache: forceReload ? 'no-store' : 'default' });
+        const resp = await fetch(url, { cache: forceReload ? 'no-store' : 'default', priority: 'high' });
         if (seq !== state.selectSeq) return;
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const rawNet = await resp.json();
         if (seq !== state.selectSeq) return;
         DiskCache.putSymbol(symbol, rawNet);
+        state.rawDetailCache.set(symbol, rawNet);
         detail = unpackSymbolDetail(rawNet);
         state.symbolDetailCache.set(symbol, detail);
       }
@@ -1802,6 +1913,7 @@
 
       try {
         if (isStaticHost) {
+          state.rawDetailCache.clear();
           state.symbolDetailCache.clear();
           await loadReport(true);
           showToast(staticHint, 4000);
@@ -1810,6 +1922,7 @@
 
         const resp = await fetch('./api/refresh', { method: 'POST' });
         if (resp.status === 404 || resp.status === 405) {
+          state.rawDetailCache.clear();
           state.symbolDetailCache.clear();
           await loadReport(true);
           showToast(staticHint, 4000);
@@ -1817,11 +1930,13 @@
         }
         const result = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(result.detail || result.message || `HTTP ${resp.status}`);
+        state.rawDetailCache.clear();
         state.symbolDetailCache.clear();
         await loadReport(true);
         showToast('已更新最新行情与关键位', 3000);
       } catch (_) {
         try {
+          state.rawDetailCache.clear();
           state.symbolDetailCache.clear();
           await loadReport(true);
           showToast(staticHint, 4000);
@@ -1834,6 +1949,10 @@
         els.refreshBtnText.textContent = '刷新';
       }
     });
+  }
+
+  if ('serviceWorker' in navigator && location.protocol !== 'file:') {
+    navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
   renderCategoryFilters();

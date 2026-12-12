@@ -431,19 +431,31 @@ def test_full_history_export_518880_json() -> None:
     import json
 
     sym_path = ROOT_DIR / "web" / "data" / "symbols" / "518880.json"
-    if not sym_path.exists():
-        pytest.skip("web/data/symbols/518880.json not yet generated")
+    assert sym_path.exists(), f"Missing {sym_path}"
 
     with sym_path.open("r", encoding="utf-8") as f:
         data = json.load(f)
 
     assert data["symbol"] == "518880"
-    assert isinstance(data.get("confluence_clusters"), list)
+    assert data.get("format") == "compact_v1"
+    assert "confluence_clusters" not in data
+    assert isinstance(data.get("near_levels"), list)
+
+    shared_vp = data.get("shared_vp")
+    assert isinstance(shared_vp, dict)
+    assert shared_vp.get("bins_format") == "tuple3"
+    assert len(shared_vp.get("bins", [])) > 0
+    for low, high, pct in shared_vp["bins"]:
+        assert np.isfinite(low) and np.isfinite(high) and np.isfinite(pct)
+        assert low <= high
+        assert 0.0 <= pct <= 1.0
 
     d1 = data["timeframes"]["1d"]
-    assert len(d1["bars"]) == 1250, f"Expected 1250 recent 1d bars, got {len(d1['bars'])}"
+    assert "swings" not in d1
+    assert len(d1["bars"]) == 400, f"Expected 400 recent 1d bars, got {len(d1['bars'])}"
+    assert isinstance(d1["bars"][0], list) and len(d1["bars"][0]) == 6
     assert d1.get("has_older_1d") is True
-    assert d1.get("total_1d_bars", 0) > 1250
+    assert d1.get("total_1d_bars", 0) > 400
     assert d1.get("calc_window_start_time") is not None
     assert isinstance(d1.get("calc_window_start_ts"), int)
 
@@ -453,7 +465,7 @@ def test_full_history_export_518880_json() -> None:
         hist_bars = json.load(f)
     assert len(hist_bars) + len(d1["bars"]) == d1["total_1d_bars"]
     assert hist_bars[0][0] <= "2020-01-10"
-    assert hist_bars[-1][0] < d1["bars"][0]["time"]
+    assert hist_bars[-1][0] < d1["bars"][0][0]
 
     zz = d1.get("zigzag", [])
     assert len(zz) >= 4
@@ -462,8 +474,10 @@ def test_full_history_export_518880_json() -> None:
         assert a["ts"] < b["ts"]
 
     w1 = data["timeframes"]["1w"]
+    assert "swings" not in w1
     assert len(w1["bars"]) > 250, f"Expected full 2020+ 1w history, got {len(w1['bars'])} bars"
-    assert w1["bars"][0]["time"] <= "2020-01-10"
+    assert isinstance(w1["bars"][0], list) and len(w1["bars"][0]) == 6
+    assert w1["bars"][0][0] <= "2020-01-10"
 
 
 def test_ma_full_history_computation_before_truncation() -> None:
@@ -1202,12 +1216,46 @@ def test_exported_symbols_pattern_lifecycle_and_tf_independence() -> None:
             return min(ts_vals), max(ts_vals)
         return int(p.get("start_ts", 0)), int(p.get("end_ts", 0))
 
+    def _check_compact_vp(vp: object, ctx: str) -> None:
+        assert isinstance(vp, dict), f"{ctx}: vp must be dict"
+        assert vp.get("bins_format") == "tuple3", f"{ctx}: bins_format != 'tuple3'"
+        bins = vp.get("bins")
+        assert isinstance(bins, list), f"{ctx}: bins must be list"
+        for idx, b in enumerate(bins):
+            assert isinstance(b, list) and len(b) == 3, f"{ctx}: bin[{idx}] not 3-tuple"
+            low, high, pct = b
+            assert (
+                isinstance(low, (int, float))
+                and not isinstance(low, bool)
+                and isinstance(high, (int, float))
+                and not isinstance(high, bool)
+                and isinstance(pct, (int, float))
+                and not isinstance(pct, bool)
+                and np.isfinite(low)
+                and np.isfinite(high)
+                and np.isfinite(pct)
+            ), f"{ctx}: bin[{idx}] invalid numeric values {b!r}"
+            assert low <= high, f"{ctx}: bin[{idx}] low > high"
+            assert 0.0 <= pct <= 1.0, f"{ctx}: bin[{idx}] pct out of [0, 1]: {pct}"
+
     multi_tf_active = 0
     for fpath in sym_files:
         with fpath.open("r", encoding="utf-8") as f:
             data = json.load(f)
+        assert data.get("format") == "compact_v1", f"{fpath.name}: format != compact_v1"
+        assert "confluence_clusters" not in data, f"{fpath.name}: still has confluence_clusters"
+        if data.get("shared_vp") is not None:
+            _check_compact_vp(data["shared_vp"], f"{fpath.name}.shared_vp")
         tfs_with_pats = 0
         for tf_name, tf_obj in data.get("timeframes", {}).items():
+            assert "swings" not in tf_obj, f"{fpath.name} [{tf_name}]: still has swings"
+            if tf_obj.get("volume_profile") is not None:
+                _check_compact_vp(tf_obj["volume_profile"], f"{fpath.name}[{tf_name}].volume_profile")
+            bars = tf_obj.get("bars", [])
+            if bars:
+                assert isinstance(bars[0], list) and len(bars[0]) == 6, (
+                    f"{fpath.name} [{tf_name}]: bars not compact_v1 6-tuple"
+                )
             pats = tf_obj.get("patterns", [])
             assert len(pats) <= 2, f"{fpath.name} [{tf_name}]: {len(pats)} patterns (> 2)"
             ongoing = [p for p in pats if p.get("status") == "ongoing"]
