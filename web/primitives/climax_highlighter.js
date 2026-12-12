@@ -1,9 +1,9 @@
 /**
  * climax_highlighter.js
- * Lightweight Charts v5 Canvas Primitive:
- * - Strictly 1d climax bars (>=3x MA20): gold highlight column + candle border + ratio badge
- * - Climax day closing price horizontal line + collision-free tag (>=20px spacing)
- * - Supports overlay onto 1h chart and focus/dim alpha control
+ * Lightweight Charts v5 Canvas Primitive (pure geometry, zero permanent text):
+ * - Strictly 1d climax bars (>=3x MA20): gold highlight column + candle border
+ * - Climax day closing price horizontal dashed line
+ * - Registers climax lines into PAHitRegistry for hover highlight & click popup
  */
 (function (global) {
   'use strict';
@@ -15,7 +15,11 @@
 
     draw(target) {
       const data = this._source._renderData;
-      if (!data) return;
+      const hitReg = global.PAHitRegistry;
+      if (!data) {
+        if (hitReg) hitReg.setEntries('climax', []);
+        return;
+      }
 
       target.useBitmapCoordinateSpace((scope) => {
         const ctx = scope.context;
@@ -23,9 +27,9 @@
         const vRatio = scope.verticalPixelRatio;
         const width = scope.bitmapSize.width;
         const height = scope.bitmapSize.height;
-        const logicalH = height / vRatio;
-        const reg = global.PALabelRegistry;
+        const logicalW = width / hRatio;
 
+        const hitEntries = [];
         ctx.save();
 
         // 1. Climax bar vertical highlight columns & candle borders (only on 1d native bars)
@@ -60,78 +64,40 @@
           ctx.stroke();
 
           ctx.strokeRect(cx - barW * 0.52, yBodyTop, barW * 1.04, bodyH);
-
-          const badgeTxt = `${Number(cb.ratio).toFixed(1)}x`;
-          const fontSize = Math.round(9.5 * vRatio);
-          ctx.font = `700 ${fontSize}px "Segoe UI", sans-serif`;
-          const tw = ctx.measureText(badgeTxt).width + 6 * hRatio;
-          const th = 13 * vRatio;
-          const bx = Math.max(2 * hRatio, Math.min(width - tw - 2 * hRatio, cx - tw / 2));
-          const by = Math.max(3 * vRatio, yHigh - th - 4 * vRatio);
-
-          ctx.fillStyle = 'rgba(255, 160, 0, 0.94)';
-          ctx.beginPath();
-          ctx.roundRect ? ctx.roundRect(bx, by, tw, th, 2.5 * vRatio) : ctx.rect(bx, by, tw, th);
-          ctx.fill();
-
-          ctx.fillStyle = '#131722';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(badgeTxt, bx + 3 * hRatio, by + th / 2);
           ctx.restore();
         }
 
-        // 2. Climax closing price horizontal key lines
+        // 2. Climax closing price horizontal key lines (pure geometry, zero text)
         for (const lv of data.lines) {
           const yPx = lv.y * vRatio;
           if (yPx < 0 || yPx > height) continue;
 
+          const startXLog = Math.max(0, lv.startX);
+          if (lv.level) {
+            hitEntries.push({
+              kind: 'hline',
+              y: lv.y,
+              x1: startXLog,
+              x2: logicalW,
+              level: lv.level,
+            });
+          }
+
           ctx.save();
           ctx.globalAlpha = lv.alpha;
-          ctx.strokeStyle = lv.isNear ? 'rgba(255, 202, 40, 0.96)' : 'rgba(255, 179, 0, 0.72)';
-          ctx.lineWidth = (lv.isFocused ? 2.8 : lv.isNear ? 1.8 : 1.3) * vRatio;
+          ctx.strokeStyle = lv.isNear || lv.isFocused ? 'rgba(255, 202, 40, 0.96)' : 'rgba(255, 179, 0, 0.78)';
+          ctx.lineWidth = (lv.isFocused ? Math.max(2.8, lv.lineWidth + 1.2) : lv.lineWidth) * vRatio;
           ctx.setLineDash([8 * hRatio, 3 * hRatio, 2 * hRatio, 3 * hRatio]);
           ctx.beginPath();
-          ctx.moveTo(Math.max(0, lv.startX * hRatio), yPx);
+          ctx.moveTo(startXLog * hRatio, yPx);
           ctx.lineTo(width, yPx);
           ctx.stroke();
           ctx.setLineDash([]);
-
-          if (lv.showTag) {
-            const labelY = reg ? reg.allocateY(lv.y, 14, logicalH - 14, 22, lv.isFocused) : lv.y;
-            if (labelY !== null) {
-              const fontSize = Math.round(10.5 * vRatio);
-              ctx.font = `700 ${fontSize}px "Segoe UI", "PingFang SC", sans-serif`;
-              const padX = 6 * hRatio;
-              const tagW = ctx.measureText(lv.tagText).width + padX * 2;
-              const tagH = 16 * vRatio;
-              const tagX = width - tagW - 18 * hRatio;
-              const cy = labelY * vRatio;
-
-              if (Math.abs(cy - yPx) > 2 * vRatio) {
-                ctx.strokeStyle = 'rgba(255, 193, 7, 0.85)';
-                ctx.lineWidth = 1 * vRatio;
-                ctx.setLineDash([2 * hRatio, 2 * hRatio]);
-                ctx.beginPath();
-                ctx.moveTo(tagX - 12 * hRatio, yPx);
-                ctx.lineTo(tagX, cy);
-                ctx.stroke();
-                ctx.setLineDash([]);
-              }
-
-              ctx.fillStyle = 'rgba(230, 145, 0, 0.94)';
-              ctx.beginPath();
-              ctx.roundRect ? ctx.roundRect(tagX, cy - tagH / 2, tagW, tagH, 3 * vRatio) : ctx.rect(tagX, cy - tagH / 2, tagW, tagH);
-              ctx.fill();
-
-              ctx.fillStyle = '#131722';
-              ctx.textBaseline = 'middle';
-              ctx.fillText(lv.tagText, tagX + padX, cy);
-            }
-          }
           ctx.restore();
         }
 
         ctx.restore();
+        if (hitReg) hitReg.setEntries('climax', hitEntries);
       });
     }
   }
@@ -163,8 +129,7 @@
       this._currentTf = '1d';
       this._opts = {
         showClimax: true,
-        onlyNear: false,
-        viewMode: 'focus',
+        farMode: 'dim',
         focusedIds: null,
       };
       this._renderData = null;
@@ -198,14 +163,15 @@
     updateAllViews() {
       if (!this._chart || !this._series || !this._opts.showClimax) {
         this._renderData = null;
+        if (global.PAHitRegistry) global.PAHitRegistry.setEntries('climax', []);
         return;
       }
 
       const timeScale = this._chart.timeScale();
       const chartWidth = timeScale.width ? timeScale.width() : 900;
       const reg = global.PALabelRegistry;
-      const viewMode = this._opts.viewMode || 'focus';
       const focusedIds = this._opts.focusedIds;
+      const hideFar = this._opts.farMode === 'hide';
 
       let barWidth = 6;
       if (this._allBars.length >= 2) {
@@ -217,7 +183,7 @@
       }
 
       const barsOut = [];
-      if (!this._opts.onlyNear && this._currentTf === '1d') {
+      if (this._currentTf === '1d') {
         const colAlpha = focusedIds && focusedIds.size > 0 ? 0.25 : 1.0;
         for (const cb of this._climaxBars) {
           const x = timeScale.timeToCoordinate(cb.time);
@@ -234,29 +200,27 @@
             yLow,
             yClose,
             alpha: colAlpha,
-            ratio: cb.volume_ratio || 3.0,
           });
         }
       }
 
       const linesOut = [];
       for (const lv of this._climaxLevels) {
-        if (this._opts.onlyNear && !lv.is_near_latest) continue;
+        if (hideFar && !lv.is_near_latest) continue;
         const y = this._series.priceToCoordinate(lv.price_ref);
         if (y === null) continue;
         const startX = reg ? reg.resolveTimeToX(timeScale, lv.start_ts || lv.bar_time, this._allBars, chartWidth) : 0;
         const isFocused = Boolean(focusedIds && focusedIds.has(lv.id));
-        const alpha = reg ? reg.computeAlpha(lv.id, Boolean(lv.is_near_latest), focusedIds, viewMode) : 1.0;
-        const showTag = isFocused || (viewMode === 'focus' ? Boolean(lv.is_near_latest) : viewMode === 'all');
-        const interSuffix = lv.is_near_latest && lv.interaction_label ? ` · ${lv.interaction_label}` : '';
+        const alpha = reg ? reg.computeAlpha(lv.id, Boolean(lv.is_near_latest), focusedIds) : 1.0;
+        const lineWidth = reg ? reg.tfLineWidth(lv.timeframe || '1d') : 1.5;
         linesOut.push({
+          level: lv,
           y,
           startX: startX !== null ? startX : 0,
           isNear: Boolean(lv.is_near_latest),
           isFocused,
           alpha,
-          showTag,
-          tagText: `[日] ${lv.label} ${Number(lv.price_ref).toFixed(3)}${interSuffix}`,
+          lineWidth,
         });
       }
 

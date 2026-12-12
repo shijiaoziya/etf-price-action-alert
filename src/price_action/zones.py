@@ -14,7 +14,7 @@ def detect_consolidation_zones(
     swing_highs: list[SwingPoint],
     swing_lows: list[SwingPoint],
     timeframe: str,
-    max_zones: int = 3,
+    max_zones: int = 2,
 ) -> list[dict]:
     """Identify horizontal consolidation zones (中枢结构) with high bar overlap and swing clustering."""
     n = len(df)
@@ -76,8 +76,8 @@ def detect_consolidation_zones(
             if upper_touches < 2 or lower_touches < 2:
                 continue
 
-            recency = 0.5 + 0.5 * (end / max(1, n - 1))
-            score = w * float(inside_close) * (1.0 + 0.1 * min(upper_touches + lower_touches + swing_in, 12)) * recency
+            recency = 0.4 + 0.8 * (end / max(1, n - 1))
+            score = w * (float(inside_close) ** 1.5) * (1.0 + 0.1 * min(upper_touches + lower_touches + swing_in, 12)) * recency
             candidates.append(
                 {
                     "start_idx": start,
@@ -104,10 +104,10 @@ def detect_consolidation_zones(
             t_union = max(cand["end_idx"], sel["end_idx"]) - min(cand["start_idx"], sel["start_idx"]) + 1
             p_inter = max(0.0, min(cand["price_high"], sel["price_high"]) - max(cand["price_low"], sel["price_low"]))
             p_union = max(cand["price_high"], sel["price_high"]) - min(cand["price_low"], sel["price_low"])
-            if p_union > 0 and (p_inter / p_union) > 0.50:
+            if p_union > 0 and (p_inter / p_union) > 0.35:
                 overlaps = True
                 break
-            if p_union > 0 and (p_inter / p_union) > 0.30 and (t_inter / max(1, t_union)) > 0.35:
+            if p_union > 0 and t_inter > 0 and (p_inter / p_union) > 0.15 and (t_inter / max(1, t_union)) > 0.25:
                 overlaps = True
                 break
         if not overlaps:

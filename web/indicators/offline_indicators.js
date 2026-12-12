@@ -1,8 +1,9 @@
 /**
  * offline_indicators.js
  * 100% offline technical indicator math & Lightweight Charts v5 multi-pane manager:
- * - Main pane overlays: MA(5/10/20/60/120), EMA(20/50/200), BOLL(20,2), VWAP, SuperTrend(10,3)
- * - Native sub-panes (synced timeScale): VOL + VOL MA20 (default on), MACD(12,26,9), RSI(14), KDJ(9,3,3), ATR(14)
+ * - Main pane overlays: MA(5/10/20/60/120), BOLL(20,2), VWAP, SuperTrend(10,3)
+ * - Embedded main-pane bottom 14% volume histogram (priceScaleId: 'vol')
+ * - Native sub-panes (created only on toggle): MACD(12,26,9), RSI(14), KDJ(9,3,3), ATR(14)
  * - Clean removal of series & empty panes on toggle off
  */
 (function (global) {
@@ -215,15 +216,13 @@
       this._bars = [];
       this._enabled = {
         ma: false,
-        ema: true,      // 默认开启 EMA20/50/200 辅助 Al Brooks 价格行为
         boll: false,
         vwap: false,
         supertrend: false,
-        vol: true,      // 默认开启成交量 + VOL MA20 副图
+        vol: true,      // 嵌入主图底部 14% 区域
         macd: false,
         rsi: false,
         kdj: false,
-        atr: false,
       };
       this._seriesMap = new Map(); // indicatorKey -> series[]
     }
@@ -279,7 +278,6 @@
       if (!bars || bars.length === 0) return;
 
       const closes = bars.map((b) => Number(b.close));
-      const vols = bars.map((b) => Number(b.volume || 0));
       const LWC = this._LWC;
 
       // --- Main Pane (paneIndex = 0) ---
@@ -304,27 +302,6 @@
           created.push(s);
         }
         this._seriesMap.set('ma', created);
-      }
-
-      if (this._enabled.ema) {
-        const specs = [
-          { p: 20, color: '#42a5f5', w: 2, title: 'EMA20' },
-          { p: 50, color: '#ffa726', w: 1, title: 'EMA50' },
-          { p: 200, color: '#ec407a', w: 1, title: 'EMA200' },
-        ];
-        const created = [];
-        for (const sp of specs) {
-          const s = this._chart.addSeries(LWC.LineSeries, {
-            color: sp.color,
-            lineWidth: sp.w,
-            priceLineVisible: false,
-            lastValueVisible: false,
-            title: sp.title,
-          }, 0);
-          s.setData(toSeriesData(bars, calcEMA(closes, sp.p)));
-          created.push(s);
-        }
-        this._seriesMap.set('ema', created);
       }
 
       if (this._enabled.boll) {
@@ -384,35 +361,38 @@
         this._seriesMap.set('supertrend', [s]);
       }
 
-      // --- Native Sub-Panes (paneIndex >= 1) ---
-      let nextPane = 1;
+      // Embedded Volume in bottom 14% of main pane (paneIndex = 0, priceScaleId = 'vol')
+      try {
+        this._chart.priceScale('right').applyOptions({
+          scaleMargins: { top: 0.05, bottom: this._enabled.vol ? 0.16 : 0.06 },
+        });
+      } catch (_) {}
 
       if (this._enabled.vol) {
-        const paneIdx = nextPane++;
         const vSeries = this._chart.addSeries(LWC.HistogramSeries, {
+          priceScaleId: 'vol',
           priceFormat: { type: 'volume' },
           priceLineVisible: false,
           lastValueVisible: false,
-          title: 'VOL',
-        }, paneIdx);
+        }, 0);
         vSeries.setData(
           bars.map((b) => ({
             time: b.time,
             value: Number(b.volume || 0),
-            color: Number(b.close) >= Number(b.open) ? 'rgba(239, 83, 80, 0.58)' : 'rgba(38, 166, 154, 0.58)',
+            color: Number(b.close) >= Number(b.open) ? 'rgba(239, 83, 80, 0.42)' : 'rgba(38, 166, 154, 0.42)',
           }))
         );
-
-        const ma20Series = this._chart.addSeries(LWC.LineSeries, {
-          color: '#ffca28',
-          lineWidth: 1.2,
-          priceLineVisible: false,
-          lastValueVisible: false,
-          title: 'VOL MA20',
-        }, paneIdx);
-        ma20Series.setData(toSeriesData(bars, calcSMA(vols, 20)));
-        this._seriesMap.set('vol', [vSeries, ma20Series]);
+        try {
+          this._chart.priceScale('vol').applyOptions({
+            scaleMargins: { top: 0.86, bottom: 0 },
+            borderVisible: false,
+          });
+        } catch (_) {}
+        this._seriesMap.set('vol', [vSeries]);
       }
+
+      // --- Native Sub-Panes (paneIndex >= 1, created only when user enables) ---
+      let nextPane = 1;
 
       if (this._enabled.macd) {
         const paneIdx = nextPane++;
@@ -478,19 +458,6 @@
         dS.setData(toSeriesData(bars, kdj.d));
         jS.setData(toSeriesData(bars, kdj.j));
         this._seriesMap.set('kdj', [kS, dS, jS]);
-      }
-
-      if (this._enabled.atr) {
-        const paneIdx = nextPane++;
-        const atrS = this._chart.addSeries(LWC.LineSeries, {
-          color: '#26c6da',
-          lineWidth: 1.5,
-          priceLineVisible: false,
-          lastValueVisible: true,
-          title: 'ATR(14)',
-        }, paneIdx);
-        atrS.setData(toSeriesData(bars, calcATR(bars, 14)));
-        this._seriesMap.set('atr', [atrS]);
       }
     }
   }

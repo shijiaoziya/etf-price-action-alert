@@ -1,13 +1,12 @@
 /**
  * app.js
- * A股ETF价格行为学关键位雷达 — 主控前端 (TradingView Lightweight Charts v5)
- * 支持：全历史K线+视口切换、大周期粗线叠加到小周期、摆动高低点连线、共振簇悬停/点击聚焦、防杂糅清晰度模式
+ * A股ETF价格行为学关键位雷达 — 极简专业看盘前端 (TradingView Lightweight Charts v5)
  */
 (function () {
   'use strict';
 
-  const UP_COLOR = '#ef5350';   // A股红涨
-  const DOWN_COLOR = '#26a69a'; // A股绿跌
+  const UP_COLOR = '#ef5350';
+  const DOWN_COLOR = '#26a69a';
 
   class LRUCache {
     constructor(maxSize) {
@@ -39,14 +38,10 @@
     filteredItems: [],
     selectedSymbol: null,
     symbolDetailCache: new LRUCache(30),
-    timeframe: '1d',       // 默认日线
-    viewportBars: '150',   // '150' | '250' | 'all'
-    viewMode: 'focus',     // 'focus' | 'all' | 'clean'
-    overlays: {
-      '1w': true,
-      '1d': true,
-      '1h': true,
-    },
+    timeframe: '1d',
+    viewportBars: '150',
+    farMode: 'dim', // 'dim' | 'hide'
+    overlays: { '1w': true, '1d': true, '1h': true },
     layers: {
       zigzag: true,
       zones: true,
@@ -58,12 +53,10 @@
       patterns: true,
       fib: true,
     },
-    onlyNear: false,
     categoryFilter: 'all',
-    interactionFilter: 'all',
     searchQuery: '',
-    lockedFocusIds: null,  // Set<string> | null
-    hoverFocusIds: null,   // Set<string> | null
+    selectedLevelIds: null, // Set<string> | null
+    hoverFocusIds: null,    // Set<string> | null
     chart: null,
     candleSeries: null,
     indicatorManager: null,
@@ -76,49 +69,35 @@
     },
     currentBars: [],
     resizeObserver: null,
-    hoverRafPending: false,
+    primRafPending: false,
   };
 
   const els = {
-    reportMeta: document.getElementById('reportMeta'),
+    workspace: document.getElementById('workspace'),
+    sidebarToggleBtn: document.getElementById('sidebarToggleBtn'),
+    hdrName: document.getElementById('hdrName'),
+    hdrCode: document.getElementById('hdrCode'),
+    hdrPrice: document.getElementById('hdrPrice'),
+    hdrInterBadge: document.getElementById('hdrInterBadge'),
     tfSwitcher: document.getElementById('tfSwitcher'),
+    farModeBtn: document.getElementById('farModeBtn'),
+    layersBtn: document.getElementById('layersBtn'),
+    layersMenu: document.getElementById('layersMenu'),
     viewportSwitcher: document.getElementById('viewportSwitcher'),
     tfOverlayBar: document.getElementById('tfOverlayBar'),
     layersBar: document.getElementById('layersBar'),
-    viewModeSwitcher: document.getElementById('viewModeSwitcher'),
     indicatorBtn: document.getElementById('indicatorBtn'),
     indicatorMenu: document.getElementById('indicatorMenu'),
-    drawingToolbar: document.getElementById('drawingToolbar'),
-    scopeToggleBtn: document.getElementById('scopeToggleBtn'),
     refreshBtn: document.getElementById('refreshBtn'),
     refreshBtnText: document.getElementById('refreshBtnText'),
     searchInput: document.getElementById('searchInput'),
-    listCountBadge: document.getElementById('listCountBadge'),
     categoryFilters: document.getElementById('categoryFilters'),
-    interactionFilters: document.getElementById('interactionFilters'),
     etfList: document.getElementById('etfList'),
-    hdrRank: document.getElementById('hdrRank'),
-    hdrName: document.getElementById('hdrName'),
-    hdrCode: document.getElementById('hdrCode'),
-    hdrCat: document.getElementById('hdrCat'),
-    hdrInterBadge: document.getElementById('hdrInterBadge'),
-    hdrPrice: document.getElementById('hdrPrice'),
-    hdrAtr: document.getElementById('hdrAtr'),
-    hdrProx: document.getElementById('hdrProx'),
-    hdrScore: document.getElementById('hdrScore'),
-    crosshairBar: document.getElementById('crosshairBar'),
+    drawingToolbar: document.getElementById('drawingToolbar'),
+    chartWrapper: document.getElementById('chartWrapper'),
     chartContainer: document.getElementById('chartContainer'),
+    levelPopover: document.getElementById('levelPopover'),
     chartLoading: document.getElementById('chartLoading'),
-    sb1w: document.getElementById('sb1w'),
-    sb1d: document.getElementById('sb1d'),
-    sb1h: document.getElementById('sb1h'),
-    sbTotal: document.getElementById('sbTotal'),
-    clustersList: document.getElementById('clustersList'),
-    clearFocusBtn: document.getElementById('clearFocusBtn'),
-    nearLevelsCount: document.getElementById('nearLevelsCount'),
-    nearLevelsList: document.getElementById('nearLevelsList'),
-    aiStatusTag: document.getElementById('aiStatusTag'),
-    aiNoteBody: document.getElementById('aiNoteBody'),
     toast: document.getElementById('toast'),
   };
 
@@ -129,10 +108,10 @@
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       els.toast.classList.add('hidden');
-    }, durationMs || 3200);
+    }, durationMs || 2800);
   }
 
-  function formatBjTime(unixSec, includeDate) {
+  function formatBjTime(unixSec) {
     const dt = new Date(unixSec * 1000);
     const fmt = new Intl.DateTimeFormat('zh-CN', {
       timeZone: 'Asia/Shanghai',
@@ -147,14 +126,11 @@
       acc[p.type] = p.value;
       return acc;
     }, {});
-    if (includeDate) {
-      return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
-    }
-    return `${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
+    return `${parts.year}-${parts.month}-${parts.day} ${parts.hour}:${parts.minute}`;
   }
 
   function formatChartTime(timeVal) {
-    if (typeof timeVal === 'number') return formatBjTime(timeVal, true);
+    if (typeof timeVal === 'number') return formatBjTime(timeVal);
     if (typeof timeVal === 'string') return timeVal;
     if (timeVal && typeof timeVal === 'object' && 'year' in timeVal) {
       const m = String(timeVal.month).padStart(2, '0');
@@ -165,7 +141,87 @@
   }
 
   function getActiveFocusedIds() {
-    return state.hoverFocusIds || state.lockedFocusIds || null;
+    if (!state.hoverFocusIds && !state.selectedLevelIds) return null;
+    const merged = new Set();
+    if (state.selectedLevelIds) {
+      for (const id of state.selectedLevelIds) merged.add(id);
+    }
+    if (state.hoverFocusIds) {
+      for (const id of state.hoverFocusIds) merged.add(id);
+    }
+    return merged.size > 0 ? merged : null;
+  }
+
+  function setsEqual(a, b) {
+    if (a === b) return true;
+    if (!a || !b) return false;
+    if (a.size !== b.size) return false;
+    for (const v of a) {
+      if (!b.has(v)) return false;
+    }
+    return true;
+  }
+
+  function cleanLevelLabel(raw) {
+    let text = window.PALabelRegistry ? window.PALabelRegistry.normalizePatternLabel(raw) : String(raw || '');
+    text = text.replace(/\s*\([^)]*(?:触|bar|根)[^)]*\)/gi, '').trim();
+    return text || '关键位';
+  }
+
+  function tfLabel(tf) {
+    if (tf === '1w') return '周线';
+    if (tf === '1d') return '日线';
+    if (tf === '1h') return '1H';
+    return tf || '';
+  }
+
+  function hideLevelPopover() {
+    els.levelPopover.classList.add('hidden');
+    els.levelPopover.innerHTML = '';
+  }
+
+  function showLevelPopover(x, y, hits) {
+    if (!hits || hits.length === 0) {
+      hideLevelPopover();
+      return;
+    }
+    const rowsHtml = hits.slice(0, 6).map(({ level: lv }) => {
+      const name = `${tfLabel(lv.timeframe)} · ${cleanLevelLabel(lv.label)}`;
+      const priceStr = lv.kind === 'band'
+        ? `${Number(lv.price_low).toFixed(3)} - ${Number(lv.price_high).toFixed(3)}`
+        : `${Number(lv.price_ref).toFixed(3)}`;
+      const hasInter = lv.interaction && lv.interaction !== 'none' && lv.interaction_label;
+      const badgeHtml = hasInter
+        ? `<span class="inter-badge ${lv.interaction}">${lv.interaction_label}</span>`
+        : '';
+      return `
+        <div class="popover-row">
+          <div class="popover-top">
+            <span class="popover-name">${name}</span>
+            ${badgeHtml}
+          </div>
+          <div class="popover-price">${priceStr}</div>
+        </div>
+      `;
+    }).join('');
+
+    els.levelPopover.innerHTML = rowsHtml;
+    els.levelPopover.classList.remove('hidden');
+
+    const wrapRect = els.chartWrapper.getBoundingClientRect();
+    const popRect = els.levelPopover.getBoundingClientRect();
+    const pad = 10;
+    let left = x + 14;
+    let top = y - 12;
+    if (left + popRect.width > wrapRect.width - pad) {
+      left = Math.max(pad, x - popRect.width - 14);
+    }
+    if (top + popRect.height > wrapRect.height - pad) {
+      top = Math.max(pad, wrapRect.height - popRect.height - pad);
+    }
+    if (top < pad) top = pad;
+    els.levelPopover.style.left = `${Math.round(left)}px`;
+    els.levelPopover.style.top = `${Math.round(top)}px`;
   }
 
   function initChart() {
@@ -184,20 +240,20 @@
         fontSize: 11,
       },
       grid: {
-        vertLines: { color: 'rgba(42, 46, 57, 0.55)' },
-        horzLines: { color: 'rgba(42, 46, 57, 0.55)' },
+        vertLines: { color: 'rgba(42, 46, 57, 0.48)' },
+        horzLines: { color: 'rgba(42, 46, 57, 0.48)' },
       },
       crosshair: {
         mode: LWC.CrosshairMode.Normal,
-        vertLine: { color: 'rgba(144, 164, 174, 0.45)', labelBackgroundColor: '#2962ff' },
-        horzLine: { color: 'rgba(144, 164, 174, 0.45)', labelBackgroundColor: '#2962ff' },
+        vertLine: { color: 'rgba(144, 164, 174, 0.42)', labelBackgroundColor: '#2962ff' },
+        horzLine: { color: 'rgba(144, 164, 174, 0.42)', labelBackgroundColor: '#2962ff' },
       },
       rightPriceScale: {
-        borderColor: '#2a2e39',
-        scaleMargins: { top: 0.06, bottom: 0.06 },
+        borderColor: '#262b38',
+        scaleMargins: { top: 0.05, bottom: 0.16 },
       },
       timeScale: {
-        borderColor: '#2a2e39',
+        borderColor: '#262b38',
         timeVisible: true,
         secondsVisible: false,
         rightOffset: 14,
@@ -261,36 +317,6 @@
     candleSeries.attachPrimitive(tpPrim);
     candleSeries.attachPrimitive(climaxPrim);
 
-    let crosshairRaf = false;
-    chart.subscribeCrosshairMove((param) => {
-      if (crosshairRaf) return;
-      crosshairRaf = true;
-      window.requestAnimationFrame(() => {
-        crosshairRaf = false;
-        if (!param || !param.time || !param.seriesData) {
-          updateCrosshairLatest();
-          return;
-        }
-        const cBar = param.seriesData.get(candleSeries);
-        if (!cBar) {
-          updateCrosshairLatest();
-          return;
-        }
-        const chg = cBar.open > 0 ? ((cBar.close - cBar.open) / cBar.open) * 100 : 0;
-        const cls = cBar.close >= cBar.open ? 'up-text' : 'down-text';
-        const barIdx = state.currentBars && state.currentBars._timeMap ? state.currentBars._timeMap.get(param.time) : undefined;
-        const volVal = barIdx !== undefined ? state.currentBars[barIdx].volume : null;
-        const volText = volVal !== null && volVal !== undefined ? Number(volVal).toLocaleString('zh-CN', { maximumFractionDigits: 0 }) : '--';
-        els.crosshairBar.innerHTML =
-          `<span>时间: <b>${formatChartTime(param.time)}</b></span> &nbsp;|&nbsp; ` +
-          `开: <span class="${cls}">${cBar.open.toFixed(3)}</span> &nbsp; ` +
-          `高: <span class="${cls}">${cBar.high.toFixed(3)}</span> &nbsp; ` +
-          `低: <span class="${cls}">${cBar.low.toFixed(3)}</span> &nbsp; ` +
-          `收: <span class="${cls}"><b>${cBar.close.toFixed(3)}</b> (${chg >= 0 ? '+' : ''}${chg.toFixed(2)}%)</span> &nbsp;|&nbsp; ` +
-          `量: <span>${volText}</span>`;
-      });
-    });
-
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
         const { width, height } = entry.contentRect;
@@ -307,23 +333,78 @@
     state.drawingManager = drawingManager;
     state.primitives = { zones: zonesPrim, trendlinePattern: tpPrim, vp: vpPrim, climax: climaxPrim };
     state.resizeObserver = ro;
+
+    bindChartHitEvents();
   }
 
-  function updateCrosshairLatest() {
-    const bars = state.currentBars;
-    if (!bars || bars.length === 0) {
-      els.crosshairBar.textContent = '移动光标查看 K 线 OHLCV 详情';
-      return;
-    }
-    const last = bars[bars.length - 1];
-    const cls = last.close >= last.open ? 'up-text' : 'down-text';
-    els.crosshairBar.innerHTML =
-      `<span>最新 [${state.timeframe.toUpperCase()}] <b>${formatChartTime(last.time)}</b></span> &nbsp;|&nbsp; ` +
-      `开: <span class="${cls}">${Number(last.open).toFixed(3)}</span> &nbsp; ` +
-      `高: <span class="${cls}">${Number(last.high).toFixed(3)}</span> &nbsp; ` +
-      `低: <span class="${cls}">${Number(last.low).toFixed(3)}</span> &nbsp; ` +
-      `收: <span class="${cls}"><b>${Number(last.close).toFixed(3)}</b></span> &nbsp;|&nbsp; ` +
-      `量: <span>${Number(last.volume || 0).toLocaleString('zh-CN', { maximumFractionDigits: 0 })}</span>`;
+  function isPointerMode() {
+    return !state.drawingManager || state.drawingManager._tool === 'select';
+  }
+
+  function bindChartHitEvents() {
+    let hoverRaf = false;
+    let lastClientX = 0;
+    let lastClientY = 0;
+    let downX = 0;
+    let downY = 0;
+
+    els.chartContainer.addEventListener('mousemove', (e) => {
+      if (!isPointerMode() || !window.PAHitRegistry) return;
+      lastClientX = e.clientX;
+      lastClientY = e.clientY;
+      if (hoverRaf) return;
+      hoverRaf = true;
+      window.requestAnimationFrame(() => {
+        hoverRaf = false;
+        if (!isPointerMode()) return;
+        const rect = els.chartContainer.getBoundingClientRect();
+        const x = lastClientX - rect.left;
+        const y = lastClientY - rect.top;
+        const hits = window.PAHitRegistry.hitTest(x, y, 8);
+        const nextSet = hits.length > 0 ? new Set(hits.map((h) => h.level.id)) : null;
+        els.chartContainer.style.cursor = nextSet ? 'pointer' : 'default';
+        if (!setsEqual(state.hoverFocusIds, nextSet)) {
+          state.hoverFocusIds = nextSet;
+          refreshPrimitivesOnly();
+        }
+      });
+    });
+
+    els.chartContainer.addEventListener('mouseleave', () => {
+      if (state.hoverFocusIds) {
+        state.hoverFocusIds = null;
+        refreshPrimitivesOnly();
+      }
+      if (isPointerMode()) {
+        els.chartContainer.style.cursor = 'default';
+      }
+    });
+
+    els.chartContainer.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      downX = e.clientX;
+      downY = e.clientY;
+    });
+
+    els.chartContainer.addEventListener('click', (e) => {
+      if (!isPointerMode() || !window.PAHitRegistry) return;
+      if (Math.hypot(e.clientX - downX, e.clientY - downY) >= 4) return;
+
+      const rect = els.chartContainer.getBoundingClientRect();
+      const x = e.clientX - rect.left;
+      const y = e.clientY - rect.top;
+      const hits = window.PAHitRegistry.hitTestCluster(x, y, 8, 7);
+
+      if (hits.length > 0) {
+        state.selectedLevelIds = new Set(hits.map((h) => h.level.id));
+        showLevelPopover(x, y, hits);
+        refreshPrimitivesOnly();
+      } else if (state.selectedLevelIds || !els.levelPopover.classList.contains('hidden')) {
+        state.selectedLevelIds = null;
+        hideLevelPopover();
+        refreshPrimitivesOnly();
+      }
+    });
   }
 
   async function loadReport(bustCache) {
@@ -336,9 +417,6 @@
       const items = (data.items || []).slice().sort((a, b) => (b.total_score || 0) - (a.total_score || 0));
       state.items = items;
 
-      const genTime = data.generated_at ? data.generated_at.replace('T', ' ').slice(0, 19) : '--';
-      els.reportMeta.textContent = `最新交易日: ${data.trading_date || '--'} · 标的数: ${items.length} · 更新于: ${genTime}`;
-
       applyFilters();
 
       if (!state.selectedSymbol && state.filteredItems.length > 0) {
@@ -347,19 +425,16 @@
         await selectSymbol(state.selectedSymbol, bustCache);
       }
     } catch (err) {
-      els.reportMeta.textContent = '未检测到报告数据，请先运行跑批或点击右侧刷新';
-      els.etfList.innerHTML = `<div class="empty-hint">读取 latest_report.json 失败: ${err.message}</div>`;
+      els.etfList.innerHTML = `<div class="empty-hint">加载失败: ${err.message}</div>`;
     }
   }
 
   function applyFilters() {
     const q = state.searchQuery.trim().toLowerCase();
     const cat = state.categoryFilter;
-    const inter = state.interactionFilter;
 
     state.filteredItems = state.items.filter((item) => {
       if (cat !== 'all' && item.category !== cat) return false;
-      if (inter !== 'all' && item.primary_interaction !== inter) return false;
       if (q) {
         const hay = `${item.symbol} ${item.name} ${item.sub_category || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -367,13 +442,12 @@
       return true;
     });
 
-    els.listCountBadge.textContent = `${state.filteredItems.length} / ${state.items.length}`;
     renderEtfList();
   }
 
   function renderEtfList() {
     if (state.filteredItems.length === 0) {
-      els.etfList.innerHTML = '<div class="empty-hint">无符合筛选条件的 ETF</div>';
+      els.etfList.innerHTML = '<div class="empty-hint">无匹配标的</div>';
       return;
     }
 
@@ -389,34 +463,19 @@
       const chgCls = chgNum > 0 ? 'up-text' : chgNum < 0 ? 'down-text' : '';
       const chgStr = hasChg ? `${chgNum >= 0 ? '+' : ''}${chgNum.toFixed(2)}%` : '';
 
-      const s1w = item.scores ? item.scores['1w'] || 0 : 0;
-      const s1d = item.scores ? item.scores['1d'] || 0 : 0;
-      const s1h = item.scores ? item.scores['1h'] || 0 : 0;
-      const rankCls = item.rank <= 3 ? 'etf-rank top3' : 'etf-rank';
       const interCode = item.primary_interaction || 'none';
-      const interLabel = item.primary_interaction_label || '无近价交互';
+      const hasInter = interCode !== 'none' && item.primary_interaction_label;
 
       div.innerHTML = `
         <div class="etf-row-top">
-          <div class="etf-id-group">
-            <span class="${rankCls}">#${item.rank}</span>
-            <span class="etf-name" title="${item.name}">${item.name}</span>
-            <span class="etf-code">${item.symbol}</span>
-          </div>
-          <div class="etf-price-group">
-            <span class="etf-price ${chgCls}">${Number(item.latest_close || 0).toFixed(3)}</span>
-            ${hasChg ? `<span class="etf-chg ${chgCls}">${chgStr}</span>` : ''}
-          </div>
+          <span class="etf-name" title="${item.name}">${item.name}</span>
+          ${hasInter ? `<span class="etf-inter-word ${interCode}">${item.primary_interaction_label}</span>` : ''}
         </div>
         <div class="etf-row-bot">
-          <div class="wdh-capsules">
-            <span class="wdh-cap ${s1w > 0 ? 'hit' : ''}">W:${s1w}</span>
-            <span class="wdh-cap ${s1d > 0 ? 'hit' : ''}">D:${s1d}</span>
-            <span class="wdh-cap ${s1h > 0 ? 'hit' : ''}">H:${s1h}</span>
-          </div>
-          <div style="display:flex;align-items:center;gap:5px;">
-            <span class="inter-badge ${interCode}">${interLabel}</span>
-            <span class="score-badge">${item.total_score}分</span>
+          <span class="etf-code">${item.symbol}</span>
+          <div class="etf-price-wrap ${chgCls}">
+            <span>${Number(item.latest_close || 0).toFixed(3)}</span>
+            ${hasChg ? `<span>${chgStr}</span>` : ''}
           </div>
         </div>
       `;
@@ -433,12 +492,16 @@
 
   async function selectSymbol(symbol, forceReload) {
     state.selectedSymbol = symbol;
-    state.lockedFocusIds = null;
+    state.selectedLevelIds = null;
     state.hoverFocusIds = null;
-    els.clearFocusBtn.classList.add('hidden');
+    hideLevelPopover();
 
     for (const node of els.etfList.querySelectorAll('.etf-item')) {
-      node.classList.toggle('active', node.dataset.symbol === symbol);
+      const isAct = node.dataset.symbol === symbol;
+      node.classList.toggle('active', isAct);
+      if (isAct) {
+        node.scrollIntoView({ block: 'nearest' });
+      }
     }
 
     els.chartLoading.classList.remove('hidden');
@@ -451,11 +514,11 @@
         detail = await resp.json();
         state.symbolDetailCache.set(symbol, detail);
       }
-      renderSymbolDetail(detail);
+      renderTopbarSymbol(detail);
       renderChartForTimeframe(detail, state.timeframe);
       scheduleIdlePrefetch();
     } catch (err) {
-      showToast(`加载 ${symbol} 详情失败: ${err.message}`);
+      showToast(`加载 ${symbol} 失败: ${err.message}`);
     } finally {
       els.chartLoading.classList.add('hidden');
     }
@@ -481,149 +544,27 @@
     });
   }
 
-  function setLockedFocus(idArray) {
-    if (!idArray || idArray.length === 0) {
-      state.lockedFocusIds = null;
-      els.clearFocusBtn.classList.add('hidden');
-    } else {
-      state.lockedFocusIds = new Set(idArray);
-      els.clearFocusBtn.classList.remove('hidden');
-    }
-    refreshPrimitivesOnly();
-  }
-
-  function renderSymbolDetail(detail) {
-    els.hdrRank.textContent = `#${detail.rank || '-'}`;
+  function renderTopbarSymbol(detail) {
     els.hdrName.textContent = detail.name || '--';
-    els.hdrCode.textContent = `${detail.symbol}.${(detail.exchange || '').toUpperCase()}`;
-    els.hdrCat.textContent = `${detail.category || ''}${detail.sub_category ? ' · ' + detail.sub_category : ''}`;
-
-    const interCode = detail.primary_interaction || 'none';
-    els.hdrInterBadge.className = `inter-badge ${interCode}`;
-    els.hdrInterBadge.textContent = detail.primary_interaction_label || '无近价交互';
+    els.hdrCode.textContent = detail.symbol || '------';
 
     const chg = detail.change_pct;
     const hasChg = chg !== undefined && chg !== null && Number.isFinite(Number(chg));
     els.hdrPrice.textContent = hasChg
-      ? `${Number(detail.latest_close || 0).toFixed(3)} (${Number(chg) >= 0 ? '+' : ''}${Number(chg).toFixed(2)}%)`
+      ? `${Number(detail.latest_close || 0).toFixed(3)} ${Number(chg) >= 0 ? '+' : ''}${Number(chg).toFixed(2)}%`
       : `${Number(detail.latest_close || 0).toFixed(3)}`;
-    els.hdrPrice.className = `metric-v ${hasChg ? (Number(chg) >= 0 ? 'up-text' : 'down-text') : ''}`;
+    els.hdrPrice.className = `symbol-price ${hasChg ? (Number(chg) >= 0 ? 'up-text' : 'down-text') : ''}`;
 
-    els.hdrAtr.textContent = Number(detail.atr_1d || 0).toFixed(4);
-    els.hdrProx.textContent = Number(detail.proximity_threshold || 0).toFixed(4);
-    els.hdrScore.textContent = `${detail.total_score || 0} 分`;
-
-    const scores = detail.scores || {};
-    els.sb1w.textContent = scores['1w'] || 0;
-    els.sb1d.textContent = scores['1d'] || 0;
-    els.sb1h.textContent = scores['1h'] || 0;
-    els.sbTotal.textContent = detail.total_score || 0;
-
-    // Confluence Clusters
-    const clusters = detail.confluence_clusters || [];
-    if (clusters.length === 0) {
-      els.clustersList.innerHTML = '<div class="empty-hint">暂无价格共振簇</div>';
+    const interCode = detail.primary_interaction || 'none';
+    if (interCode !== 'none' && detail.primary_interaction_label) {
+      els.hdrInterBadge.className = `inter-badge ${interCode}`;
+      els.hdrInterBadge.textContent = detail.primary_interaction_label;
     } else {
-      const frag = document.createDocumentFragment();
-      for (const cl of clusters) {
-        const row = document.createElement('div');
-        row.className = 'level-row';
-        const ids = cl.level_ids || [];
-        const rangeTxt = cl.price_low === cl.price_high
-          ? `${Number(cl.price_mid).toFixed(3)}`
-          : `${Number(cl.price_low).toFixed(3)}-${Number(cl.price_high).toFixed(3)}`;
-        const interList = (cl.interactions || []).join(' / ') || '共振区';
-        row.innerHTML = `
-          <div class="level-row-top">
-            <span class="level-label">共振区 ${rangeTxt}</span>
-            <span class="cluster-weight">权重 ${cl.total_weight} · ${ids.length}位</span>
-          </div>
-          <div class="level-row-bot">
-            <span>${interList}</span>
-            <span>均价 ${Number(cl.price_mid).toFixed(3)}</span>
-          </div>
-        `;
-        row.addEventListener('mouseenter', () => {
-          state.hoverFocusIds = new Set(ids);
-          refreshPrimitivesOnly();
-        });
-        row.addEventListener('mouseleave', () => {
-          state.hoverFocusIds = null;
-          refreshPrimitivesOnly();
-        });
-        row.addEventListener('click', () => {
-          const same = state.lockedFocusIds && ids.every((id) => state.lockedFocusIds.has(id));
-          setLockedFocus(same ? null : ids);
-        });
-        frag.appendChild(row);
-      }
-      els.clustersList.innerHTML = '';
-      els.clustersList.appendChild(frag);
-    }
-
-    // Near levels list
-    const nearLevels = detail.near_levels || [];
-    els.nearLevelsCount.textContent = `${nearLevels.length} 项`;
-    if (nearLevels.length === 0) {
-      els.nearLevelsList.innerHTML = '<div class="empty-hint">暂无近价命中关键位</div>';
-    } else {
-      const frag = document.createDocumentFragment();
-      for (const lv of nearLevels) {
-        const row = document.createElement('div');
-        row.className = 'level-row';
-        const priceTxt = lv.kind === 'band'
-          ? `${Number(lv.price_low).toFixed(3)}-${Number(lv.price_high).toFixed(3)}`
-          : `${Number(lv.price_ref).toFixed(3)}`;
-        const cleanLbl = window.PALabelRegistry ? window.PALabelRegistry.normalizePatternLabel(lv.label) : lv.label;
-        row.innerHTML = `
-          <div class="level-row-top">
-            <div class="level-title-wrap">
-              <span class="tf-pill tf-${lv.timeframe}">${lv.timeframe}</span>
-              <span class="level-label" title="${cleanLbl}">${cleanLbl}</span>
-            </div>
-            <span class="inter-badge ${lv.interaction || 'none'}">${lv.interaction_label || ''}</span>
-          </div>
-          <div class="level-row-bot">
-            <span>价位: ${priceTxt}</span>
-            <span>距 ${(Number(lv.distance_pct || 0) * 100).toFixed(2)}% / ${Number(lv.distance_atr || 0).toFixed(2)}ATR</span>
-          </div>
-        `;
-        row.addEventListener('mouseenter', () => {
-          state.hoverFocusIds = new Set([lv.id]);
-          refreshPrimitivesOnly();
-        });
-        row.addEventListener('mouseleave', () => {
-          state.hoverFocusIds = null;
-          refreshPrimitivesOnly();
-        });
-        row.addEventListener('click', () => {
-          const same = state.lockedFocusIds && state.lockedFocusIds.has(lv.id) && state.lockedFocusIds.size === 1;
-          setLockedFocus(same ? null : [lv.id]);
-        });
-        frag.appendChild(row);
-      }
-      els.nearLevelsList.innerHTML = '';
-      els.nearLevelsList.appendChild(frag);
-    }
-
-    // AI note
-    if (detail.ai_note) {
-      els.aiStatusTag.textContent = '已复核';
-      els.aiNoteBody.textContent = detail.ai_note;
-      els.aiNoteBody.classList.add('has-note');
-    } else {
-      els.aiStatusTag.textContent = state.report && state.report.ai_review_enabled ? '未命中Top25' : '未开启';
-      els.aiNoteBody.textContent = '未开启 AI 复核或当前标的未触发复核。';
-      els.aiNoteBody.classList.remove('has-note');
+      els.hdrInterBadge.className = 'inter-badge none hidden';
+      els.hdrInterBadge.textContent = '';
     }
   }
 
-  /**
-   * Build multi-timeframe overlay payload:
-   * - 1w view: 1w structures (bold 3.0px)
-   * - 1d view: 1d structures (1.5px) + 1w structures (bold 3.0px)
-   * - 1h view: 1h structures (1.2px) + 1d structures (2.0px) + 1w structures (bold 3.0px)
-   */
   function buildOverlayPayload(detail, currentTf) {
     const tfs = detail && detail.timeframes ? detail.timeframes : {};
     const curData = tfs[currentTf];
@@ -631,37 +572,31 @@
 
     const allowedTfs = [];
     if (currentTf === '1w') {
-      if (state.overlays['1w']) allowedTfs.push({ tf: '1w', width: 3.0 });
+      if (state.overlays['1w']) allowedTfs.push('1w');
     } else if (currentTf === '1d') {
-      if (state.overlays['1d']) allowedTfs.push({ tf: '1d', width: 1.5 });
-      if (state.overlays['1w']) allowedTfs.push({ tf: '1w', width: 3.0 });
+      if (state.overlays['1d']) allowedTfs.push('1d');
+      if (state.overlays['1w']) allowedTfs.push('1w');
     } else {
-      if (state.overlays['1h']) allowedTfs.push({ tf: '1h', width: 1.2 });
-      if (state.overlays['1d']) allowedTfs.push({ tf: '1d', width: 2.0 });
-      if (state.overlays['1w']) allowedTfs.push({ tf: '1w', width: 3.0 });
+      if (state.overlays['1h']) allowedTfs.push('1h');
+      if (state.overlays['1d']) allowedTfs.push('1d');
+      if (state.overlays['1w']) allowedTfs.push('1w');
     }
 
     const combinedLevels = [];
     const combinedPatterns = [];
     const combinedFibLegs = [];
 
-    for (const item of allowedTfs) {
-      const td = tfs[item.tf];
+    for (const tfKey of allowedTfs) {
+      const td = tfs[tfKey];
       if (!td) continue;
       for (const lv of td.key_levels || []) {
-        // In clean skeleton mode, keep only 1w bold levels and 1d climax days
-        if (state.viewMode === 'clean' && item.tf !== '1w' && lv.type !== 'climax_day') {
-          continue;
-        }
-        combinedLevels.push(Object.assign({}, lv, { _strokeWidth: item.width }));
+        combinedLevels.push(lv);
       }
-      if (state.viewMode !== 'clean') {
-        for (const p of td.patterns || []) {
-          combinedPatterns.push(Object.assign({}, p, { timeframe: item.tf }));
-        }
-        if (td.fib_leg) {
-          combinedFibLegs.push(Object.assign({}, td.fib_leg, { timeframe: item.tf }));
-        }
+      for (const p of td.patterns || []) {
+        combinedPatterns.push(Object.assign({}, p, { timeframe: tfKey }));
+      }
+      if (td.fib_leg) {
+        combinedFibLegs.push(Object.assign({}, td.fib_leg, { timeframe: tfKey }));
       }
     }
 
@@ -748,14 +683,13 @@
 
     applyViewportRange(bars);
     refreshPrimitivesOnly();
-    updateCrosshairLatest();
   }
 
   function refreshPrimitivesOnly() {
-    if (state.hoverRafPending) return;
-    state.hoverRafPending = true;
+    if (state.primRafPending) return;
+    state.primRafPending = true;
     window.requestAnimationFrame(() => {
-      state.hoverRafPending = false;
+      state.primRafPending = false;
       const detail = state.symbolDetailCache.get(state.selectedSymbol);
       if (!detail) return;
       const payload = buildOverlayPayload(detail, state.timeframe);
@@ -764,19 +698,17 @@
   }
 
   function updatePrimitives(payload) {
-    const isClean = state.viewMode === 'clean';
     const opts = {
       showZigzag: state.layers.zigzag,
-      showZones: !isClean && state.layers.zones,
-      showGaps: !isClean && state.layers.gaps,
+      showZones: state.layers.zones,
+      showGaps: state.layers.gaps,
       showClimax: state.layers.climax,
-      showVp: !isClean && state.layers.vp,
+      showVp: state.layers.vp,
       showHsr: state.layers.hsr,
-      showTrendlines: !isClean && state.layers.trendlines,
-      showPatterns: !isClean && state.layers.patterns,
-      showFib: !isClean && state.layers.fib,
-      onlyNear: state.onlyNear,
-      viewMode: state.viewMode,
+      showTrendlines: state.layers.trendlines,
+      showPatterns: state.layers.patterns,
+      showFib: state.layers.fib,
+      farMode: state.farMode,
       focusedIds: getActiveFocusedIds(),
     };
 
@@ -791,6 +723,9 @@
 
   function setTimeframe(tf) {
     state.timeframe = tf;
+    state.selectedLevelIds = null;
+    state.hoverFocusIds = null;
+    hideLevelPopover();
     for (const btn of els.tfSwitcher.querySelectorAll('.tf-btn')) {
       btn.classList.toggle('active', btn.dataset.tf === tf);
     }
@@ -798,18 +733,56 @@
     if (detail) renderChartForTimeframe(detail, tf);
   }
 
+  function closeAllDropdowns() {
+    els.layersMenu.classList.add('hidden');
+    els.indicatorMenu.classList.add('hidden');
+  }
+
   function bindEvents() {
+    els.sidebarToggleBtn.addEventListener('click', () => {
+      const collapsed = els.workspace.classList.toggle('sidebar-collapsed');
+      els.sidebarToggleBtn.textContent = collapsed ? '▶' : '◀';
+    });
+
     els.tfSwitcher.addEventListener('click', (e) => {
       const btn = e.target.closest('.tf-btn');
       if (!btn) return;
       setTimeframe(btn.dataset.tf);
     });
 
+    els.farModeBtn.addEventListener('click', () => {
+      state.farMode = state.farMode === 'dim' ? 'hide' : 'dim';
+      const isHide = state.farMode === 'hide';
+      els.farModeBtn.textContent = isHide ? '远端: 隐藏' : '远端: 淡化';
+      els.farModeBtn.classList.toggle('active-hide', isHide);
+      refreshPrimitivesOnly();
+    });
+
+    els.layersBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willShow = els.layersMenu.classList.contains('hidden');
+      closeAllDropdowns();
+      if (willShow) els.layersMenu.classList.remove('hidden');
+    });
+
+    els.indicatorBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const willShow = els.indicatorMenu.classList.contains('hidden');
+      closeAllDropdowns();
+      if (willShow) els.indicatorMenu.classList.remove('hidden');
+    });
+
+    document.addEventListener('click', (e) => {
+      if (!e.target.closest('#layersDropdownWrap') && !e.target.closest('#indicatorDropdownWrap')) {
+        closeAllDropdowns();
+      }
+    });
+
     els.viewportSwitcher.addEventListener('click', (e) => {
-      const btn = e.target.closest('.tf-btn');
+      const btn = e.target.closest('.seg-btn');
       if (!btn) return;
       state.viewportBars = btn.dataset.bars;
-      for (const b of els.viewportSwitcher.querySelectorAll('.tf-btn')) {
+      for (const b of els.viewportSwitcher.querySelectorAll('.seg-btn')) {
         b.classList.toggle('active', b === btn);
       }
       applyViewportRange(state.currentBars);
@@ -833,44 +806,12 @@
       refreshPrimitivesOnly();
     });
 
-    els.viewModeSwitcher.addEventListener('click', (e) => {
-      const btn = e.target.closest('.tf-btn');
-      if (!btn) return;
-      state.viewMode = btn.dataset.mode;
-      for (const b of els.viewModeSwitcher.querySelectorAll('.tf-btn')) {
-        b.classList.toggle('active', b === btn);
-      }
-      refreshPrimitivesOnly();
-    });
-
-    els.scopeToggleBtn.addEventListener('click', () => {
-      state.onlyNear = !state.onlyNear;
-      els.scopeToggleBtn.classList.toggle('only-near', state.onlyNear);
-      els.scopeToggleBtn.textContent = state.onlyNear ? '仅看近价关键位' : '显示全部结构';
-      refreshPrimitivesOnly();
-    });
-
-    els.clearFocusBtn.addEventListener('click', () => {
-      setLockedFocus(null);
-    });
-
-    // Indicator (fx) dropdown menu
-    els.indicatorBtn.addEventListener('click', (e) => {
-      e.stopPropagation();
-      els.indicatorMenu.classList.toggle('hidden');
-    });
-    document.addEventListener('click', (e) => {
-      if (!els.indicatorMenu.classList.contains('hidden') && !e.target.closest('#indicatorDropdownWrap')) {
-        els.indicatorMenu.classList.add('hidden');
-      }
-    });
     els.indicatorMenu.addEventListener('change', (e) => {
       const cb = e.target.closest('input[data-ind]');
       if (!cb || !state.indicatorManager) return;
       state.indicatorManager.toggle(cb.dataset.ind);
     });
 
-    // Drawing toolbar
     els.drawingToolbar.addEventListener('click', (e) => {
       const btn = e.target.closest('.draw-btn');
       if (!btn || !state.drawingManager) return;
@@ -900,21 +841,49 @@
       applyFilters();
     });
 
-    els.interactionFilters.addEventListener('click', (e) => {
-      const pill = e.target.closest('.pill');
-      if (!pill) return;
-      state.interactionFilter = pill.dataset.inter;
-      for (const p of els.interactionFilters.querySelectorAll('.pill')) {
-        p.classList.toggle('active', p === pill);
+    // Keyboard shortcuts: ↑/↓ switch ETF, 1/2/3 switch timeframe, Esc close popups
+    document.addEventListener('keydown', (e) => {
+      const tag = document.activeElement ? document.activeElement.tagName : '';
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA';
+
+      if (e.key === 'Escape') {
+        closeAllDropdowns();
+        hideLevelPopover();
+        if (state.selectedLevelIds) {
+          state.selectedLevelIds = null;
+          refreshPrimitivesOnly();
+        }
+        if (inInput) document.activeElement.blur();
+        return;
       }
-      applyFilters();
+
+      if (inInput) return;
+
+      if (e.key === '1') {
+        setTimeframe('1w');
+      } else if (e.key === '2') {
+        setTimeframe('1d');
+      } else if (e.key === '3') {
+        setTimeframe('1h');
+      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
+        if (state.filteredItems.length === 0) return;
+        e.preventDefault();
+        const idx = state.filteredItems.findIndex((it) => it.symbol === state.selectedSymbol);
+        let nextIdx = 0;
+        if (idx >= 0) {
+          nextIdx = e.key === 'ArrowDown'
+            ? (idx + 1) % state.filteredItems.length
+            : (idx - 1 + state.filteredItems.length) % state.filteredItems.length;
+        }
+        selectSymbol(state.filteredItems[nextIdx].symbol);
+      }
     });
 
     els.refreshBtn.addEventListener('click', async () => {
       if (els.refreshBtn.disabled) return;
       els.refreshBtn.disabled = true;
       els.refreshBtn.classList.add('loading');
-      els.refreshBtnText.textContent = '刷新中...';
+      els.refreshBtnText.textContent = '刷新中';
 
       const isStaticHost = window.location.hostname.endsWith('github.io') || window.location.protocol === 'file:';
       const staticHint = '云端静态版每日 15:30 自动更新；如需立即重跑请在 GitHub Actions 点击 Run workflow';
@@ -923,40 +892,34 @@
         if (isStaticHost) {
           state.symbolDetailCache.clear();
           await loadReport(true);
-          els.reportMeta.textContent = staticHint;
-          showToast(staticHint, 4500);
+          showToast(staticHint, 4000);
           return;
         }
 
-        showToast('已触发全量行情抓取与三周期关键位重算，请稍候...');
         const resp = await fetch('./api/refresh', { method: 'POST' });
         if (resp.status === 404 || resp.status === 405) {
           state.symbolDetailCache.clear();
           await loadReport(true);
-          els.reportMeta.textContent = staticHint;
-          showToast(staticHint, 4500);
+          showToast(staticHint, 4000);
           return;
         }
         const result = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(result.detail || result.message || `HTTP ${resp.status}`);
         state.symbolDetailCache.clear();
         await loadReport(true);
-        showToast('最新行情与 120 只 ETF 关键位已更新！', 4000);
-      } catch (err) {
-        // Network error or static server without /api/refresh: gracefully reload latest static JSON
+        showToast('已更新最新行情与关键位', 3000);
+      } catch (_) {
         try {
           state.symbolDetailCache.clear();
           await loadReport(true);
-          els.reportMeta.textContent = staticHint;
-          showToast(staticHint, 4500);
-        } catch (_) {
-          els.reportMeta.textContent = staticHint;
-          showToast(staticHint, 4500);
+          showToast(staticHint, 4000);
+        } catch (err) {
+          showToast(`刷新失败: ${err.message}`, 3500);
         }
       } finally {
         els.refreshBtn.disabled = false;
         els.refreshBtn.classList.remove('loading');
-        els.refreshBtnText.textContent = '立即刷新';
+        els.refreshBtnText.textContent = '刷新';
       }
     });
   }

@@ -1,9 +1,9 @@
 /**
  * horizontal_zone.js
- * Lightweight Charts v5 Canvas Primitive + Shared Cross-Primitive Registry:
- * 1) Consolidation Zones (中枢结构: 低透明度蓝紫宽带 + 边框 + 左上角防碰撞标签)
- * 2) Significant Gaps (显著跳空缺口: 低透明度琥珀/青色宽带 + 边框 + 左上角防碰撞标签)
- * 3) Shared PALabelRegistry: 20px+ anti-collision, cross-timeframe ts projection, slope interpolation, tag clustering
+ * Lightweight Charts v5 Canvas Primitive + Shared Cross-Primitive Registries:
+ * 1) Consolidation Zones & Significant Gaps (pure geometry, zero permanent text)
+ * 2) PALabelRegistry: cross-timeframe ts projection, label normalization, alpha control
+ * 3) PAHitRegistry: per-frame screen-space geometry hit-testing for hover & click
  */
 (function (global) {
   'use strict';
@@ -37,7 +37,6 @@
     if (typeof timeVal === 'string') {
       const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(timeVal);
       if (m) {
-        // Align YYYY-MM-DD with Asia/Shanghai 15:00 close (UTC 07:00)
         return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 7, 0, 0) / 1000);
       }
     }
@@ -72,20 +71,112 @@
     return lo;
   }
 
+  function distToSegment(px, py, x1, y1, x2, y2) {
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq === 0) return Math.hypot(px - x1, py - y1);
+    let t = ((px - x1) * dx + (py - y1) * dy) / lenSq;
+    t = Math.max(0, Math.min(1, t));
+    return Math.hypot(px - (x1 + t * dx), py - (y1 + t * dy));
+  }
+
+  function distToRectBoundary(px, py, x1, y1, x2, y2) {
+    const left = Math.min(x1, x2);
+    const right = Math.max(x1, x2);
+    const top = Math.min(y1, y2);
+    const bottom = Math.max(y1, y2);
+    return Math.min(
+      distToSegment(px, py, left, top, right, top),
+      distToSegment(px, py, left, bottom, right, bottom),
+      distToSegment(px, py, left, top, left, bottom),
+      distToSegment(px, py, right, top, right, bottom)
+    );
+  }
+
+  const PAHitRegistry = {
+    _sources: new Map(),
+
+    setEntries(sourceKey, entries) {
+      this._sources.set(sourceKey, entries || []);
+    },
+
+    clearAll() {
+      this._sources.clear();
+    },
+
+    _entryDistance(entry, px, py) {
+      if (entry.kind === 'hline') {
+        const x1 = entry.x1 !== undefined ? entry.x1 : -1e6;
+        const x2 = entry.x2 !== undefined ? entry.x2 : 1e6;
+        return distToSegment(px, py, x1, entry.y, x2, entry.y);
+      }
+      if (entry.kind === 'segment') {
+        return distToSegment(px, py, entry.x1, entry.y1, entry.x2, entry.y2);
+      }
+      if (entry.kind === 'polyline' && Array.isArray(entry.pts) && entry.pts.length >= 2) {
+        let minD = Infinity;
+        for (let i = 1; i < entry.pts.length; i++) {
+          const d = distToSegment(px, py, entry.pts[i - 1].x, entry.pts[i - 1].y, entry.pts[i].x, entry.pts[i].y);
+          if (d < minD) minD = d;
+        }
+        return minD;
+      }
+      if (entry.kind === 'rect') {
+        return distToRectBoundary(px, py, entry.x1, entry.y1, entry.x2, entry.y2);
+      }
+      return Infinity;
+    },
+
+    /**
+     * Hit-test all registered primitives at logical CSS coordinates (px, py).
+     * Returns deduplicated hits within `tolerance` (default 8px), sorted by distance asc.
+     */
+    hitTest(px, py, tolerance) {
+      const tol = tolerance !== undefined ? tolerance : 8;
+      const byId = new Map();
+
+      for (const entries of this._sources.values()) {
+        for (const entry of entries) {
+          if (!entry || !entry.level || !entry.level.id) continue;
+          const dist = this._entryDistance(entry, px, py);
+          if (dist <= tol) {
+            const id = entry.level.id;
+            const prev = byId.get(id);
+            if (!prev || dist < prev.dist) {
+              byId.set(id, { dist, level: entry.level });
+            }
+          }
+        }
+      }
+
+      const hits = Array.from(byId.values());
+      hits.sort((a, b) => a.dist - b.dist);
+      return hits;
+    },
+
+    /**
+     * Hit-test for click popup: returns closest hit plus any overlapping lines within `overlapGap` (7px).
+     */
+    hitTestCluster(px, py, tolerance, overlapGap) {
+      const tol = tolerance !== undefined ? tolerance : 8;
+      const gap = overlapGap !== undefined ? overlapGap : 7;
+      const all = this.hitTest(px, py, tol + gap);
+      if (all.length === 0 || all[0].dist > tol) return [];
+      const minD = all[0].dist;
+      return all.filter((h) => h.dist <= Math.max(tol, minD + gap));
+    },
+  };
+
+  global.PAHitRegistry = PAHitRegistry;
+
   const PALabelRegistry = {
-    _placedYs: [],
-    _tagCount: 0,
-    _rafScheduled: false,
     PATTERN_TITLE_MAP,
     normalizePatternLabel,
     parseTimeToTs,
     getBarTs,
     findNearestBarIndex,
 
-    /**
-     * Precompute sorted Unix-second array and time->index map once per bars load
-     * so canvas draw/update loops run in O(log N) with zero string parsing.
-     */
     prepareBarsIndex(bars) {
       if (!bars || bars.length === 0) return;
       if (bars._tsIndex && bars._tsIndex.length === bars.length) return;
@@ -101,62 +192,6 @@
       bars._timeMap = timeMap;
     },
 
-    resetFrame() {
-      this._placedYs = [];
-      this._tagCount = 0;
-      this._rafScheduled = false;
-    },
-
-    _ensureFrameReset() {
-      if (!this._rafScheduled) {
-        this._rafScheduled = true;
-        global.requestAnimationFrame(() => {
-          this.resetFrame();
-        });
-      }
-    },
-
-    /**
-     * Allocate a collision-free Y coordinate with >= 22px spacing and <= 7 non-focused tags per frame.
-     */
-    allocateY(rawY, minY, maxY, minGap, isFocused) {
-      this._ensureFrameReset();
-      if (!isFocused && this._tagCount >= 7) {
-        return null;
-      }
-      const gap = Math.max(22, minGap || 22);
-      let y = Math.max(minY, Math.min(maxY, rawY));
-      const sorted = this._placedYs.slice().sort((a, b) => a - b);
-
-      let found = false;
-      for (let offset = 0; offset <= 360; offset += gap) {
-        const candDown = y + offset;
-        if (candDown <= maxY && !sorted.some((py) => Math.abs(py - candDown) < gap)) {
-          y = candDown;
-          found = true;
-          break;
-        }
-        if (offset > 0) {
-          const candUp = y - offset;
-          if (candUp >= minY && !sorted.some((py) => Math.abs(py - candUp) < gap)) {
-            y = candUp;
-            found = true;
-            break;
-          }
-        }
-      }
-      if (!found) {
-        return null;
-      }
-      this._placedYs.push(y);
-      if (!isFocused) this._tagCount++;
-      return y;
-    },
-
-    /**
-     * Unified cross-timeframe coordinate projector.
-     * Maps either a bar time string/number or Unix ts onto current chart X coordinate.
-     */
     resolveTimeToX(timeScale, tsOrTime, bars, chartWidth) {
       if (tsOrTime === undefined || tsOrTime === null) return null;
       const direct = timeScale.timeToCoordinate(tsOrTime);
@@ -183,7 +218,6 @@
       const x = timeScale.timeToCoordinate(bars[idx].time);
       if (x !== null && Number.isFinite(x)) return x;
 
-      // Estimate if nearest bar is outside current zoomed visible range
       const visRange = timeScale.getVisibleLogicalRange ? timeScale.getVisibleLogicalRange() : null;
       if (visRange) {
         if (idx < visRange.from) return -16;
@@ -192,66 +226,17 @@
       return null;
     },
 
-    /**
-     * Cluster nearby horizontal tags (< 26px or < 0.35% price diff) into one combined badge,
-     * and cap non-focused tags by priority.
-     */
-    clusterHorizontalItems(items) {
-      if (!items || items.length <= 1) return items || [];
-      const sorted = items.slice().sort((a, b) => a.y - b.y);
-      const clusters = [];
-      let curr = [sorted[0]];
-
-      for (let i = 1; i < sorted.length; i++) {
-        const prev = curr[curr.length - 1];
-        const item = sorted[i];
-        const closeInPx = Math.abs(item.y - prev.y) < 26;
-        const closeInPrice = prev.priceRef > 0 && Math.abs(item.priceRef - prev.priceRef) / prev.priceRef < 0.0035;
-        if (closeInPx || closeInPrice) {
-          curr.push(item);
-        } else {
-          clusters.push(curr);
-          curr = [item];
-        }
-      }
-      clusters.push(curr);
-
-      const merged = [];
-      for (const grp of clusters) {
-        if (grp.length === 1) {
-          merged.push(grp[0]);
-          continue;
-        }
-        grp.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-        const anchor = grp[0];
-        const tfSet = [];
-        if (grp.some((g) => g.tf === '1w')) tfSet.push('周');
-        if (grp.some((g) => g.tf === '1d')) tfSet.push('日');
-        if (grp.some((g) => g.tf === '1h')) tfSet.push('1h');
-        const prefix = tfSet.length > 0 ? `[${tfSet.join('+')} 共${grp.length}项] ` : `[共${grp.length}项] `;
-        const pStr = Number(anchor.priceRef).toFixed(3);
-        merged.push(
-          Object.assign({}, anchor, {
-            tagText: `${prefix}${pStr}`,
-          })
-        );
-      }
-      // Sort by priority descending so highest weight items get placed first within 7-tag cap
-      merged.sort((a, b) => (b.priority || 0) - (a.priority || 0));
-      return merged;
+    tfLineWidth(tf) {
+      if (tf === '1w') return 2.6;
+      if (tf === '1d') return 1.5;
+      return 1.0;
     },
 
-    /**
-     * Compute alpha based on viewMode ('focus' | 'all' | 'clean') and hover/click focus set.
-     */
-    computeAlpha(itemId, isNear, focusedSet, viewMode) {
-      if (focusedSet && focusedSet.size > 0) {
-        return focusedSet.has(itemId) ? 1.0 : 0.10;
+    computeAlpha(itemId, isNear, focusedSet) {
+      if (focusedSet && focusedSet.has(itemId)) {
+        return 1.0;
       }
-      if (viewMode === 'focus') {
-        return isNear ? 1.0 : 0.22;
-      }
-      return 1.0;
+      return isNear ? 1.0 : 0.13;
     },
   };
 
@@ -264,58 +249,69 @@
 
     draw(target) {
       const data = this._source._renderData;
-      if (!data || !data.items || data.items.length === 0) return;
+      if (!data || !data.items || data.items.length === 0) {
+        PAHitRegistry.setEntries('zones', []);
+        return;
+      }
 
       target.useBitmapCoordinateSpace((scope) => {
-        if (global.PALabelRegistry) global.PALabelRegistry.resetFrame();
         const ctx = scope.context;
         const hRatio = scope.horizontalPixelRatio;
         const vRatio = scope.verticalPixelRatio;
         const width = scope.bitmapSize.width;
-        const height = scope.bitmapSize.height;
+        const logicalW = width / hRatio;
 
+        const hitEntries = [];
         ctx.save();
-        const placedZoneLabels = [];
 
         for (const item of data.items) {
-          const yTop = Math.min(item.yHigh, item.yLow) * vRatio;
-          const yBot = Math.max(item.yHigh, item.yLow) * vRatio;
-          const boxH = Math.max(2 * vRatio, yBot - yTop);
+          const yTopLog = Math.min(item.yHigh, item.yLow);
+          const yBotLog = Math.max(item.yHigh, item.yLow);
+          const x1Log = Math.max(0, Math.min(logicalW, item.x1));
+          const x2Log = Math.max(x1Log + 4, Math.min(logicalW, item.x2));
 
-          const x1 = Math.max(0, Math.min(width, item.x1 * hRatio));
-          const x2 = Math.max(x1 + 4 * hRatio, Math.min(width, item.x2 * hRatio));
+          const yTop = yTopLog * vRatio;
+          const yBot = yBotLog * vRatio;
+          const boxH = Math.max(2 * vRatio, yBot - yTop);
+          const x1 = x1Log * hRatio;
+          const x2 = x2Log * hRatio;
           const boxW = x2 - x1;
           if (boxW <= 1) continue;
 
-          ctx.save();
-          ctx.globalAlpha = item.alpha;
+          if (item.level) {
+            hitEntries.push({
+              kind: 'rect',
+              x1: x1Log,
+              y1: yTopLog,
+              x2: x2Log,
+              y2: yBotLog,
+              level: item.level,
+            });
+          }
 
+          ctx.save();
           const isGap = item.type === 'gap';
-          let fillStyle, strokeStyle, badgeBg, textColor;
+          let fillRgb, strokeStyle;
 
           if (isGap) {
             if (item.direction === 'down') {
-              fillStyle = 'rgba(0, 188, 212, 0.08)';
-              strokeStyle = 'rgba(0, 212, 235, 0.85)';
-              badgeBg = 'rgba(0, 131, 143, 0.88)';
+              fillRgb = '0, 188, 212';
+              strokeStyle = 'rgba(0, 212, 235, 0.90)';
             } else {
-              fillStyle = 'rgba(255, 179, 0, 0.09)';
-              strokeStyle = 'rgba(255, 193, 7, 0.88)';
-              badgeBg = 'rgba(217, 130, 0, 0.90)';
+              fillRgb = '255, 179, 0';
+              strokeStyle = 'rgba(255, 193, 7, 0.92)';
             }
-            textColor = '#fff8e1';
           } else {
-            fillStyle = 'rgba(124, 77, 255, 0.07)';
-            strokeStyle = item.tf === '1w' ? 'rgba(195, 155, 255, 0.95)' : 'rgba(149, 117, 255, 0.72)';
-            badgeBg = item.tf === '1w' ? 'rgba(106, 27, 154, 0.90)' : 'rgba(81, 45, 168, 0.86)';
-            textColor = '#ede7f6';
+            fillRgb = '124, 77, 255';
+            strokeStyle = item.tf === '1w' ? 'rgba(195, 155, 255, 0.95)' : 'rgba(149, 117, 255, 0.80)';
           }
 
-          ctx.fillStyle = fillStyle;
+          const fillAlpha = item.isFocused ? 0.14 : item.isNear ? 0.08 : 0.015;
+          ctx.fillStyle = `rgba(${fillRgb}, ${fillAlpha})`;
           ctx.fillRect(x1, yTop, boxW, boxH);
 
-          // Border width scales with timeframe (1w = 2.2px, 1d = 1.4px, 1h = 1.0px)
-          const borderW = item.isFocused ? Math.max(2.5, item.lineWidth) : item.lineWidth;
+          ctx.globalAlpha = item.alpha;
+          const borderW = item.isFocused ? Math.max(2.8, item.lineWidth + 1.0) : item.lineWidth;
           ctx.strokeStyle = strokeStyle;
           ctx.lineWidth = borderW * vRatio;
           ctx.setLineDash(isGap ? [4 * hRatio, 3 * hRatio] : [6 * hRatio, 3 * hRatio]);
@@ -327,48 +323,14 @@
           ctx.stroke();
           ctx.setLineDash([]);
 
-          // Left accent bar
           ctx.fillStyle = strokeStyle;
-          ctx.fillRect(x1, yTop, (item.tf === '1w' ? 3.5 : 2.0) * hRatio, boxH);
-
-          // Place label at top-left of box (never on right price axis)
-          if (item.showLabel) {
-            const fontSize = Math.round(10.5 * vRatio);
-            ctx.font = `600 ${fontSize}px "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif`;
-            const text = item.labelText;
-            const padX = 5 * hRatio;
-            const tagW = ctx.measureText(text).width + padX * 2;
-            const tagH = 15 * vRatio;
-
-            // Keep away from rightmost 170px price-tag column
-            const maxRightX = Math.max(20 * hRatio, width - 180 * hRatio - tagW);
-            const labelX = Math.max(4 * hRatio, Math.min(maxRightX, x1 + 6 * hRatio));
-            let labelY = yTop + 3 * vRatio;
-            if (labelY + tagH > height - 4 * vRatio) {
-              labelY = yTop - tagH - 2 * vRatio;
-            }
-            for (const prev of placedZoneLabels) {
-              if (Math.abs(prev.x - labelX) < Math.max(tagW, prev.w) + 8 * hRatio && Math.abs(prev.y - labelY) < tagH + 6 * vRatio) {
-                labelY = prev.y + tagH + 6 * vRatio;
-              }
-            }
-            labelY = Math.max(4 * vRatio, Math.min(height - tagH - 4 * vRatio, labelY));
-            placedZoneLabels.push({ x: labelX, y: labelY, w: tagW });
-
-            ctx.fillStyle = badgeBg;
-            ctx.beginPath();
-            ctx.roundRect ? ctx.roundRect(labelX, labelY, tagW, tagH, 3 * vRatio) : ctx.rect(labelX, labelY, tagW, tagH);
-            ctx.fill();
-
-            ctx.fillStyle = textColor;
-            ctx.textBaseline = 'middle';
-            ctx.fillText(text, labelX + padX, labelY + tagH / 2);
-          }
+          ctx.fillRect(x1, yTop, (item.tf === '1w' ? 3.2 : 1.8) * hRatio, boxH);
 
           ctx.restore();
         }
 
         ctx.restore();
+        PAHitRegistry.setEntries('zones', hitEntries);
       });
     }
   }
@@ -399,8 +361,7 @@
       this._opts = {
         showZones: true,
         showGaps: true,
-        onlyNear: false,
-        viewMode: 'focus',
+        farMode: 'dim',
         focusedIds: null,
       };
       this._renderData = { items: [] };
@@ -432,17 +393,19 @@
     updateAllViews() {
       if (!this._chart || !this._series) {
         this._renderData = { items: [] };
+        PAHitRegistry.setEntries('zones', []);
         return;
       }
       const timeScale = this._chart.timeScale();
       const chartWidth = timeScale.width ? timeScale.width() : 900;
       const reg = global.PALabelRegistry;
       const items = [];
+      const hideFar = this._opts.farMode === 'hide';
 
       for (const z of this._zones) {
         if (z.type === 'consolidation_zone' && !this._opts.showZones) continue;
         if (z.type === 'gap' && !this._opts.showGaps) continue;
-        if (this._opts.onlyNear && !z.is_near_latest) continue;
+        if (hideFar && !z.is_near_latest) continue;
 
         const yLow = this._series.priceToCoordinate(z.price_low);
         const yHigh = this._series.priceToCoordinate(z.price_high);
@@ -455,14 +418,12 @@
         if (x2 < 0 || x1 > chartWidth) continue;
 
         const tf = z.timeframe || '1d';
-        const tfTag = tf === '1w' ? '[周]' : tf === '1d' ? '[日]' : '[1H]';
-        const lineWidth = z._strokeWidth || (tf === '1w' ? 2.2 : tf === '1d' ? 1.4 : 1.0);
+        const lineWidth = reg.tfLineWidth(tf);
         const isFocused = Boolean(this._opts.focusedIds && this._opts.focusedIds.has(z.id));
-        const alpha = reg.computeAlpha(z.id, Boolean(z.is_near_latest), this._opts.focusedIds, this._opts.viewMode);
-        const showLabel = isFocused || this._opts.viewMode !== 'focus' || Boolean(z.is_near_latest);
-        const interTag = z.is_near_latest && z.interaction_label ? ` · ${z.interaction_label}` : '';
+        const alpha = reg.computeAlpha(z.id, Boolean(z.is_near_latest), this._opts.focusedIds);
 
         items.push({
+          level: z,
           type: z.type,
           tf,
           direction: z.direction || 'up',
@@ -470,12 +431,10 @@
           isFocused,
           alpha,
           lineWidth,
-          showLabel,
           yLow,
           yHigh,
           x1,
           x2,
-          labelText: `${tfTag} ${z.label} [${Number(z.price_low).toFixed(3)}-${Number(z.price_high).toFixed(3)}]${interTag}`,
         });
       }
 

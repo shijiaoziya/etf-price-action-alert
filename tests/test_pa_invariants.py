@@ -351,6 +351,13 @@ def test_real_etf_three_timeframe_analysis_and_weights(symbol: str) -> None:
                 assert isinstance(lv["start_ts"], int) and isinstance(lv["end_ts"], int)
                 assert lv["start_ts"] <= lv["end_ts"]
 
+        # Verify simplification caps across all timeframes
+        kls = tf_obj.get("key_levels", [])
+        assert sum(1 for lv in kls if lv["type"] == "consolidation_zone") <= 2
+        assert sum(1 for lv in kls if lv["type"] == "trendline") <= 2
+        assert sum(1 for lv in kls if lv["type"] == "horizontal_sr") <= 5
+        assert len(tf_obj.get("patterns", [])) <= 1
+
 
 def test_trendline_rejects_body_penetration() -> None:
     """Trendline detector must reject lines whose interior candle bodies penetrate the line."""
@@ -415,4 +422,140 @@ def test_full_history_export_510300_json() -> None:
     w1 = data["timeframes"]["1w"]
     assert len(w1["bars"]) > 250, f"Expected full 2020+ 1w history, got {len(w1['bars'])} bars"
     assert w1["bars"][0]["time"] <= "2020-01-10"
+
+
+def test_ma_full_history_computation_before_truncation() -> None:
+    """MA250 must be computed on full_df BEFORE tail(lookback_bars) truncation."""
+    import copy
+
+    n = 320
+    # Gentle oscillation around 10.0 so all MAs are within proximity of latest close
+    closes = 10.0 + 0.03 * np.sin(np.linspace(0, 12 * np.pi, n))
+    opens = closes - 0.01
+    highs = closes + 0.03
+    lows = closes - 0.03
+    vols = np.full(n, 1_000_000.0)
+
+    df_1d = _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe="1d")
+    df_1w = _make_ohlcv_df(opens[:60], highs[:60], lows[:60], closes[:60], vols[:60], timeframe="1w")
+    df_1h = _make_ohlcv_df(opens[:60], highs[:60], lows[:60], closes[:60], vols[:60], timeframe="1h")
+    data_by_tf = {"1w": df_1w, "1d": df_1d, "1h": df_1h}
+
+    expected_ma250 = round(float(df_1d["close"].rolling(250).mean().iloc[-1]), 4)
+
+    # 1) Default lookback_bars=250 with 320 bars: MA250 must match full_df SMA(250)
+    settings_default = load_settings()
+    res_default = analyze_symbol(
+        {"symbol": "TESTMA", "name": "TESTMA", "exchange": "sh", "category": "测试"},
+        data_by_tf,
+        settings_default,
+    )
+    ma250_default = [lv for lv in res_default["timeframes"]["1d"]["key_levels"] if lv["type"] == "ma_250"]
+    assert len(ma250_default) == 1
+    assert ma250_default[0]["price_ref"] == pytest.approx(expected_ma250, abs=1e-4)
+
+    # 2) Truncated lookback_bars=200 (< 250) with 320 bars: MA250 would be NaN if computed after tail(),
+    #    so its presence with exact full_df value proves computation happened before truncation.
+    settings_short_win = copy.deepcopy(settings_default)
+    settings_short_win["analysis"]["lookback_bars"] = 200
+    res_short_win = analyze_symbol(
+        {"symbol": "TESTMA", "name": "TESTMA", "exchange": "sh", "category": "测试"},
+        data_by_tf,
+        settings_short_win,
+    )
+    ma250_short_win = [lv for lv in res_short_win["timeframes"]["1d"]["key_levels"] if lv["type"] == "ma_250"]
+    assert len(ma250_short_win) == 1
+    assert ma250_short_win[0]["price_ref"] == pytest.approx(expected_ma250, abs=1e-4)
+    assert len(res_short_win["timeframes"]["1d"]["bars"]) == 200
+
+    # 3) When full_df itself has < 250 bars (e.g., 120 bars), MA250 must be skipped cleanly
+    df_1d_short = _make_ohlcv_df(opens[-120:], highs[-120:], lows[-120:], closes[-120:], vols[-120:], timeframe="1d")
+    res_under_250 = analyze_symbol(
+        {"symbol": "TESTMA", "name": "TESTMA", "exchange": "sh", "category": "测试"},
+        {"1w": df_1w, "1d": df_1d_short, "1h": df_1h},
+        settings_default,
+    )
+    assert not any(lv["type"] == "ma_250" for lv in res_under_250["timeframes"]["1d"]["key_levels"])
+
+
+def test_ma_near_scoring_and_far_exclusion() -> None:
+    """Near MAs (<= prox) emit with interaction and score 1w*3/1d*2/1h*1; far MAs (> prox) never appear."""
+    import copy
+
+    n = 320
+    # 1d: first 220 bars at 5.0, last 100 bars at 10.0 -> MA250 = (150*5 + 100*10)/250 = 7.0 (far > prox)
+    # while MA5/10/20/60/100 are all 10.0 (near <= prox).
+    closes_1d = np.concatenate([np.full(220, 5.0), np.full(100, 10.0)])
+    opens_1d = closes_1d - 0.01
+    highs_1d = closes_1d + 0.02
+    lows_1d = closes_1d - 0.02
+    vols_1d = np.full(n, 1_000_000.0)
+    df_1d = _make_ohlcv_df(opens_1d, highs_1d, lows_1d, closes_1d, vols_1d, timeframe="1d")
+
+    # 1w and 1h: flat around 10.0 so all available MAs are near latest close
+    closes_flat = np.full(n, 10.0)
+    df_1w = _make_ohlcv_df(closes_flat - 0.01, closes_flat + 0.02, closes_flat - 0.02, closes_flat, vols_1d, timeframe="1w")
+    df_1h = _make_ohlcv_df(closes_flat - 0.01, closes_flat + 0.02, closes_flat - 0.02, closes_flat, vols_1d, timeframe="1h")
+    data_by_tf = {"1w": df_1w, "1d": df_1d, "1h": df_1h}
+
+    settings_ma = load_settings()
+    settings_no_ma = copy.deepcopy(settings_ma)
+    settings_no_ma["analysis"]["ma_key_periods"] = []
+
+    res_ma = analyze_symbol({"symbol": "TESTMA2", "name": "TESTMA2", "exchange": "sh", "category": "测试"}, data_by_tf, settings_ma)
+    res_no_ma = analyze_symbol({"symbol": "TESTMA2", "name": "TESTMA2", "exchange": "sh", "category": "测试"}, data_by_tf, settings_no_ma)
+
+    # Far MA250 on 1d must NEVER appear in key_levels (not even with is_near_latest=False) or near_levels
+    d1_levels = res_ma["timeframes"]["1d"]["key_levels"]
+    assert not any(lv["type"] == "ma_250" for lv in d1_levels)
+    assert not any(lv["timeframe"] == "1d" and lv["type"] == "ma_250" for lv in res_ma["near_levels"])
+
+    # Near MAs on 1d must be present with valid interaction and is_near_latest=True
+    d1_ma_types = {lv["type"]: lv for lv in d1_levels if lv.get("category") == "ma_level"}
+    assert {"ma_5", "ma_10", "ma_20", "ma_60", "ma_100"} <= set(d1_ma_types.keys())
+    valid_interactions = {"approaching", "breakout", "breakout_retest", "fakeout"}
+    for lv in d1_ma_types.values():
+        assert lv["is_near_latest"] is True
+        assert lv["interaction"] in valid_interactions
+        assert lv["kind"] == "ma_curve"
+
+    # Verify MAs are counted in 1w*3 / 1d*2 / 1h*1 weighted total_score
+    delta_by_tf: dict[str, int] = {}
+    for tf in ("1w", "1d", "1h"):
+        ma_cnt = sum(1 for lv in res_ma["timeframes"][tf]["key_levels"] if lv.get("category") == "ma_level")
+        assert ma_cnt >= 5
+        delta = res_ma["scores"][tf] - res_no_ma["scores"][tf]
+        assert delta == ma_cnt
+        delta_by_tf[tf] = delta
+
+    s = res_ma["scores"]
+    assert res_ma["total_score"] == 3 * s["1w"] + 2 * s["1d"] + 1 * s["1h"]
+    expected_score_diff = 3 * delta_by_tf["1w"] + 2 * delta_by_tf["1d"] + 1 * delta_by_tf["1h"]
+    assert res_ma["total_score"] - res_no_ma["total_score"] == expected_score_diff
+
+
+def test_structure_simplification_caps_synthetic() -> None:
+    """Verify synthetic dense structure still obeys consolidation<=2, trendline<=2, hsr<=5, patterns<=1."""
+    n = 250
+    t = np.arange(n, dtype=np.float64)
+    # Multi-frequency wave creating many swing highs/lows, ranges, and candidate patterns
+    closes = 10.0 + 0.8 * np.sin(2 * np.pi * t / 40.0) + 0.25 * np.sin(2 * np.pi * t / 11.0)
+    opens = closes - 0.04
+    highs = closes + 0.08
+    lows = closes - 0.08
+    vols = np.full(n, 1_000_000.0)
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe="1d")
+    settings = load_settings()
+    res = analyze_symbol(
+        {"symbol": "TESTCAP", "name": "TESTCAP", "exchange": "sh", "category": "测试"},
+        {"1w": df, "1d": df, "1h": df},
+        settings,
+    )
+    for tf_obj in res["timeframes"].values():
+        kls = tf_obj["key_levels"]
+        assert sum(1 for lv in kls if lv["type"] == "consolidation_zone") <= 2
+        assert sum(1 for lv in kls if lv["type"] == "trendline") <= 2
+        assert sum(1 for lv in kls if lv["type"] == "horizontal_sr") <= 5
+        assert len(tf_obj["patterns"]) <= 1
 

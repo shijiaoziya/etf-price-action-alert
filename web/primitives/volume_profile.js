@@ -1,16 +1,15 @@
 /**
  * volume_profile.js
- * Lightweight Charts v5 Canvas Primitive:
+ * Lightweight Charts v5 Canvas Primitive (pure geometry, zero permanent text):
  * - Semi-transparent right-aligned Volume Profile histogram (computed over recent 250-bar window)
- * - Magenta dashed lines & collision-free tags (>=20px spacing) for vp_poc & leg_vp_poc
- * - Supports multi-timeframe overlay (1w bold 3.0px) and focus/dim alpha control
+ * - Magenta dashed lines for vp_poc & leg_vp_poc
+ * - Registers POC lines into PAHitRegistry for hover highlight & click popup
  */
 (function (global) {
   'use strict';
 
   function computeBinsFromBars(bars, numBins) {
     if (!bars || bars.length === 0) return null;
-    // Match backend 250-bar calculation window
     const calcBars = bars.length > 250 ? bars.slice(-250) : bars;
     let pMin = Infinity;
     let pMax = -Infinity;
@@ -90,7 +89,11 @@
 
     draw(target) {
       const data = this._source._renderData;
-      if (!data) return;
+      const hitReg = global.PAHitRegistry;
+      if (!data) {
+        if (hitReg) hitReg.setEntries('vp', []);
+        return;
+      }
 
       target.useBitmapCoordinateSpace((scope) => {
         const ctx = scope.context;
@@ -98,9 +101,9 @@
         const vRatio = scope.verticalPixelRatio;
         const width = scope.bitmapSize.width;
         const height = scope.bitmapSize.height;
-        const logicalH = height / vRatio;
-        const reg = global.PALabelRegistry;
+        const logicalW = width / hRatio;
 
+        const hitEntries = [];
         ctx.save();
 
         // 1. Histogram bars on the right side (up to 14% of chart width)
@@ -113,68 +116,46 @@
           const x = width - barW;
 
           if (b.isPoc) {
-            ctx.fillStyle = 'rgba(224, 64, 251, 0.36)';
+            ctx.fillStyle = 'rgba(224, 64, 251, 0.30)';
           } else if (b.inVA) {
-            ctx.fillStyle = 'rgba(100, 149, 237, 0.22)';
+            ctx.fillStyle = 'rgba(100, 149, 237, 0.18)';
           } else {
-            ctx.fillStyle = 'rgba(100, 149, 237, 0.10)';
+            ctx.fillStyle = 'rgba(100, 149, 237, 0.08)';
           }
           ctx.fillRect(x, y1, barW, barH);
         }
 
-        // 2. POC horizontal dashed lines + collision-free tags
+        // 2. POC horizontal dashed lines (pure geometry, zero text)
         for (const poc of data.pocs) {
           const yPx = poc.y * vRatio;
           if (yPx < 0 || yPx > height) continue;
+
+          if (poc.level) {
+            hitEntries.push({
+              kind: 'hline',
+              y: poc.y,
+              x1: 0,
+              x2: logicalW,
+              level: poc.level,
+            });
+          }
 
           ctx.save();
           ctx.globalAlpha = poc.alpha;
           const lineCol = poc.isLeg ? 'rgba(255, 128, 171, 0.92)' : 'rgba(224, 64, 251, 0.95)';
           ctx.strokeStyle = lineCol;
-          ctx.lineWidth = (poc.isFocused ? Math.max(3.2, poc.lineWidth + 1.0) : poc.lineWidth) * vRatio;
+          ctx.lineWidth = (poc.isFocused ? Math.max(2.8, poc.lineWidth + 1.2) : poc.lineWidth) * vRatio;
           ctx.setLineDash([7 * hRatio, 4 * hRatio]);
           ctx.beginPath();
           ctx.moveTo(0, yPx);
           ctx.lineTo(width, yPx);
           ctx.stroke();
           ctx.setLineDash([]);
-
-          if (poc.showTag) {
-            const labelY = reg ? reg.allocateY(poc.y, 14, logicalH - 14, 22, poc.isFocused) : poc.y;
-            if (labelY !== null) {
-              const fontSize = Math.round(10.5 * vRatio);
-              ctx.font = `700 ${fontSize}px "Segoe UI", "PingFang SC", sans-serif`;
-              const padX = 6 * hRatio;
-              const tagW = ctx.measureText(poc.tagText).width + padX * 2;
-              const tagH = 16 * vRatio;
-              const tagX = width - tagW - 18 * hRatio;
-              const cy = labelY * vRatio;
-
-              if (Math.abs(cy - yPx) > 2 * vRatio) {
-                ctx.strokeStyle = lineCol;
-                ctx.lineWidth = 1 * vRatio;
-                ctx.setLineDash([2 * hRatio, 2 * hRatio]);
-                ctx.beginPath();
-                ctx.moveTo(tagX - 12 * hRatio, yPx);
-                ctx.lineTo(tagX, cy);
-                ctx.stroke();
-                ctx.setLineDash([]);
-              }
-
-              ctx.fillStyle = poc.isLeg ? 'rgba(194, 24, 91, 0.94)' : 'rgba(156, 39, 176, 0.95)';
-              ctx.beginPath();
-              ctx.roundRect ? ctx.roundRect(tagX, cy - tagH / 2, tagW, tagH, 3 * vRatio) : ctx.rect(tagX, cy - tagH / 2, tagW, tagH);
-              ctx.fill();
-
-              ctx.fillStyle = '#ffffff';
-              ctx.textBaseline = 'middle';
-              ctx.fillText(poc.tagText, tagX + padX, cy);
-            }
-          }
           ctx.restore();
         }
 
         ctx.restore();
+        if (hitReg) hitReg.setEntries('vp', hitEntries);
       });
     }
   }
@@ -204,8 +185,7 @@
       this._pocLevels = [];
       this._opts = {
         showVp: true,
-        onlyNear: false,
-        viewMode: 'focus',
+        farMode: 'dim',
         focusedIds: null,
       };
       this._renderData = null;
@@ -238,42 +218,39 @@
     updateAllViews() {
       if (!this._chart || !this._series || !this._opts.showVp) {
         this._renderData = null;
+        if (global.PAHitRegistry) global.PAHitRegistry.setEntries('vp', []);
         return;
       }
 
       const reg = global.PALabelRegistry;
-      const viewMode = this._opts.viewMode || 'focus';
       const focusedIds = this._opts.focusedIds;
+      const hideFar = this._opts.farMode === 'hide';
 
       const bins = [];
-      if (!this._opts.onlyNear && viewMode !== 'clean') {
-        for (const b of this._binsRaw) {
-          const yLow = this._series.priceToCoordinate(b.pLow);
-          const yHigh = this._series.priceToCoordinate(b.pHigh);
-          if (yLow === null || yHigh === null) continue;
-          bins.push({
-            yLow,
-            yHigh,
-            ratio: b.ratio,
-            isPoc: b.isPoc,
-            inVA: b.inVA,
-          });
-        }
+      for (const b of this._binsRaw) {
+        const yLow = this._series.priceToCoordinate(b.pLow);
+        const yHigh = this._series.priceToCoordinate(b.pHigh);
+        if (yLow === null || yHigh === null) continue;
+        bins.push({
+          yLow,
+          yHigh,
+          ratio: b.ratio,
+          isPoc: b.isPoc,
+          inVA: b.inVA,
+        });
       }
 
       const pocs = [];
       for (const lv of this._pocLevels) {
-        if (this._opts.onlyNear && !lv.is_near_latest) continue;
+        if (hideFar && !lv.is_near_latest) continue;
         const y = this._series.priceToCoordinate(lv.price_ref);
         if (y === null) continue;
         const tf = lv.timeframe || '1d';
-        const tfTag = tf === '1w' ? '[周]' : tf === '1d' ? '[日]' : '[1H]';
         const isFocused = Boolean(focusedIds && focusedIds.has(lv.id));
-        const alpha = reg ? reg.computeAlpha(lv.id, Boolean(lv.is_near_latest), focusedIds, viewMode) : 1.0;
-        const showTag = isFocused || (viewMode === 'focus' ? Boolean(lv.is_near_latest) : viewMode === 'all');
-        const lineWidth = lv._strokeWidth || (tf === '1w' ? 3.0 : tf === '1d' ? 1.6 : 1.2);
-        const interSuffix = lv.is_near_latest && lv.interaction_label ? ` · ${lv.interaction_label}` : '';
+        const alpha = reg ? reg.computeAlpha(lv.id, Boolean(lv.is_near_latest), focusedIds) : 1.0;
+        const lineWidth = reg ? reg.tfLineWidth(tf) : (tf === '1w' ? 2.6 : tf === '1d' ? 1.5 : 1.0);
         pocs.push({
+          level: lv,
           y,
           tf,
           isLeg: lv.type === 'leg_vp_poc',
@@ -281,8 +258,6 @@
           isFocused,
           alpha,
           lineWidth,
-          showTag,
-          tagText: `${tfTag} ${lv.label} ${Number(lv.price_ref).toFixed(3)}${interSuffix}`,
         });
       }
 

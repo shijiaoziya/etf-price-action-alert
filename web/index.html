@@ -3,249 +3,140 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>A股ETF价格行为学关键位雷达</title>
+  <title>A股ETF关键位雷达</title>
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
   <div id="app" class="app-shell">
-    <!-- 顶部工具栏 -->
+    <!-- 极简单行 38px 顶部工具栏 -->
     <header class="topbar">
-      <div class="brand-group">
-        <div class="brand-dot"></div>
-        <div>
-          <h1 class="brand-title">A股ETF价格行为学关键位雷达</h1>
-          <div class="brand-meta" id="reportMeta">正在加载最新报告...</div>
+      <div class="topbar-left">
+        <button class="icon-btn" id="sidebarToggleBtn" title="折叠/展开左侧榜单">◀</button>
+        <div class="symbol-inline">
+          <span class="symbol-name" id="hdrName">--</span>
+          <span class="symbol-code" id="hdrCode">------</span>
+          <span class="symbol-price" id="hdrPrice">--</span>
+          <span class="inter-badge none hidden" id="hdrInterBadge"></span>
         </div>
-      </div>
-
-      <!-- 周期切换 (默认 1d) -->
-      <div class="toolbar-section">
-        <span class="toolbar-label">周期</span>
         <div class="tf-switcher" id="tfSwitcher">
-          <button class="tf-btn" data-tf="1w">周线 1W</button>
-          <button class="tf-btn active" data-tf="1d">日线 1D</button>
-          <button class="tf-btn" data-tf="1h">1小时 1H</button>
+          <button class="tf-btn" data-tf="1w">周</button>
+          <button class="tf-btn active" data-tf="1d">日</button>
+          <button class="tf-btn" data-tf="1h">1H</button>
         </div>
       </div>
 
-      <!-- 视口快捷切换 -->
-      <div class="toolbar-section">
-        <span class="toolbar-label">视口</span>
-        <div class="tf-switcher" id="viewportSwitcher">
-          <button class="tf-btn active" data-bars="150">近150根</button>
-          <button class="tf-btn" data-bars="250">近250根</button>
-          <button class="tf-btn" data-bars="all">全历史(2020~今)</button>
+      <div class="topbar-right">
+        <button class="scope-btn" id="farModeBtn" title="切换远端结构线显示方式">远端: 淡化</button>
+
+        <div class="dropdown-wrap" id="layersDropdownWrap">
+          <button class="scope-btn" id="layersBtn">图层 ▾</button>
+          <div class="dropdown-menu hidden" id="layersMenu">
+            <div class="menu-group-title">视口范围</div>
+            <div class="menu-seg" id="viewportSwitcher">
+              <button class="seg-btn active" data-bars="150">150根</button>
+              <button class="seg-btn" data-bars="250">250根</button>
+              <button class="seg-btn" data-bars="all">全历史</button>
+            </div>
+
+            <div class="menu-group-title">多周期叠加</div>
+            <div class="menu-chips" id="tfOverlayBar">
+              <button class="layer-chip active" data-overlay="1w">周线</button>
+              <button class="layer-chip active" data-overlay="1d">日线</button>
+              <button class="layer-chip active" data-overlay="1h">1H</button>
+            </div>
+
+            <div class="menu-group-title">结构图层</div>
+            <div class="menu-chips" id="layersBar">
+              <button class="layer-chip active" data-layer="hsr">水平线</button>
+              <button class="layer-chip active" data-layer="zones">中枢</button>
+              <button class="layer-chip active" data-layer="gaps">缺口</button>
+              <button class="layer-chip active" data-layer="trendlines">斜线</button>
+              <button class="layer-chip active" data-layer="patterns">形态</button>
+              <button class="layer-chip active" data-layer="fib">黄金分割</button>
+              <button class="layer-chip active" data-layer="vp">VP-POC</button>
+              <button class="layer-chip active" data-layer="climax">爆量日</button>
+              <button class="layer-chip active" data-layer="zigzag">摆动线</button>
+            </div>
+          </div>
         </div>
-      </div>
 
-      <!-- 周期叠加开关 -->
-      <div class="toolbar-section" id="tfOverlayBar">
-        <span class="toolbar-label">叠加</span>
-        <button class="layer-chip active" data-overlay="1w">周线(粗)</button>
-        <button class="layer-chip active" data-overlay="1d">日线(中)</button>
-        <button class="layer-chip active" data-overlay="1h">1h(细)</button>
-      </div>
-
-      <!-- 图层开关 -->
-      <div class="toolbar-section layers-bar" id="layersBar">
-        <button class="layer-chip active" data-layer="zigzag">摆动连线</button>
-        <button class="layer-chip active" data-layer="zones">中枢</button>
-        <button class="layer-chip active" data-layer="gaps">缺口</button>
-        <button class="layer-chip active" data-layer="climax">爆量日</button>
-        <button class="layer-chip active" data-layer="vp">VP-POC</button>
-        <button class="layer-chip active" data-layer="hsr">水平线</button>
-        <button class="layer-chip active" data-layer="trendlines">斜线</button>
-        <button class="layer-chip active" data-layer="patterns">形态</button>
-        <button class="layer-chip active" data-layer="fib">黄金分割</button>
-      </div>
-
-      <!-- 展示模式 & 指标 & 范围切换 & 刷新 -->
-      <div class="toolbar-section toolbar-actions">
-        <div class="indicator-dropdown-wrap" id="indicatorDropdownWrap">
-          <button class="scope-btn" id="indicatorBtn">指标 (fx) ▾</button>
-          <div class="indicator-menu hidden" id="indicatorMenu">
-            <div class="ind-group-title">主图叠加指标</div>
+        <div class="dropdown-wrap" id="indicatorDropdownWrap">
+          <button class="scope-btn" id="indicatorBtn">指标 ▾</button>
+          <div class="dropdown-menu hidden" id="indicatorMenu">
+            <div class="menu-group-title">主图叠加</div>
             <label class="ind-item"><input type="checkbox" data-ind="ma" /> MA (5/10/20/60/120)</label>
-            <label class="ind-item"><input type="checkbox" data-ind="ema" checked /> EMA (20/50/200)</label>
             <label class="ind-item"><input type="checkbox" data-ind="boll" /> BOLL (20, 2)</label>
             <label class="ind-item"><input type="checkbox" data-ind="vwap" /> VWAP</label>
             <label class="ind-item"><input type="checkbox" data-ind="supertrend" /> SuperTrend (10, 3)</label>
-            <div class="ind-group-title" style="margin-top:6px;">原生副图窗格</div>
-            <label class="ind-item"><input type="checkbox" data-ind="vol" checked /> 成交量 VOL + MA20</label>
+            <div class="menu-group-title">底部 / 副图</div>
+            <label class="ind-item"><input type="checkbox" data-ind="vol" checked /> 成交量 (底14%)</label>
             <label class="ind-item"><input type="checkbox" data-ind="macd" /> MACD (12, 26, 9)</label>
             <label class="ind-item"><input type="checkbox" data-ind="rsi" /> RSI (14)</label>
             <label class="ind-item"><input type="checkbox" data-ind="kdj" /> KDJ (9, 3, 3)</label>
-            <label class="ind-item"><input type="checkbox" data-ind="atr" /> ATR (14)</label>
           </div>
         </div>
-        <div class="tf-switcher" id="viewModeSwitcher" title="切换画布防杂糅展示模式">
-          <button class="tf-btn active" data-mode="focus">聚焦做单</button>
-          <button class="tf-btn" data-mode="all">全部高亮</button>
-          <button class="tf-btn" data-mode="clean">纯净骨架</button>
-        </div>
-        <button class="scope-btn" id="scopeToggleBtn" title="切换显示全部250根结构或仅看近价关键位">
-          显示全部结构
-        </button>
+
         <button class="refresh-btn" id="refreshBtn">
           <span class="refresh-icon">↻</span>
-          <span id="refreshBtnText">立即刷新</span>
+          <span id="refreshBtnText">刷新</span>
         </button>
       </div>
     </header>
 
-    <!-- 主体三栏布局 -->
-    <main class="workspace">
-      <!-- 左侧榜单栏 -->
-      <aside class="sidebar-left">
+    <!-- 主体两栏布局（左侧极简榜单 + 最大化主图） -->
+    <main class="workspace" id="workspace">
+      <aside class="sidebar-left" id="sidebarLeft">
         <div class="filter-panel">
           <div class="search-box">
             <input
               type="text"
               id="searchInput"
-              placeholder="搜索 ETF 代码或名称 (如 510300 / 芯片)..."
+              placeholder="搜索代码或名称..."
               autocomplete="off"
             />
-            <span class="search-count" id="listCountBadge">0 / 120</span>
           </div>
-
           <div class="filter-row" id="categoryFilters">
             <button class="pill active" data-cat="all">全部</button>
             <button class="pill" data-cat="行业">行业</button>
-            <button class="pill" data-cat="宽基策略">宽基策略</button>
+            <button class="pill" data-cat="宽基策略">宽基</button>
             <button class="pill" data-cat="跨境">跨境</button>
             <button class="pill" data-cat="商品">商品</button>
-          </div>
-
-          <div class="filter-row" id="interactionFilters">
-            <button class="pill active" data-inter="all">全部交互</button>
-            <button class="pill" data-inter="approaching">即将到达</button>
-            <button class="pill" data-inter="breakout">突破</button>
-            <button class="pill" data-inter="fakeout">假突破</button>
-            <button class="pill" data-inter="breakout_retest">突破回踩</button>
           </div>
         </div>
 
         <div class="etf-list" id="etfList">
-          <div class="empty-hint">正在加载榜单...</div>
+          <div class="empty-hint">加载中...</div>
         </div>
       </aside>
 
-      <!-- 中间主图区 -->
       <section class="chart-stage">
-        <div class="symbol-header" id="symbolHeader">
-          <div class="symbol-title-wrap">
-            <span class="symbol-rank" id="hdrRank">#-</span>
-            <span class="symbol-name" id="hdrName">--</span>
-            <span class="symbol-code" id="hdrCode">------</span>
-            <span class="symbol-cat" id="hdrCat">--</span>
-            <span class="inter-badge none" id="hdrInterBadge">--</span>
-          </div>
-          <div class="symbol-metrics">
-            <div class="metric-item">
-              <span class="metric-k">最新价(后复权)</span>
-              <span class="metric-v" id="hdrPrice">--</span>
-            </div>
-            <div class="metric-item">
-              <span class="metric-k">日线ATR(14)</span>
-              <span class="metric-v" id="hdrAtr">--</span>
-            </div>
-            <div class="metric-item">
-              <span class="metric-k">近价容差</span>
-              <span class="metric-v" id="hdrProx">--</span>
-            </div>
-            <div class="metric-item">
-              <span class="metric-k">共振总分</span>
-              <span class="metric-v score-highlight" id="hdrScore">--</span>
-            </div>
-          </div>
-        </div>
-
-        <div class="crosshair-bar" id="crosshairBar">
-          <span>移动光标查看 K 线 OHLCV 详情</span>
-        </div>
-
         <div class="chart-body-row">
-          <div class="drawing-toolbar" id="drawingToolbar" title="交互式画图工具栏 (支持 Ctrl+Z 撤销 / Delete 删除)">
+          <div class="drawing-toolbar" id="drawingToolbar" title="画图工具栏 (Ctrl+Z 撤销 / Delete 删除)">
             <button class="draw-btn active" data-tool="select" title="指针/拖动 (Esc)">↖</button>
             <button class="draw-btn" data-tool="hline" title="水平线">―</button>
             <button class="draw-btn" data-tool="trendline" title="趋势线">╱</button>
             <button class="draw-btn" data-tool="rect" title="矩形框">▭</button>
-            <button class="draw-btn" data-tool="fib" title="自定义斐波那契">φ</button>
-            <button class="draw-btn" data-tool="measure" title="价格/K线测距尺">📏</button>
+            <button class="draw-btn" data-tool="fib" title="斐波那契">φ</button>
+            <button class="draw-btn" data-tool="measure" title="测距尺">📏</button>
             <div class="draw-sep"></div>
             <button class="draw-btn action" data-action="undo" title="撤销 (Ctrl+Z)">↶</button>
             <button class="draw-btn action" data-action="delete" title="删除选中 (Delete)">✕</button>
-            <button class="draw-btn action" data-action="clear" title="清空当前周期画图">🗑</button>
+            <button class="draw-btn action" data-action="clear" title="清空画图">🗑</button>
           </div>
-          <div class="chart-wrapper">
+
+          <div class="chart-wrapper" id="chartWrapper">
             <div id="chartContainer" class="chart-container"></div>
-            <div class="chart-loading hidden" id="chartLoading">加载 K 线与价格行为学结构...</div>
+            <div id="levelPopover" class="level-popover hidden"></div>
+            <div class="chart-loading hidden" id="chartLoading">加载中...</div>
           </div>
         </div>
       </section>
-
-      <!-- 右侧结构明细面板 -->
-      <aside class="sidebar-right">
-        <div class="detail-card">
-          <div class="detail-card-head">
-            <span>多周期共振拆解</span>
-            <span class="weight-hint">周×3 · 日×2 · 1h×1</span>
-          </div>
-          <div class="score-breakdown" id="scoreBreakdown">
-            <div class="sb-cell">
-              <div class="sb-tf">周线 1W (×3)</div>
-              <div class="sb-val" id="sb1w">0</div>
-            </div>
-            <div class="sb-cell">
-              <div class="sb-tf">日线 1D (×2)</div>
-              <div class="sb-val" id="sb1d">0</div>
-            </div>
-            <div class="sb-cell">
-              <div class="sb-tf">1小时 1H (×1)</div>
-              <div class="sb-val" id="sb1h">0</div>
-            </div>
-            <div class="sb-cell total">
-              <div class="sb-tf">总分</div>
-              <div class="sb-val" id="sbTotal">0</div>
-            </div>
-          </div>
-        </div>
-
-        <div class="detail-card">
-          <div class="detail-card-head">
-            <span>价格共振簇 (悬停/点击聚焦)</span>
-            <button class="clear-focus-btn hidden" id="clearFocusBtn">取消聚焦</button>
-          </div>
-          <div class="levels-list compact" id="clustersList">
-            <div class="empty-hint">暂无价格共振簇</div>
-          </div>
-        </div>
-
-        <div class="detail-card flex-grow">
-          <div class="detail-card-head">
-            <span>近价命中关键位</span>
-            <span class="near-count-tag" id="nearLevelsCount">0 项</span>
-          </div>
-          <div class="levels-list" id="nearLevelsList">
-            <div class="empty-hint">暂无近价命中结构</div>
-          </div>
-        </div>
-
-        <div class="detail-card ai-card" id="aiNoteCard">
-          <div class="detail-card-head">
-            <span>AI 结构复核笔记</span>
-            <span class="ai-tag" id="aiStatusTag">可选</span>
-          </div>
-          <div class="ai-note-body" id="aiNoteBody">未开启 AI 复核或当前标的未触发复核。</div>
-        </div>
-      </aside>
     </main>
   </div>
 
-  <!-- Toast 提示 -->
   <div id="toast" class="toast hidden"></div>
 
-  <!-- 本地离线依赖 (零外网 CDN) -->
+  <!-- 本地离线依赖 (相对路径，兼容 GitHub Pages 子路径) -->
   <script src="./vendor/lightweight-charts.standalone.production.js"></script>
   <script src="./primitives/horizontal_zone.js"></script>
   <script src="./primitives/trendline_pattern.js"></script>

@@ -17,12 +17,12 @@ def detect_horizontal_sr(
     pivots: list[SwingPoint],
     timeframe: str,
     recent_k: int = 5,
-    max_levels: int = 7,
+    max_levels: int = 5,
 ) -> list[dict]:
-    """Cluster swing highs/lows within 0.6*ATR into horizontal S/R levels.
+    """Cluster swing highs/lows within 0.8*ATR into horizontal S/R levels.
 
-    Force-guarantees inclusion of the window's absolute highest high, absolute lowest low,
-    and top 2 most prominent major swing highs/lows so distant key tops/bottoms are never missed.
+    Force-guarantees inclusion of the window's absolute highest high and absolute lowest low,
+    then fills remaining slots with highest SNR multi-touch levels deduplicated within 0.8*ATR.
     """
     if df.empty:
         return []
@@ -65,18 +65,16 @@ def detect_horizontal_sr(
         (abs_high_pt, "前高(区间最高)"),
         (abs_low_pt, "前低(区间最低)"),
     ]
-    for mh in major_highs[:3]:
-        mandatory_anchors.append((mh, "重要高点阻力"))
-    for ml in major_lows[:3]:
-        mandatory_anchors.append((ml, "重要低点支撑"))
 
-    # 2. Regular pool of recent swings + pivots
+    # 2. Regular pool of recent swings + pivots + top major highs/lows
     pool: list[SwingPoint] = []
+    pool.extend(major_highs[:3])
+    pool.extend(major_lows[:3])
     pool.extend(extract_recent_k_swings(swing_highs, recent_k))
     pool.extend(extract_recent_k_swings(swing_lows, recent_k))
     pool.extend(extract_recent_k_swings(pivots, recent_k * 2))
 
-    cluster_tol = 0.6 * mean_atr
+    cluster_tol = 0.8 * mean_atr
     touch_tol = 0.40 * mean_atr
 
     def _count_bar_touches(level_price: float) -> int:
@@ -108,9 +106,8 @@ def detect_horizontal_sr(
                 "priority": 10.0 + min(touches, 5),
             }
         )
-        if len(selected) >= 4:
-            # Reserve at least 4 slots for mandatory extremes (abs H/L + top major H/L),
-            # remaining slots filled by multi-touch clusters below
+        if len(selected) >= 2:
+            # Guarantee absolute high and absolute low; fill remaining slots with strongest multi-touch clusters
             break
 
     # Cluster remaining pool within 0.6 * ATR
@@ -187,7 +184,7 @@ def detect_trendlines(
     pivots: list[SwingPoint] | None = None,
     timeframe: str = "1d",
     recent_k: int = 8,
-    max_per_side: int = 2,
+    max_per_side: int = 1,
 ) -> list[dict]:
     """Fit rising support and falling resistance trendlines with strict body non-penetration."""
     n = len(df)
@@ -342,7 +339,7 @@ def detect_classic_patterns(
     atr: pd.Series,
     pivots: list[SwingPoint],
     timeframe: str,
-    max_patterns: int = 2,
+    max_patterns: int = 1,
 ) -> tuple[list[dict], list[dict]]:
     """Detect M-top, W-bottom, Head & Shoulders Top/Bottom from ZigZag major pivots.
 

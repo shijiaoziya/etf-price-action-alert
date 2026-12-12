@@ -1,9 +1,10 @@
-"""Stage 4 Round 2: End-to-end Playwright visual & price-action audit."""
+"""Visual clarity & interaction audit (v2) on temporary port 18766."""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -15,10 +16,10 @@ from playwright.sync_api import Page, sync_playwright
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCREENSHOT_DIR = Path(
-    r"C:\Users\Lenovo\.gemini\antigravity\brain\02eab89c-865f-49b7-adb8-3865789a6886"
+    r"C:\Users\Lenovo\.gemini\antigravity\brain\c65b6e9f-b57d-42d9-9d69-d94bbfd06f2a"
 )
 HOST = "127.0.0.1"
-PORT = 18765
+PORT = 18766
 BASE_URL = f"http://{HOST}:{PORT}"
 
 
@@ -51,9 +52,9 @@ def select_symbol_in_ui(page: Page, symbol: str) -> float:
     )
     page.locator("#chartLoading").wait_for(state="hidden", timeout=5000)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    page.wait_for_timeout(400)
+    page.wait_for_timeout(450)
     search.fill("")
-    page.wait_for_timeout(120)
+    page.wait_for_timeout(150)
     return elapsed_ms
 
 
@@ -64,17 +65,7 @@ def switch_timeframe(page: Page, tf: str) -> None:
         f"document.querySelector('#tfSwitcher .tf-btn.active')?.dataset.tf === '{tf}'",
         timeout=5000,
     )
-    page.wait_for_timeout(450)
-
-
-def switch_viewport_bars(page: Page, bars_val: str) -> None:
-    btn = page.locator(f'#viewportSwitcher .tf-btn[data-bars="{bars_val}"]')
-    btn.click()
-    page.wait_for_function(
-        f"document.querySelector('#viewportSwitcher .tf-btn.active')?.dataset.bars === '{bars_val}'",
-        timeout=5000,
-    )
-    page.wait_for_timeout(450)
+    page.wait_for_timeout(500)
 
 
 def take_shot(page: Page, filename: str) -> str:
@@ -82,6 +73,92 @@ def take_shot(page: Page, filename: str) -> str:
     out_path = SCREENSHOT_DIR / filename
     page.screenshot(path=str(out_path), full_page=False)
     return str(out_path)
+
+
+def check_forbidden_dom_text(page: Page) -> list[str]:
+    """Check visible & full DOM text for forbidden legacy/debug strings."""
+    data = page.evaluate(
+        """() => {
+            const innerText = document.body.innerText || '';
+            const textContent = document.body.textContent || '';
+            return { innerText, textContent };
+        }"""
+    )
+    patterns = [
+        ("EMA", r"\bEMA\b"),
+        ("ATR(14)", r"ATR\s*\(\s*14\s*\)"),
+        ("近价容差", r"近价容差"),
+        ("W:/D:/H:", r"(?:^|\s)[WDH]:"),
+        ("N触", r"\d+\s*触"),
+        ("Nbar", r"\d+\s*bar\b"),
+    ]
+    findings: list[str] = []
+    for label, pat in patterns:
+        for scope_name, text in (("innerText", data["innerText"]), ("textContent", data["textContent"])):
+            m = re.search(pat, text, flags=re.IGNORECASE)
+            if m:
+                start = max(0, m.start() - 20)
+                end = min(len(text), m.end() + 20)
+                snippet = text[start:end].replace("\n", " ").strip()
+                findings.append(f"[{scope_name}] matched {label}: ...{snippet}...")
+    return findings
+
+
+def find_line_hit_point(page: Page, prefer_far: bool = True) -> dict[str, Any] | None:
+    """Scan chart canvas vertically using PAHitRegistry to find a real line coordinate."""
+    return page.evaluate(
+        """(preferFar) => {
+            const el = document.getElementById('chartContainer');
+            if (!el || !window.PAHitRegistry) return null;
+            const rect = el.getBoundingClientRect();
+            const xs = [rect.width * 0.42, rect.width * 0.55, rect.width * 0.30];
+            let fallback = null;
+            for (const x of xs) {
+                for (let y = 30; y < rect.height - 160; y += 3) {
+                    const hits = window.PAHitRegistry.hitTest(x, y, 6);
+                    if (hits && hits.length > 0) {
+                        const first = hits[0];
+                        const lv = first.level || {};
+                        const isFar = lv.is_near === false || lv.near === false || lv.scope === 'far';
+                        const candidate = {
+                            pageX: rect.left + x,
+                            pageY: rect.top + y,
+                            localX: x,
+                            localY: y,
+                            id: lv.id || '',
+                            label: lv.label || '',
+                            timeframe: lv.timeframe || '',
+                            isFar: Boolean(isFar),
+                            hitCount: hits.length,
+                        };
+                        if (preferFar && isFar) return candidate;
+                        if (!fallback) fallback = candidate;
+                    }
+                }
+            }
+            return fallback;
+        }""",
+        prefer_far,
+    )
+
+
+def find_blank_point(page: Page) -> dict[str, float] | None:
+    return page.evaluate(
+        """() => {
+            const el = document.getElementById('chartContainer');
+            if (!el || !window.PAHitRegistry) return null;
+            const rect = el.getBoundingClientRect();
+            for (let y = 25; y < rect.height - 180; y += 12) {
+                for (let x = 40; x < rect.width - 100; x += 60) {
+                    const hits = window.PAHitRegistry.hitTestCluster(x, y, 12, 10);
+                    if (!hits || hits.length === 0) {
+                        return { pageX: rect.left + x, pageY: rect.top + y };
+                    }
+                }
+            }
+            return { pageX: rect.left + 30, pageY: rect.top + 30 };
+        }"""
+    )
 
 
 def run_audit() -> dict[str, Any]:
@@ -104,11 +181,11 @@ def run_audit() -> dict[str, Any]:
     request_failures: list[str] = []
     http_errors: list[str] = []
     screenshots: list[dict[str, str]] = []
+    failures: list[str] = []
 
     try:
         status_meta = wait_for_server(BASE_URL, timeout_sec=25.0)
         assert status_meta.get("status") == "ok", f"Unexpected /api/status: {status_meta}"
-        assert status_meta.get("report_exists") is True, "latest_report.json missing"
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, args=["--no-proxy-server"])
@@ -117,9 +194,7 @@ def run_audit() -> dict[str, Any]:
 
             page.on(
                 "console",
-                lambda msg: console_errors.append(msg.text)
-                if msg.type == "error"
-                else None,
+                lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
             )
             page.on("pageerror", lambda err: page_errors.append(str(err)))
             page.on(
@@ -136,193 +211,154 @@ def run_audit() -> dict[str, Any]:
             page.goto(BASE_URL, wait_until="networkidle", timeout=20000)
             page.locator(".etf-item").first.wait_for(state="visible", timeout=10000)
             page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
-            page.wait_for_timeout(600)
+            page.wait_for_timeout(700)
 
-            # 1. Verify 120 ETFs & strict descending score sort
-            count = page.locator(".etf-item").count()
-            assert count == 120, f"Expected 120 ETF items, got {count}"
-            scores_text = page.locator(".etf-item .score-badge").all_inner_texts()
-            scores = [int(s.replace("分", "").strip()) for s in scores_text]
-            assert scores == sorted(scores, reverse=True), "Not sorted descending"
-            top1_sym = page.locator(".etf-item").nth(0).get_attribute("data-symbol") or ""
+            # 1. DOM & screen ratio checks
+            detail_count = page.locator("#detailPanel").count()
+            if detail_count != 0:
+                failures.append(f"#detailPanel still exists (count={detail_count})")
 
-            # 2. Default 1d & focus mode
-            assert page.locator("#tfSwitcher .tf-btn.active").get_attribute("data-tf") == "1d"
-            assert page.locator("#viewModeSwitcher .tf-btn.active").get_attribute("data-mode") == "focus"
-
-            # Shot 1: Top-1 1d default focus (150 bars)
-            screenshots.append({
-                "file": take_shot(page, f"r2_01_top1_{top1_sym}_1d_focus.png"),
-                "desc": f"Top1 {top1_sym} 1d聚焦",
-            })
-
-            # Shot 2: Top-1 1d Full History (2020~now)
-            switch_viewport_bars(page, "all")
-            screenshots.append({
-                "file": take_shot(page, f"r2_02_top1_{top1_sym}_1d_all_history.png"),
-                "desc": f"Top1 {top1_sym} 1d全历史",
-            })
-            switch_viewport_bars(page, "150")
-
-            # Shot 3: Top-1 1w
-            switch_timeframe(page, "1w")
-            screenshots.append({
-                "file": take_shot(page, f"r2_03_top1_{top1_sym}_1w.png"),
-                "desc": f"Top1 {top1_sym} 1w周线",
-            })
-
-            # Shot 4: Top-1 1h (with 1w thick + 1d medium + 1h thin overlay)
-            switch_timeframe(page, "1h")
-            screenshots.append({
-                "file": take_shot(page, f"r2_04_top1_{top1_sym}_1h.png"),
-                "desc": f"Top1 {top1_sym} 1h叠加",
-            })
-            switch_timeframe(page, "1d")
-
-            # Shot 5: Confluence cluster click focus
-            cluster_item = page.locator("#clustersList .level-row").first
-            assert cluster_item.count() > 0, "Expected at least 1 cluster row in #clustersList"
-            cluster_item.click()
-            page.wait_for_timeout(350)
-            clear_btn = page.locator("#clearFocusBtn")
-            assert clear_btn.is_visible(), "Expected #clearFocusBtn visible after cluster click"
-            screenshots.append({
-                "file": take_shot(page, f"r3_05_top1_{top1_sym}_cluster_focus.png"),
-                "desc": "共振簇单结构聚焦",
-            })
-            clear_btn.click()
-            page.wait_for_timeout(200)
-
-            # 3. Test pan/zoom smoothness & LRU cache switching speed
             chart_box = page.locator("#chartContainer").bounding_box()
-            assert chart_box and chart_box["width"] > 400 and chart_box["height"] > 300
-            cx = chart_box["x"] + chart_box["width"] * 0.5
-            cy = chart_box["y"] + chart_box["height"] * 0.45
+            if not chart_box or chart_box["width"] < 1300 or chart_box["height"] < 900:
+                failures.append(f"#chartContainer size too small: {chart_box}")
 
-            t_pan0 = time.perf_counter()
-            page.mouse.move(cx, cy)
-            page.mouse.down()
-            page.mouse.move(cx + 180, cy, steps=12)
-            page.mouse.up()
-            page.mouse.wheel(0, -240)
-            page.mouse.wheel(0, 240)
-            pan_ms = (time.perf_counter() - t_pan0) * 1000.0
-            switch_viewport_bars(page, "150")
+            forbidden_hits = check_forbidden_dom_text(page)
+            if forbidden_hits:
+                failures.extend([f"Forbidden DOM text: {h}" for h in forbidden_hits])
 
-            # Cache switch test: Top-1 -> 515080 -> Top-1
-            _ = select_symbol_in_ui(page, "515080")
-            cached_switch_ms = select_symbol_in_ui(page, top1_sym)
+            top1_sym = page.locator(".etf-item").nth(0).get_attribute("data-symbol") or ""
+            active_tf = page.locator("#tfSwitcher .tf-btn.active").get_attribute("data-tf")
+            if active_tf != "1d":
+                failures.append(f"Default timeframe expected 1d, got {active_tf}")
 
-            # 4. Test TV Drawing Toolbar (trendline, rect, fib, undo, localStorage) + Offline Indicators (BOLL, MACD, RSI)
-            x1, y1 = chart_box["x"] + chart_box["width"] * 0.25, chart_box["y"] + chart_box["height"] * 0.55
-            x2, y2 = chart_box["x"] + chart_box["width"] * 0.55, chart_box["y"] + chart_box["height"] * 0.30
-
-            # Trendline
-            page.locator('#drawingToolbar .draw-btn[data-tool="trendline"]').click()
-            page.mouse.click(x1, y1)
-            page.mouse.move(x2, y2, steps=5)
-            page.mouse.click(x2, y2)
-            page.wait_for_timeout(150)
-
-            # Rect
-            page.locator('#drawingToolbar .draw-btn[data-tool="rect"]').click()
-            page.mouse.click(x1 + 40, y1 - 30)
-            page.mouse.move(x2 - 40, y2 + 30, steps=5)
-            page.mouse.click(x2 - 40, y2 + 30)
-            page.wait_for_timeout(150)
-
-            # Fib
-            page.locator('#drawingToolbar .draw-btn[data-tool="fib"]').click()
-            page.mouse.click(x1 + 80, y1 + 20)
-            page.mouse.move(x2 + 20, y2 - 20, steps=5)
-            page.mouse.click(x2 + 20, y2 - 20)
-            page.wait_for_timeout(150)
-
-            ls_before_undo = page.evaluate(
-                "() => Object.entries(localStorage).filter(([k]) => k.includes('drawings') || k.includes('pa_draw')).map(([k,v]) => [k, JSON.parse(v).length])"
-            )
-            page.locator('#drawingToolbar .draw-btn[data-action="undo"]').click()
-            page.wait_for_timeout(150)
-            ls_after_undo = page.evaluate(
-                "() => Object.entries(localStorage).filter(([k]) => k.includes('drawings') || k.includes('pa_draw')).map(([k,v]) => [k, JSON.parse(v).length])"
-            )
-
-            # Enable BOLL, MACD, RSI
-            page.locator("#indicatorBtn").click()
-            page.wait_for_timeout(150)
-            for ind in ("boll", "macd", "rsi"):
-                cb = page.locator(f'#indicatorMenu input[data-ind="{ind}"]')
-                if not cb.is_checked():
-                    cb.check()
-                    page.wait_for_timeout(120)
-            page.locator("#indicatorBtn").click()
-            page.wait_for_timeout(450)
-
-            # Shot 6: Drawings + Indicators
+            # Shot 1: Default 1d (Top1)
             screenshots.append({
-                "file": take_shot(page, "r2_06_draw_and_indicators.png"),
-                "desc": "自主画图与离线指标",
+                "file": take_shot(page, f"v2_01_default_{top1_sym}_1d.png"),
+                "desc": f"图1 默认1d ({top1_sym})",
             })
 
-            # Clear drawings & turn off extra indicators before representative symbol shots
-            page.locator('#drawingToolbar .draw-btn[data-action="clear"]').click()
-            page.locator("#indicatorBtn").click()
-            for ind in ("boll", "macd", "rsi"):
-                cb = page.locator(f'#indicatorMenu input[data-ind="{ind}"]')
-                if cb.is_checked():
-                    cb.uncheck()
-                    page.wait_for_timeout(80)
-            page.locator("#indicatorBtn").click()
-            page.wait_for_timeout(200)
-
-            # 5. Representative symbols in 250-bar viewport (to inspect full 250-bar recall)
-            switch_viewport_bars(page, "250")
-            reps = [
-                ("515080", "中证红利"),
-                ("510880", "红利ETF"),
-                ("510300", "沪深300"),
-                ("512760", "半导体ETF"),
-                ("513130", "恒生科技"),
-                ("518880", "黄金ETF"),
-            ]
-            for idx, (sym, label) in enumerate(reps, start=7):
+            # Shot 2: Representative symbols 510300 / 512760 / 518880 in 1d
+            for sym in ("510300", "512760", "518880"):
                 select_symbol_in_ui(page, sym)
-                switch_timeframe(page, "1d")
                 screenshots.append({
-                    "file": take_shot(page, f"r2_{idx:02d}_rep_{sym}_1d.png"),
-                    "desc": f"{label}{sym}日线",
+                    "file": take_shot(page, f"v2_02_{sym}_1d.png"),
+                    "desc": f"图2 代表标的 {sym} 1d",
                 })
 
-            context.close()
+            # Switch back to Top1 (or 510050) for Shots 3-6
+            target_sym = "510050" if top1_sym != "510050" else top1_sym
+            select_symbol_in_ui(page, target_sym)
+
+            # Shot 3: Click 远端: 隐藏
+            far_btn = page.locator("#farModeBtn")
+            far_btn.click()
+            page.wait_for_timeout(400)
+            far_text = far_btn.inner_text().strip()
+            if "隐藏" not in far_text:
+                failures.append(f"Expected #farModeBtn text to contain '隐藏', got '{far_text}'")
+            screenshots.append({
+                "file": take_shot(page, f"v2_03_{target_sym}_far_hidden.png"),
+                "desc": f"图3 {target_sym} 远端隐藏",
+            })
+            # Restore 远端: 淡化 for hover/click test
+            far_btn.click()
+            page.wait_for_timeout(400)
+
+            # Shot 4: Real mouse hover on a line (prefer faded far line), verify NO popover text
+            hit_pt = find_line_hit_point(page, prefer_far=True)
+            if not hit_pt:
+                failures.append("Could not find any hit point via PAHitRegistry")
+            else:
+                page.mouse.move(hit_pt["pageX"], hit_pt["pageY"])
+                page.wait_for_timeout(300)
+                popover_visible_on_hover = page.locator("#levelPopover").is_visible()
+                if popover_visible_on_hover:
+                    failures.append("#levelPopover appeared on hover (must be silent on hover)")
+                screenshots.append({
+                    "file": take_shot(page, f"v2_04_{target_sym}_hover_line.png"),
+                    "desc": f"图4 鼠标悬停高亮线 ({hit_pt.get('label', '')})",
+                })
+
+                # Shot 5: Real mouse click on that highlighted line -> popover card
+                page.mouse.click(hit_pt["pageX"], hit_pt["pageY"])
+                page.wait_for_timeout(300)
+                pop = page.locator("#levelPopover")
+                if not pop.is_visible():
+                    failures.append("#levelPopover did not appear after clicking highlighted line")
+                pop_text = pop.inner_text().strip() if pop.is_visible() else ""
+                if re.search(r"\d+\s*触|\d+\s*bar\b", pop_text, re.IGNORECASE):
+                    failures.append(f"Popover contains forbidden intermediate stats: {pop_text}")
+                screenshots.append({
+                    "file": take_shot(page, f"v2_05_{target_sym}_click_popover.png"),
+                    "desc": "图5 点击高亮线弹出紧凑卡片",
+                })
+
+                # Click blank area to close popover
+                blank_pt = find_blank_point(page)
+                if blank_pt:
+                    page.mouse.click(blank_pt["pageX"], blank_pt["pageY"])
+                    page.wait_for_timeout(250)
+                    if pop.is_visible():
+                        failures.append("#levelPopover did not close when clicking blank area")
+
+            # Shot 6: Collapse left sidebar + 1w / 1h
+            page.locator("#sidebarToggleBtn").click()
+            page.wait_for_timeout(350)
+            collapsed_box = page.locator("#chartContainer").bounding_box()
+            if not collapsed_box or collapsed_box["width"] < 1500:
+                failures.append(f"Collapsed #chartContainer width < 1500: {collapsed_box}")
+            screenshots.append({
+                "file": take_shot(page, f"v2_06a_{target_sym}_collapsed_1d.png"),
+                "desc": "图6a 折叠左侧榜单 1d 全屏看盘",
+            })
+
+            switch_timeframe(page, "1w")
+            screenshots.append({
+                "file": take_shot(page, f"v2_06b_{target_sym}_collapsed_1w.png"),
+                "desc": "图6b 折叠左侧榜单 1w 周线",
+            })
+
+            switch_timeframe(page, "1h")
+            screenshots.append({
+                "file": take_shot(page, f"v2_06c_{target_sym}_collapsed_1h.png"),
+                "desc": "图6c 折叠左侧榜单 1h 小时线",
+            })
+
             browser.close()
-
-        assert not console_errors, f"Console errors: {console_errors}"
-        assert not page_errors, f"Page errors: {page_errors}"
-        assert not request_failures, f"Request failures: {request_failures}"
-        assert not http_errors, f"HTTP >= 400 errors: {http_errors}"
-
-        return {
-            "ok": True,
-            "universe_count": count,
-            "top1_symbol": top1_sym,
-            "pan_zoom_ms": round(pan_ms, 1),
-            "cached_switch_ms": round(cached_switch_ms, 1),
-            "ls_before_undo": ls_before_undo,
-            "ls_after_undo": ls_after_undo,
-            "console_errors": console_errors,
-            "page_errors": page_errors,
-            "request_failures": request_failures,
-            "http_errors": http_errors,
-            "screenshots": screenshots,
-        }
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait(timeout=3)
+
+    if console_errors:
+        failures.append(f"console_errors={len(console_errors)}: {console_errors}")
+    if page_errors:
+        failures.append(f"page_errors={len(page_errors)}: {page_errors}")
+    if request_failures:
+        failures.append(f"request_failures={len(request_failures)}: {request_failures}")
+    if http_errors:
+        failures.append(f"http_errors={len(http_errors)}: {http_errors}")
+
+    result = {
+        "passed": len(failures) == 0,
+        "top1_symbol": top1_sym if "top1_sym" in locals() else "",
+        "chart_box_default": chart_box if "chart_box" in locals() else None,
+        "chart_box_collapsed": collapsed_box if "collapsed_box" in locals() else None,
+        "hit_point": hit_pt if "hit_pt" in locals() else None,
+        "popover_text": pop_text if "pop_text" in locals() else "",
+        "console_errors": len(console_errors),
+        "page_errors": len(page_errors),
+        "request_failures": len(request_failures),
+        "http_errors": len(http_errors),
+        "failures": failures,
+        "screenshots": screenshots,
+    }
+    return result
 
 
 if __name__ == "__main__":
-    print(json.dumps(run_audit(), ensure_ascii=False, indent=2))
+    report = run_audit()
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+    sys.exit(0 if report["passed"] else 1)

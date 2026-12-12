@@ -23,6 +23,7 @@ from src.price_action.swings import (
     find_minor_swings,
     find_zigzag_pivots,
     format_bar_time,
+    to_unix_ts,
 )
 from src.price_action.volume_profile import compute_window_vp_poc
 from src.price_action.zones import (
@@ -67,6 +68,7 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
     vol_spike_mult = float(analysis_cfg.get("volume_spike_mult", 3.0))
     recent_k = int(analysis_cfg.get("swing", {}).get("recent_k_levels", 5))
     fib_ratios = tuple(float(r) for r in analysis_cfg.get("fibonacci_ratios", [0.382, 0.5, 0.618]))
+    ma_periods = [int(p) for p in analysis_cfg.get("ma_key_periods", [5, 10, 20, 60, 100, 250])]
 
     if df.empty:
         return {
@@ -83,9 +85,42 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
             "swings": {"highs": [], "lows": [], "pivots": []},
             "_df": df,
             "_atr": pd.Series(dtype="float64"),
+            "_ma_candidates": [],
         }
 
-    df_win = df.sort_values("timestamp").tail(lookback).reset_index(drop=True)
+    # Compute full-history SMA(p) BEFORE tail(lookback) so MA100/MA250 are mathematically exact.
+    full_df = df.sort_values("timestamp").reset_index(drop=True)
+    df_win = full_df.tail(lookback).reset_index(drop=True)
+    win_start_ts = to_unix_ts(df_win["timestamp"].iloc[0])
+    win_end_ts = to_unix_ts(df_win["timestamp"].iloc[-1])
+    tf_cn_map = {"1w": "周", "1d": "日", "1h": "1H"}
+    tf_cn = tf_cn_map.get(timeframe, timeframe)
+
+    ma_candidates: list[dict[str, Any]] = []
+    full_close = full_df["close"].astype(float)
+    for p in ma_periods:
+        if len(full_df) < p:
+            continue
+        sma_val = full_close.rolling(p).mean().iloc[-1]
+        if pd.isna(sma_val):
+            continue
+        ma_price = round(float(sma_val), 4)
+        ma_candidates.append(
+            {
+                "id": f"{timeframe}_ma_{p}",
+                "timeframe": timeframe,
+                "category": "ma_level",
+                "type": f"ma_{p}",
+                "kind": "ma_curve",
+                "label": f"{tf_cn}MA{p}",
+                "meta": {"period": p},
+                "price_ref": ma_price,
+                "price_low": ma_price,
+                "price_high": ma_price,
+                "start_ts": win_start_ts,
+                "end_ts": win_end_ts,
+            }
+        )
     atr = compute_atr(df_win, period=atr_period)
     vol_ma20 = compute_volume_ma(df_win, period=vol_ma_period)
 
@@ -133,6 +168,7 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
         },
         "_df": df_win,
         "_atr": atr,
+        "_ma_candidates": ma_candidates,
     }
 
 
@@ -234,6 +270,11 @@ def analyze_symbol(
         res = tf_results[tf]
         df_tf = res.pop("_df")
         atr_tf = res.pop("_atr")
+        ma_cands = res.pop("_ma_candidates", [])
+        if latest_close > 0:
+            for cand in ma_cands:
+                if abs(latest_close - float(cand["price_ref"])) <= prox:
+                    res["key_levels"].append(cand)
         w = int(weights.get(tf, 1))
         hit_count = 0
 
