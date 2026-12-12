@@ -37,6 +37,7 @@
     "atr_period": 14,
     "volume_ma_period": 20,
     "volume_spike_mult": 3.0,
+    "vp_bins": 144,
     "proximity": {
       "prox_atr_mult": 1.5,
       "prox_pct_min": 0.025

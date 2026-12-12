@@ -125,6 +125,14 @@
       if (entry.kind === 'rect') {
         return distToRectBoundary(px, py, entry.x1, entry.y1, entry.x2, entry.y2);
       }
+      if (entry.kind === 'filled_rect') {
+        const left = Math.min(entry.x1, entry.x2);
+        const right = Math.max(entry.x1, entry.x2);
+        const top = Math.min(entry.y1, entry.y2);
+        const bottom = Math.max(entry.y1, entry.y2);
+        if (px >= left && px <= right && py >= top && py <= bottom) return 0;
+        return distToRectBoundary(px, py, left, top, right, bottom);
+      }
       return Infinity;
     },
 
@@ -236,7 +244,7 @@
       if (focusedSet && focusedSet.has(itemId)) {
         return 1.0;
       }
-      return isNear ? 1.0 : 0.13;
+      return isNear ? 1.0 : 0.20;
     },
   };
 
@@ -306,7 +314,7 @@
             strokeStyle = item.tf === '1w' ? 'rgba(195, 155, 255, 0.95)' : 'rgba(149, 117, 255, 0.80)';
           }
 
-          const fillAlpha = item.isFocused ? 0.14 : item.isNear ? 0.08 : 0.015;
+          const fillAlpha = item.isFocused ? 0.14 : item.isNear ? 0.08 : 0.02;
           ctx.fillStyle = `rgba(${fillRgb}, ${fillAlpha})`;
           ctx.fillRect(x1, yTop, boxW, boxH);
 
@@ -314,7 +322,7 @@
           const borderW = item.isFocused ? Math.max(2.8, item.lineWidth + 1.0) : item.lineWidth;
           ctx.strokeStyle = strokeStyle;
           ctx.lineWidth = borderW * vRatio;
-          ctx.setLineDash(isGap ? [4 * hRatio, 3 * hRatio] : [6 * hRatio, 3 * hRatio]);
+          ctx.setLineDash([]);
           ctx.beginPath();
           ctx.moveTo(x1, yTop);
           ctx.lineTo(x2, yTop);
@@ -420,7 +428,7 @@
         const tf = z.timeframe || '1d';
         const lineWidth = reg.tfLineWidth(tf);
         const isFocused = Boolean(this._opts.focusedIds && this._opts.focusedIds.has(z.id));
-        const alpha = reg.computeAlpha(z.id, Boolean(z.is_near_latest), this._opts.focusedIds);
+        const alpha = isFocused ? 1.0 : (z.is_near_latest ? 1.0 : 0.15);
 
         items.push({
           level: z,

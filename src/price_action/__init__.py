@@ -19,7 +19,12 @@ from src.price_action.swings import (
     format_bar_time,
     to_unix_ts,
 )
-from src.price_action.volume_profile import compute_leg_vp_poc, compute_volume_profile, compute_window_vp_poc
+from src.price_action.volume_profile import (
+    compute_leg_vp_poc,
+    compute_volume_profile,
+    compute_weekly_leg_volume_profile,
+    compute_window_vp_poc,
+)
 
 __all__ = [
     "INTERACTION_LABELS_CN",
@@ -31,6 +36,7 @@ __all__ = [
     "compute_leg_vp_poc",
     "compute_volume_ma",
     "compute_volume_profile",
+    "compute_weekly_leg_volume_profile",
     "compute_window_vp_poc",
     "dataframe_to_bars",
     "find_minor_swings",

@@ -87,7 +87,7 @@
           ctx.globalAlpha = lv.alpha;
           ctx.strokeStyle = lv.isNear || lv.isFocused ? 'rgba(255, 202, 40, 0.96)' : 'rgba(255, 179, 0, 0.78)';
           ctx.lineWidth = (lv.isFocused ? Math.max(2.8, lv.lineWidth + 1.2) : lv.lineWidth) * vRatio;
-          ctx.setLineDash([8 * hRatio, 3 * hRatio, 2 * hRatio, 3 * hRatio]);
+          ctx.setLineDash([]);
           ctx.beginPath();
           ctx.moveTo(startXLog * hRatio, yPx);
           ctx.lineTo(width, yPx);

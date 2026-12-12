@@ -1,4 +1,4 @@
-"""Visual clarity & interaction audit (v2) on temporary port 18766."""
+"""Visual clarity & interaction audit (v3) on temporary port 18766."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from playwright.sync_api import Page, sync_playwright
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCREENSHOT_DIR = Path(
-    r"C:\Users\Lenovo\.gemini\antigravity\brain\c65b6e9f-b57d-42d9-9d69-d94bbfd06f2a"
+    r"C:\Users\Lenovo\.gemini\antigravity\brain\c439099e-5ad2-4219-a571-73dd04358887"
 )
 HOST = "127.0.0.1"
 PORT = 18766
@@ -231,22 +231,33 @@ def run_audit() -> dict[str, Any]:
             if active_tf != "1d":
                 failures.append(f"Default timeframe expected 1d, got {active_tf}")
 
+            # Verify MA关键位 layer chip is inactive by default
+            ma_chip = page.locator('#layersBar .layer-chip[data-layer="ma_level"]')
+            if ma_chip.count() == 0:
+                failures.append("MA关键位 layer-chip[data-layer='ma_level'] not found in #layersBar")
+            else:
+                ma_classes = ma_chip.get_attribute("class") or ""
+                if "active" in ma_classes.split():
+                    failures.append(f"Expected MA关键位 layer-chip default inactive, got class='{ma_classes}'")
+
             # Shot 1: Default 1d (Top1)
             screenshots.append({
-                "file": take_shot(page, f"v2_01_default_{top1_sym}_1d.png"),
+                "file": take_shot(page, f"v3_01_default_{top1_sym}_1d.png"),
                 "desc": f"图1 默认1d ({top1_sym})",
             })
 
-            # Shot 2: Representative symbols 510300 / 512760 / 518880 in 1d
-            for sym in ("510300", "512760", "518880"):
+            # Shot 2: Representative symbols 510050 / 510300 / 512760 / 518880 in 1d
+            for sym in ("510050", "510300", "512760", "518880"):
+                if sym == top1_sym:
+                    continue
                 select_symbol_in_ui(page, sym)
                 screenshots.append({
-                    "file": take_shot(page, f"v2_02_{sym}_1d.png"),
+                    "file": take_shot(page, f"v3_02_{sym}_1d.png"),
                     "desc": f"图2 代表标的 {sym} 1d",
                 })
 
-            # Switch back to Top1 (or 510050) for Shots 3-6
-            target_sym = "510050" if top1_sym != "510050" else top1_sym
+            # Switch to 510050 for Shots 3-6
+            target_sym = "510050"
             select_symbol_in_ui(page, target_sym)
 
             # Shot 3: Click 远端: 隐藏
@@ -257,7 +268,7 @@ def run_audit() -> dict[str, Any]:
             if "隐藏" not in far_text:
                 failures.append(f"Expected #farModeBtn text to contain '隐藏', got '{far_text}'")
             screenshots.append({
-                "file": take_shot(page, f"v2_03_{target_sym}_far_hidden.png"),
+                "file": take_shot(page, f"v3_03_{target_sym}_far_hidden.png"),
                 "desc": f"图3 {target_sym} 远端隐藏",
             })
             # Restore 远端: 淡化 for hover/click test
@@ -275,7 +286,7 @@ def run_audit() -> dict[str, Any]:
                 if popover_visible_on_hover:
                     failures.append("#levelPopover appeared on hover (must be silent on hover)")
                 screenshots.append({
-                    "file": take_shot(page, f"v2_04_{target_sym}_hover_line.png"),
+                    "file": take_shot(page, f"v3_04_{target_sym}_hover_line.png"),
                     "desc": f"图4 鼠标悬停高亮线 ({hit_pt.get('label', '')})",
                 })
 
@@ -289,7 +300,7 @@ def run_audit() -> dict[str, Any]:
                 if re.search(r"\d+\s*触|\d+\s*bar\b", pop_text, re.IGNORECASE):
                     failures.append(f"Popover contains forbidden intermediate stats: {pop_text}")
                 screenshots.append({
-                    "file": take_shot(page, f"v2_05_{target_sym}_click_popover.png"),
+                    "file": take_shot(page, f"v3_05_{target_sym}_click_popover.png"),
                     "desc": "图5 点击高亮线弹出紧凑卡片",
                 })
 
@@ -308,19 +319,19 @@ def run_audit() -> dict[str, Any]:
             if not collapsed_box or collapsed_box["width"] < 1500:
                 failures.append(f"Collapsed #chartContainer width < 1500: {collapsed_box}")
             screenshots.append({
-                "file": take_shot(page, f"v2_06a_{target_sym}_collapsed_1d.png"),
+                "file": take_shot(page, f"v3_06a_{target_sym}_collapsed_1d.png"),
                 "desc": "图6a 折叠左侧榜单 1d 全屏看盘",
             })
 
             switch_timeframe(page, "1w")
             screenshots.append({
-                "file": take_shot(page, f"v2_06b_{target_sym}_collapsed_1w.png"),
+                "file": take_shot(page, f"v3_06b_{target_sym}_collapsed_1w.png"),
                 "desc": "图6b 折叠左侧榜单 1w 周线",
             })
 
             switch_timeframe(page, "1h")
             screenshots.append({
-                "file": take_shot(page, f"v2_06c_{target_sym}_collapsed_1h.png"),
+                "file": take_shot(page, f"v3_06c_{target_sym}_collapsed_1h.png"),
                 "desc": "图6c 折叠左侧榜单 1h 小时线",
             })
 

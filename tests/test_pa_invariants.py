@@ -559,3 +559,82 @@ def test_structure_simplification_caps_synthetic() -> None:
         assert sum(1 for lv in kls if lv["type"] == "horizontal_sr") <= 5
         assert len(tf_obj["patterns"]) <= 1
 
+
+@pytest.mark.parametrize("symbol", ["510300", "512760", "513130", "518880", "159915"])
+def test_unified_weekly_vp_144_bins_consistency(symbol: str) -> None:
+    """Verify 3-timeframe volume_profile has 144 bins, identical poc_price, and exactly 1 is_poc==True bin."""
+    settings = load_settings()
+    data_by_tf = {tf: load_ohlcv(symbol, tf, cache_dir=CACHE_DIR) for tf in ("1w", "1d", "1h")}
+    for tf, df in data_by_tf.items():
+        assert df is not None and not df.empty, f"Missing {symbol} [{tf}]"
+
+    res = analyze_symbol({"symbol": symbol, "name": symbol, "exchange": "sh", "category": "测试"}, data_by_tf, settings)
+
+    poc_prices: list[float] = []
+    for tf in ("1w", "1d", "1h"):
+        vp = res["timeframes"][tf].get("volume_profile")
+        assert isinstance(vp, dict), f"{symbol} [{tf}]: missing volume_profile"
+        bins = vp.get("bins", [])
+        assert len(bins) == 144, f"{symbol} [{tf}]: expected 144 VP bins, got {len(bins)}"
+        poc_bins = [b for b in bins if b.get("is_poc") is True]
+        assert len(poc_bins) == 1, f"{symbol} [{tf}]: expected exactly 1 is_poc==True bin, got {len(poc_bins)}"
+        assert vp.get("poc_price") is not None, f"{symbol} [{tf}]: poc_price must not be None"
+        poc_prices.append(float(vp["poc_price"]))
+
+    assert poc_prices[0] == poc_prices[1] == poc_prices[2], (
+        f"{symbol}: poc_price mismatch across 1w/1d/1h: {poc_prices}"
+    )
+
+
+@pytest.mark.parametrize("symbol", ["510300", "512760", "513130", "518880", "159915"])
+def test_weekly_zigzag_aligns_to_exact_1d_bar(symbol: str) -> None:
+    """Verify every 1w zigzag pivot has exact_1d_time/ts inside [W-6d, W] matching weekly 1d high/low."""
+    settings = load_settings()
+    data_by_tf = {tf: load_ohlcv(symbol, tf, cache_dir=CACHE_DIR) for tf in ("1w", "1d", "1h")}
+    for tf, df in data_by_tf.items():
+        assert df is not None and not df.empty, f"Missing {symbol} [{tf}]"
+
+    res = analyze_symbol({"symbol": symbol, "name": symbol, "exchange": "sh", "category": "测试"}, data_by_tf, settings)
+    zz_1w = res["timeframes"]["1w"].get("zigzag", [])
+    assert len(zz_1w) >= 2, f"{symbol}: expected >=2 1w zigzag pivots"
+
+    df_1d = data_by_tf["1d"].copy()
+    d1_dates = pd.to_datetime(df_1d["timestamp"]).dt.tz_localize(None).dt.normalize()
+
+    for pt in zz_1w:
+        assert isinstance(pt.get("exact_1d_time"), str) and pt["exact_1d_time"], (
+            f"{symbol}: missing exact_1d_time on 1w zigzag pivot {pt}"
+        )
+        assert isinstance(pt.get("exact_1d_ts"), int), (
+            f"{symbol}: missing exact_1d_ts on 1w zigzag pivot {pt}"
+        )
+
+        w_dt = pd.Timestamp(pt["time"]).tz_localize(None).normalize()
+        ex_dt = pd.Timestamp(pt["exact_1d_time"]).tz_localize(None).normalize()
+        w_start = w_dt - pd.Timedelta(days=6)
+        assert w_start <= ex_dt <= w_dt, (
+            f"{symbol}: exact_1d_time {pt['exact_1d_time']} outside [{w_start.date()}, {w_dt.date()}]"
+        )
+
+        week_mask = (d1_dates >= w_start) & (d1_dates <= w_dt)
+        week_1d = df_1d.loc[week_mask]
+        assert not week_1d.empty, f"{symbol}: no 1d bars in [{w_start.date()}, {w_dt.date()}]"
+
+        day_1d = df_1d.loc[d1_dates == ex_dt]
+        assert not day_1d.empty, f"{symbol}: exact_1d_time {pt['exact_1d_time']} not found in 1d bars"
+
+        if pt["type"] == "high":
+            expected_price = round(float(week_1d["high"].max()), 4)
+            day_ext = round(float(day_1d["high"].max()), 4)
+        else:
+            expected_price = round(float(week_1d["low"].min()), 4)
+            day_ext = round(float(day_1d["low"].min()), 4)
+
+        assert day_ext == pytest.approx(expected_price, abs=1e-4), (
+            f"{symbol}: 1d bar {pt['exact_1d_time']} {pt['type']}={day_ext} != week extreme {expected_price}"
+        )
+        assert float(pt["price"]) == pytest.approx(expected_price, abs=1e-4), (
+            f"{symbol}: pivot price {pt['price']} != week 1d extreme {expected_price}"
+        )
+
+

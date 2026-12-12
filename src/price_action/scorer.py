@@ -25,7 +25,7 @@ from src.price_action.swings import (
     format_bar_time,
     to_unix_ts,
 )
-from src.price_action.volume_profile import compute_window_vp_poc
+from src.price_action.volume_profile import compute_weekly_leg_volume_profile, compute_window_vp_poc
 from src.price_action.zones import (
     detect_climax_days,
     detect_consolidation_zones,
@@ -235,6 +235,171 @@ def _classify_interaction(
     return "approaching"
 
 
+def _align_weekly_structures_to_1d(res_1w: dict[str, Any], df_1d: pd.DataFrame) -> None:
+    """Attach ``exact_1d_time`` and ``exact_1d_ts`` to 1w zigzag, trendlines, patterns, and fib_leg."""
+    if not res_1w:
+        return
+
+    if not df_1d.empty:
+        d1 = df_1d.sort_values("timestamp").reset_index(drop=True)
+        d1_dates = pd.to_datetime(d1["timestamp"]).dt.tz_localize(None).dt.normalize()
+        d1_strs = d1_dates.dt.strftime("%Y-%m-%d").to_numpy()
+        d1_ts = [to_unix_ts(ts) for ts in d1["timestamp"]]
+        d1_highs = d1["high"].to_numpy(dtype=np.float64)
+        d1_lows = d1["low"].to_numpy(dtype=np.float64)
+    else:
+        d1_dates = pd.Series(dtype="datetime64[ns]")
+        d1_strs = np.array([], dtype=object)
+        d1_ts = []
+        d1_highs = np.array([], dtype=np.float64)
+        d1_lows = np.array([], dtype=np.float64)
+
+    def _resolve(weekly_time: str, kind: str) -> tuple[str, int, float | None]:
+        w_dt = pd.Timestamp(weekly_time).tz_localize(None).normalize()
+        if len(d1_dates) == 0:
+            return weekly_time, to_unix_ts(w_dt), None
+
+        w_start = w_dt - pd.Timedelta(days=6)
+        mask = (d1_dates >= w_start) & (d1_dates <= w_dt)
+        idxs = np.flatnonzero(mask.to_numpy())
+        if len(idxs) > 0:
+            if kind == "high":
+                best_idx = int(idxs[int(np.argmax(d1_highs[idxs]))])
+                best_price = float(d1_highs[best_idx])
+            else:
+                best_idx = int(idxs[int(np.argmin(d1_lows[idxs]))])
+                best_price = float(d1_lows[best_idx])
+            return str(d1_strs[best_idx]), int(d1_ts[best_idx]), best_price
+
+        # Fallback to nearest daily bar when the week has no daily bars
+        diffs = np.abs((d1_dates - w_dt).dt.total_seconds().to_numpy())
+        near_idx = int(np.argmin(diffs))
+        return str(d1_strs[near_idx]), int(d1_ts[near_idx]), None
+
+    for pt in res_1w.get("zigzag", []):
+        ex_time, ex_ts, ex_price = _resolve(str(pt["time"]), str(pt.get("type", "high")))
+        pt["exact_1d_time"] = ex_time
+        pt["exact_1d_ts"] = ex_ts
+        if ex_price is not None:
+            pt["price"] = round(ex_price, 4)
+
+    for lv in res_1w.get("key_levels", []):
+        if lv.get("type") == "trendline":
+            kind = "high" if lv.get("direction") == "down" else "low"
+            for pt in lv.get("points", []):
+                ex_time, ex_ts, _ = _resolve(str(pt["time"]), kind)
+                pt["exact_1d_time"] = ex_time
+                pt["exact_1d_ts"] = ex_ts
+
+    for pat in res_1w.get("patterns", []):
+        for pt in pat.get("points", []):
+            kind = str(pt.get("type") or pt.get("kind") or ("high" if pat.get("bias") == "bearish" else "low"))
+            ex_time, ex_ts, ex_price = _resolve(str(pt["time"]), kind)
+            pt["exact_1d_time"] = ex_time
+            pt["exact_1d_ts"] = ex_ts
+            if ex_price is not None:
+                pt["price"] = round(ex_price, 4)
+        n_kind = "low" if pat.get("bias") == "bearish" else "high"
+        for npt in pat.get("neckline_points", []):
+            ex_time, ex_ts, _ = _resolve(str(npt["time"]), n_kind)
+            npt["exact_1d_time"] = ex_time
+            npt["exact_1d_ts"] = ex_ts
+
+    fib_leg = res_1w.get("fib_leg")
+    if isinstance(fib_leg, dict) and fib_leg.get("start_time") and fib_leg.get("end_time"):
+        is_up = fib_leg.get("direction") == "up"
+        s_kind = "low" if is_up else "high"
+        e_kind = "high" if is_up else "low"
+        s_ex_time, s_ex_ts, _ = _resolve(str(fib_leg["start_time"]), s_kind)
+        e_ex_time, e_ex_ts, _ = _resolve(str(fib_leg["end_time"]), e_kind)
+        fib_leg["start_exact_1d_time"] = s_ex_time
+        fib_leg["start_exact_1d_ts"] = s_ex_ts
+        fib_leg["end_exact_1d_time"] = e_ex_time
+        fib_leg["end_exact_1d_ts"] = e_ex_ts
+
+
+def _apply_unified_weekly_vp(
+    tf_results: dict[str, dict[str, Any]],
+    data_by_tf: dict[str, pd.DataFrame],
+    timeframes: list[str],
+    vp_bins: int,
+) -> None:
+    """Compute unified 144-bin weekly-leg VP (1d+1h) and attach to all timeframes."""
+    res_1w = tf_results.get("1w", {})
+    fib_leg = res_1w.get("fib_leg")
+    bars_1w = res_1w.get("bars", [])
+
+    if isinstance(fib_leg, dict) and fib_leg.get("start_time") and fib_leg.get("end_time"):
+        leg_start = str(fib_leg.get("start_exact_1d_time") or fib_leg["start_time"])
+        leg_end = str(fib_leg.get("end_exact_1d_time") or fib_leg["end_time"])
+    elif bars_1w:
+        leg_start = str(bars_1w[0]["time"])
+        leg_end = str(bars_1w[-1]["time"])
+    else:
+        leg_start = ""
+        leg_end = ""
+
+    df_1w = data_by_tf.get("1w", pd.DataFrame())
+    df_1d = data_by_tf.get("1d", pd.DataFrame())
+    df_1h = data_by_tf.get("1h", pd.DataFrame())
+
+    if leg_start and leg_end:
+        unified_vp = compute_weekly_leg_volume_profile(
+            df_1w=df_1w,
+            df_1d=df_1d,
+            df_1h=df_1h,
+            leg_start_date=leg_start,
+            leg_end_date=leg_end,
+            num_bins=vp_bins,
+        )
+    else:
+        unified_vp = {
+            "poc_price": None,
+            "value_area_low": None,
+            "value_area_high": None,
+            "leg_start_time": None,
+            "leg_end_time": None,
+            "bins_count": 0,
+            "source": "1d+1h",
+            "bins": [],
+        }
+
+    poc_price = unified_vp.get("poc_price")
+    for tf in timeframes:
+        res = tf_results[tf]
+        res["volume_profile"] = unified_vp
+        if poc_price is None:
+            continue
+        kls = res.get("key_levels", [])
+        vp_lv = next((lv for lv in kls if lv.get("type") == "vp_poc"), None)
+        if vp_lv is not None:
+            vp_lv["price_ref"] = poc_price
+            vp_lv["price_low"] = poc_price
+            vp_lv["price_high"] = poc_price
+            vp_lv["value_area_low"] = unified_vp["value_area_low"]
+            vp_lv["value_area_high"] = unified_vp["value_area_high"]
+            vp_lv["label"] = "周趋势VP POC"
+        else:
+            df_tf = res.get("_df", pd.DataFrame())
+            if not df_tf.empty:
+                kls.append(
+                    {
+                        "id": f"{tf}_vp_poc",
+                        "timeframe": tf,
+                        "type": "vp_poc",
+                        "kind": "line",
+                        "label": "周趋势VP POC",
+                        "price_ref": poc_price,
+                        "price_low": poc_price,
+                        "price_high": poc_price,
+                        "value_area_low": unified_vp["value_area_low"],
+                        "value_area_high": unified_vp["value_area_high"],
+                        "start_ts": to_unix_ts(df_tf["timestamp"].iloc[0]),
+                        "end_ts": to_unix_ts(df_tf["timestamp"].iloc[-1]),
+                    }
+                )
+
+
 def analyze_symbol(
     symbol_meta: dict[str, Any],
     data_by_tf: dict[str, pd.DataFrame],
@@ -247,11 +412,16 @@ def analyze_symbol(
     prox_pct_min = float(prox_cfg.get("prox_pct_min", 0.025))
     weights = analysis_cfg.get("weights", {"1w": 3, "1d": 2, "1h": 1})
     timeframes = analysis_cfg.get("timeframes", ["1w", "1d", "1h"])
+    vp_bins = int(analysis_cfg.get("vp_bins", 144))
 
     tf_results: dict[str, dict[str, Any]] = {}
     for tf in timeframes:
         df_tf = data_by_tf.get(tf, pd.DataFrame())
         tf_results[tf] = analyze_timeframe(df_tf, timeframe=tf, settings=settings)
+
+    if "1w" in tf_results:
+        _align_weekly_structures_to_1d(tf_results["1w"], data_by_tf.get("1d", pd.DataFrame()))
+    _apply_unified_weekly_vp(tf_results, data_by_tf, timeframes, vp_bins=vp_bins)
 
     # Reference price & ATR from 1d (fallback to 1h/1w if 1d somehow empty)
     ref_tf = tf_results.get("1d") or next(iter(tf_results.values()))

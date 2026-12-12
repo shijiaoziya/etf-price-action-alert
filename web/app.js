@@ -52,6 +52,7 @@
       trendlines: true,
       patterns: true,
       fib: true,
+      ma_level: false,
     },
     categoryFilter: 'all',
     searchQuery: '',
@@ -186,7 +187,10 @@
       return;
     }
     const rowsHtml = hits.slice(0, 6).map(({ level: lv }) => {
-      const name = `${tfLabel(lv.timeframe)} · ${cleanLevelLabel(lv.label)}`;
+      const cleanLbl = cleanLevelLabel(lv.label);
+      const name = !lv.timeframe || cleanLbl.startsWith(tfLabel(lv.timeframe))
+        ? cleanLbl
+        : `${tfLabel(lv.timeframe)} · ${cleanLbl}`;
       const priceStr = lv.kind === 'band'
         ? `${Number(lv.price_low).toFixed(3)} - ${Number(lv.price_high).toFixed(3)}`
         : `${Number(lv.price_ref).toFixed(3)}`;
@@ -585,6 +589,7 @@
     const combinedLevels = [];
     const combinedPatterns = [];
     const combinedFibLegs = [];
+    const combinedZigzags = [];
 
     for (const tfKey of allowedTfs) {
       const td = tfs[tfKey];
@@ -598,14 +603,23 @@
       if (td.fib_leg) {
         combinedFibLegs.push(Object.assign({}, td.fib_leg, { timeframe: tfKey }));
       }
+      if (Array.isArray(td.zigzag) && td.zigzag.length > 0) {
+        combinedZigzags.push({ tf: tfKey, points: td.zigzag });
+      }
     }
 
     const climaxData = (tfs['1d'] && tfs['1d'].climax_bars) || [];
+    const weeklyVp = (tfs['1w'] && tfs['1w'].vp) || (tfs['1d'] && tfs['1d'].vp) || curData.vp || null;
+    const weeklyBars = (tfs['1w'] && tfs['1w'].bars) || [];
 
     return {
       currentTf,
       bars: curData.bars || [],
+      weeklyBars,
+      vp: weeklyVp,
+      latestClose: detail.latest_close,
       zigzag: curData.zigzag || [],
+      zigzags: combinedZigzags,
       calc_window_start_time: curData.calc_window_start_time || null,
       calc_window_start_ts: curData.calc_window_start_ts || null,
       key_levels: combinedLevels,
@@ -708,6 +722,7 @@
       showTrendlines: state.layers.trendlines,
       showPatterns: state.layers.patterns,
       showFib: state.layers.fib,
+      showMaLevel: state.layers.ma_level,
       farMode: state.farMode,
       focusedIds: getActiveFocusedIds(),
     };

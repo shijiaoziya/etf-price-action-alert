@@ -1,9 +1,9 @@
 /**
  * volume_profile.js
  * Lightweight Charts v5 Canvas Primitive (pure geometry, zero permanent text):
- * - Semi-transparent right-aligned Volume Profile histogram (computed over recent 250-bar window)
- * - Magenta dashed lines for vp_poc & leg_vp_poc
- * - Registers POC lines into PAHitRegistry for hover highlight & click popup
+ * - Semi-transparent right-aligned 144-bin Weekly Trend Volume Profile histogram
+ * - Direct POC bar highlight (no horizontal POC line across candles)
+ * - Registers the highlighted POC bar rectangle into PAHitRegistry for hover & click popup
  */
 (function (global) {
   'use strict';
@@ -82,6 +82,38 @@
     return bins;
   }
 
+  function normalizeBackendBins(vpObj) {
+    if (!vpObj || !Array.isArray(vpObj.bins) || vpObj.bins.length === 0) return null;
+    let maxVol = 0;
+    for (const b of vpObj.bins) {
+      const v = Number(b.volume ?? b.vol ?? 0);
+      if (v > maxVol) maxVol = v;
+    }
+    const hasPocFlag = vpObj.bins.some((b) => b.is_poc === true || b.isPoc === true);
+    let maxIdx = 0;
+    if (!hasPocFlag) {
+      let best = -1;
+      for (let i = 0; i < vpObj.bins.length; i++) {
+        const val = Number(vpObj.bins[i].ratio ?? vpObj.bins[i].vol_ratio ?? vpObj.bins[i].volume ?? 0);
+        if (val > best) {
+          best = val;
+          maxIdx = i;
+        }
+      }
+    }
+    return vpObj.bins.map((b, idx) => {
+      const pLow = Number(b.price_low ?? b.pLow ?? b.low ?? 0);
+      const pHigh = Number(b.price_high ?? b.pHigh ?? b.high ?? pLow);
+      let ratio = Number(b.ratio ?? b.vol_ratio ?? 0);
+      if ((!Number.isFinite(ratio) || ratio <= 0) && maxVol > 0) {
+        ratio = Number(b.volume ?? b.vol ?? 0) / maxVol;
+      }
+      const isPoc = hasPocFlag ? Boolean(b.is_poc === true || b.isPoc === true) : idx === maxIdx;
+      const inVA = Boolean(b.in_va ?? b.inVA ?? false);
+      return { pLow, pHigh, ratio: Math.max(0, Math.min(1, ratio || 0)), isPoc, inVA };
+    });
+  }
+
   class VolumeProfileRenderer {
     constructor(source) {
       this._source = source;
@@ -106,52 +138,49 @@
         const hitEntries = [];
         ctx.save();
 
-        // 1. Histogram bars on the right side (up to 14% of chart width)
+        // 1. 144-bin Volume Profile histogram on the right side (up to 14% of chart width)
         const maxBarW = width * 0.14;
+        let pocBarDraw = null;
+
         for (const b of data.bins) {
           const y1 = Math.min(b.yLow, b.yHigh) * vRatio;
           const y2 = Math.max(b.yLow, b.yHigh) * vRatio;
-          const barH = Math.max(1.5 * vRatio, y2 - y1 - 1 * vRatio);
+          const barH = Math.max(1.5 * vRatio, y2 - y1 - 0.5 * vRatio);
           const barW = Math.max(2 * hRatio, b.ratio * maxBarW);
           const x = width - barW;
 
           if (b.isPoc) {
-            ctx.fillStyle = 'rgba(224, 64, 251, 0.30)';
-          } else if (b.inVA) {
-            ctx.fillStyle = 'rgba(100, 149, 237, 0.18)';
-          } else {
-            ctx.fillStyle = 'rgba(100, 149, 237, 0.08)';
+            pocBarDraw = { x, y1, barW, barH: Math.max(3.0 * vRatio, barH), level: data.pocLevel, isFocused: data.pocFocused };
+            continue;
           }
+
+          ctx.fillStyle = b.inVA ? 'rgba(100, 149, 237, 0.22)' : 'rgba(100, 149, 237, 0.09)';
           ctx.fillRect(x, y1, barW, barH);
         }
 
-        // 2. POC horizontal dashed lines (pure geometry, zero text)
-        for (const poc of data.pocs) {
-          const yPx = poc.y * vRatio;
-          if (yPx < 0 || yPx > height) continue;
+        // 2. Highlighted POC bar directly inside the VP histogram (no horizontal line)
+        if (pocBarDraw) {
+          const { x, y1, barW, barH, level, isFocused } = pocBarDraw;
+          ctx.save();
+          ctx.fillStyle = isFocused ? 'rgba(251, 191, 36, 1.0)' : 'rgba(245, 158, 11, 0.95)';
+          ctx.fillRect(x, y1, barW, barH);
+          if (isFocused) {
+            ctx.strokeStyle = '#fef08a';
+            ctx.lineWidth = 1.5 * vRatio;
+            ctx.strokeRect(x, y1, barW, barH);
+          }
+          ctx.restore();
 
-          if (poc.level) {
+          if (level) {
             hitEntries.push({
-              kind: 'hline',
-              y: poc.y,
-              x1: 0,
-              x2: logicalW,
-              level: poc.level,
+              kind: 'filled_rect',
+              x1: x / hRatio,
+              y1: y1 / vRatio,
+              x2: width / hRatio,
+              y2: (y1 + barH) / vRatio,
+              level,
             });
           }
-
-          ctx.save();
-          ctx.globalAlpha = poc.alpha;
-          const lineCol = poc.isLeg ? 'rgba(255, 128, 171, 0.92)' : 'rgba(224, 64, 251, 0.95)';
-          ctx.strokeStyle = lineCol;
-          ctx.lineWidth = (poc.isFocused ? Math.max(2.8, poc.lineWidth + 1.2) : poc.lineWidth) * vRatio;
-          ctx.setLineDash([7 * hRatio, 4 * hRatio]);
-          ctx.beginPath();
-          ctx.moveTo(0, yPx);
-          ctx.lineTo(width, yPx);
-          ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.restore();
         }
 
         ctx.restore();
@@ -182,7 +211,7 @@
       this._requestUpdate = null;
       this._paneView = new VolumeProfilePaneView(this);
       this._binsRaw = [];
-      this._pocLevels = [];
+      this._pocLevel = null;
       this._opts = {
         showVp: true,
         farMode: 'dim',
@@ -205,10 +234,31 @@
 
     setData(payload, options) {
       const bars = (payload && payload.bars) || [];
-      this._binsRaw = computeBinsFromBars(bars, 45) || [];
-      this._pocLevels = ((payload && payload.key_levels) || []).filter(
-        (lv) => lv.type === 'vp_poc' || lv.type === 'leg_vp_poc'
-      );
+      const weeklyBars = (payload && payload.weeklyBars) || [];
+      const backendBins = normalizeBackendBins(payload && payload.vp);
+      this._binsRaw = backendBins || computeBinsFromBars(weeklyBars.length > 0 ? weeklyBars : bars, 144) || [];
+
+      const pocBin = this._binsRaw.find((b) => b.isPoc);
+      const keyLevels = (payload && payload.key_levels) || [];
+      const matchedPoc = keyLevels.find((lv) => lv.type === 'vp_poc' && lv.timeframe === '1w')
+        || keyLevels.find((lv) => lv.type === 'vp_poc')
+        || null;
+
+      if (pocBin) {
+        const pocPrice = Number(((pocBin.pLow + pocBin.pHigh) / 2).toFixed(4));
+        this._pocLevel = {
+          id: (matchedPoc && matchedPoc.id) || '1w_vp_poc_bar',
+          timeframe: '1w',
+          label: '周线趋势VP · POC',
+          kind: 'line',
+          price_ref: pocPrice,
+          interaction: matchedPoc ? matchedPoc.interaction : 'none',
+          interaction_label: matchedPoc ? matchedPoc.interaction_label : '',
+        };
+      } else {
+        this._pocLevel = null;
+      }
+
       if (options) {
         this._opts = Object.assign({}, this._opts, options);
       }
@@ -222,9 +272,8 @@
         return;
       }
 
-      const reg = global.PALabelRegistry;
       const focusedIds = this._opts.focusedIds;
-      const hideFar = this._opts.farMode === 'hide';
+      const pocFocused = Boolean(focusedIds && this._pocLevel && focusedIds.has(this._pocLevel.id));
 
       const bins = [];
       for (const b of this._binsRaw) {
@@ -240,28 +289,11 @@
         });
       }
 
-      const pocs = [];
-      for (const lv of this._pocLevels) {
-        if (hideFar && !lv.is_near_latest) continue;
-        const y = this._series.priceToCoordinate(lv.price_ref);
-        if (y === null) continue;
-        const tf = lv.timeframe || '1d';
-        const isFocused = Boolean(focusedIds && focusedIds.has(lv.id));
-        const alpha = reg ? reg.computeAlpha(lv.id, Boolean(lv.is_near_latest), focusedIds) : 1.0;
-        const lineWidth = reg ? reg.tfLineWidth(tf) : (tf === '1w' ? 2.6 : tf === '1d' ? 1.5 : 1.0);
-        pocs.push({
-          level: lv,
-          y,
-          tf,
-          isLeg: lv.type === 'leg_vp_poc',
-          isNear: Boolean(lv.is_near_latest),
-          isFocused,
-          alpha,
-          lineWidth,
-        });
-      }
-
-      this._renderData = { bins, pocs };
+      this._renderData = {
+        bins,
+        pocLevel: this._pocLevel,
+        pocFocused,
+      };
     }
 
     paneViews() {
