@@ -498,7 +498,7 @@ def test_ma_full_history_computation_before_truncation() -> None:
 
 
 def test_ma_near_scoring_and_far_exclusion() -> None:
-    """Near MAs (<= prox) emit with interaction and score 1w*3/1d*2/1h*1; far MAs (> prox) never appear."""
+    """Near MAs (<= prox) emit with interaction for display (0 score); far MAs (> prox) never appear."""
     import copy
 
     n = 320
@@ -529,7 +529,8 @@ def test_ma_near_scoring_and_far_exclusion() -> None:
     assert not any(lv["type"] == "ma_250" for lv in d1_levels)
     assert not any(lv["timeframe"] == "1d" and lv["type"] == "ma_250" for lv in res_ma["near_levels"])
 
-    # Near MAs on 1d must be present with valid interaction and is_near_latest=True
+    # Near MAs on 1d must still be present with valid interaction and is_near_latest=True for display,
+    # but marked counted_in_score=False and excluded from near_levels
     d1_ma_types = {lv["type"]: lv for lv in d1_levels if lv.get("category") == "ma_level"}
     assert {"ma_5", "ma_10", "ma_20", "ma_60", "ma_100"} <= set(d1_ma_types.keys())
     valid_interactions = {"approaching", "breakout", "breakout_retest", "fakeout"}
@@ -537,20 +538,129 @@ def test_ma_near_scoring_and_far_exclusion() -> None:
         assert lv["is_near_latest"] is True
         assert lv["interaction"] in valid_interactions
         assert lv["kind"] == "ma_curve"
+        assert lv["counted_in_score"] is False
+    assert not any(lv.get("type", "").startswith("ma_") for lv in res_ma["near_levels"])
 
-    # Verify MAs are counted in 1w*3 / 1d*2 / 1h*1 weighted total_score
-    delta_by_tf: dict[str, int] = {}
+    # Verify MAs contribute strictly 0 points to scores[tf] and total_score
     for tf in ("1w", "1d", "1h"):
         ma_cnt = sum(1 for lv in res_ma["timeframes"][tf]["key_levels"] if lv.get("category") == "ma_level")
         assert ma_cnt >= 5
-        delta = res_ma["scores"][tf] - res_no_ma["scores"][tf]
-        assert delta == ma_cnt
-        delta_by_tf[tf] = delta
+        assert res_ma["scores"][tf] == res_no_ma["scores"][tf]
 
     s = res_ma["scores"]
     assert res_ma["total_score"] == 3 * s["1w"] + 2 * s["1d"] + 1 * s["1h"]
-    expected_score_diff = 3 * delta_by_tf["1w"] + 2 * delta_by_tf["1d"] + 1 * delta_by_tf["1h"]
-    assert res_ma["total_score"] - res_no_ma["total_score"] == expected_score_diff
+    assert res_ma["total_score"] == res_no_ma["total_score"]
+
+
+def test_fib_ma_climax_excluded_from_score() -> None:
+    """Near fib_*, ma_*, and climax_day must remain in key_levels for display but add 0 to scores[tf] and total."""
+    import copy
+
+    # Build 1d series: 100 bars flat at 10.0, up leg 10.0 -> 14.0 (20 bars, major leg >= 12 bars),
+    # pullback 14.0 -> 12.0 (4 bars) + 5 flat bars at 12.0 (9 bars total < 12 so seg1 remains the chosen major leg),
+    # so MA5 == 12.0, fib_500 == 12.0, and climax_day == 12.0.
+    seg0 = np.full(100, 10.0)
+    seg1 = np.linspace(10.0, 14.0, 21)[1:]
+    seg2 = np.linspace(14.0, 12.0, 5)[1:]
+    seg3 = np.full(5, 12.0)
+    closes_1d = np.concatenate([seg0, seg1, seg2, seg3])
+    opens_1d = closes_1d - 0.02
+    highs_1d = closes_1d + 0.06
+    lows_1d = closes_1d - 0.06
+    vols_1d = np.full(len(closes_1d), 1_000_000.0)
+    vols_1d[-1] = 4_000_000.0  # Climax day right at latest close (12.0)
+
+    df_1d = _make_ohlcv_df(opens_1d, highs_1d, lows_1d, closes_1d, vols_1d, timeframe="1d")
+    closes_flat = np.full(120, 12.0)
+    df_1w = _make_ohlcv_df(closes_flat - 0.02, closes_flat + 0.06, closes_flat - 0.06, closes_flat, np.full(120, 1e6), timeframe="1w")
+    df_1h = _make_ohlcv_df(closes_flat - 0.02, closes_flat + 0.06, closes_flat - 0.06, closes_flat, np.full(120, 1e6), timeframe="1h")
+    data_by_tf = {"1w": df_1w, "1d": df_1d, "1h": df_1h}
+
+    settings_full = load_settings()
+    settings_stripped = copy.deepcopy(settings_full)
+    settings_stripped["analysis"]["ma_key_periods"] = []
+    settings_stripped["analysis"]["fibonacci_ratios"] = []
+    settings_stripped["analysis"]["volume_spike_mult"] = 999.0
+
+    res_full = analyze_symbol({"symbol": "TESTEXCL", "name": "TESTEXCL", "exchange": "sh", "category": "测试"}, data_by_tf, settings_full)
+    res_stripped = analyze_symbol({"symbol": "TESTEXCL", "name": "TESTEXCL", "exchange": "sh", "category": "测试"}, data_by_tf, settings_stripped)
+
+    d1_levels = res_full["timeframes"]["1d"]["key_levels"]
+    near_fibs = [lv for lv in d1_levels if str(lv.get("type", "")).startswith("fib_") and lv.get("is_near_latest")]
+    near_mas = [lv for lv in d1_levels if (lv.get("category") == "ma_level" or str(lv.get("type", "")).startswith("ma_")) and lv.get("is_near_latest")]
+    near_climax = [lv for lv in d1_levels if lv.get("type") == "climax_day" and lv.get("is_near_latest")]
+
+    assert len(near_fibs) >= 1, "Expected at least one near fib_* level in 1d key_levels"
+    assert len(near_mas) >= 1, "Expected at least one near ma_* level in 1d key_levels"
+    assert len(near_climax) >= 1, "Expected at least one near climax_day level in 1d key_levels"
+
+    for lv in near_fibs + near_mas + near_climax:
+        assert lv["counted_in_score"] is False
+
+    # None of fib_*, ma_*, climax_day may appear in near_levels
+    for nl in res_full["near_levels"]:
+        t = str(nl.get("type", ""))
+        assert not t.startswith("fib_")
+        assert not t.startswith("ma_")
+        assert t != "climax_day"
+
+    # Scores per timeframe and total must be identical with or without fib/ma/climax
+    for tf in ("1w", "1d", "1h"):
+        assert res_full["scores"][tf] == res_stripped["scores"][tf]
+        scored_cnt = sum(1 for lv in res_full["timeframes"][tf]["key_levels"] if lv.get("counted_in_score"))
+        assert res_full["scores"][tf] == scored_cnt
+    assert res_full["scores"]["total"] == res_stripped["scores"]["total"]
+
+
+@pytest.mark.parametrize("symbol", ["588000", "518880"])
+def test_horizontal_sr_records_exact_touch_points(symbol: str) -> None:
+    """Verify horizontal_sr records exact touch points, multi_touch_sr >=2 points, and 1w exact_1d_time + tight band."""
+    settings = load_settings()
+    data_by_tf = {tf: load_ohlcv(symbol, tf, cache_dir=CACHE_DIR) for tf in ("1w", "1d", "1h")}
+    for tf, df in data_by_tf.items():
+        assert df is not None and not df.empty, f"Missing {symbol} [{tf}]"
+
+    res = analyze_symbol({"symbol": symbol, "name": symbol, "exchange": "sh", "category": "测试"}, data_by_tf, settings)
+
+    df_1d = data_by_tf["1d"].copy()
+    d1_dates = pd.to_datetime(df_1d["timestamp"]).dt.tz_localize(None).dt.normalize()
+
+    for tf in ("1w", "1d", "1h"):
+        tf_obj = res["timeframes"][tf]
+        bars_by_time = {str(b["time"]): b for b in tf_obj["bars"]}
+        hsr_levels = [lv for lv in tf_obj["key_levels"] if lv.get("type") == "horizontal_sr"]
+        assert len(hsr_levels) >= 1, f"{symbol} [{tf}]: expected >=1 horizontal_sr"
+
+        # Compute mean ATR on the same lookback window used by analyze_timeframe
+        lookback = int(settings["analysis"].get("lookback_bars", 250))
+        df_win = data_by_tf[tf].sort_values("timestamp").tail(lookback).reset_index(drop=True)
+        mean_atr = max(float(compute_atr(df_win).mean()), 1e-6)
+        max_band_width = 0.60 * mean_atr + 1e-3
+
+        for lv in hsr_levels:
+            pts = lv.get("points")
+            assert isinstance(pts, list) and len(pts) >= 1, f"{symbol} [{tf}]: empty points on {lv}"
+            assert lv["touches"] == len(pts)
+            if lv.get("subtype") == "multi_touch_sr":
+                assert len(pts) >= 2, f"{symbol} [{tf}]: multi_touch_sr has <2 points: {lv}"
+
+            # Tight band check
+            assert 0.0 <= float(lv["price_high"]) - float(lv["price_low"]) <= max_band_width
+
+            for pt in pts:
+                bar = bars_by_time.get(str(pt["time"]))
+                assert bar is not None, f"{symbol} [{tf}]: touch point time {pt['time']} not in bars"
+                expected_ohlc = bar["high"] if pt.get("touch_kind") == "high" else bar["low"]
+                assert float(pt["price"]) == pytest.approx(float(expected_ohlc), abs=1e-4)
+
+                if tf == "1w":
+                    assert isinstance(pt.get("exact_1d_time"), str) and pt["exact_1d_time"]
+                    assert isinstance(pt.get("exact_1d_ts"), int)
+                    w_dt = pd.Timestamp(pt["time"]).tz_localize(None).normalize()
+                    ex_dt = pd.Timestamp(pt["exact_1d_time"]).tz_localize(None).normalize()
+                    w_start = w_dt - pd.Timedelta(days=6)
+                    assert w_start <= ex_dt <= w_dt
+                    assert not df_1d.loc[d1_dates == ex_dt].empty
 
 
 def test_structure_simplification_caps_synthetic() -> None:
@@ -676,7 +786,7 @@ def test_588000_20260710_timely_m_top() -> None:
     pat_levels = [lv for lv in res["key_levels"] if str(lv.get("type", "")).startswith("pattern_")]
     labels = {lv["label"] for lv in pat_levels}
     assert {"M顶顶线", "M顶颈线", "M顶1倍目标"} <= labels
-    assert all("顶底" not in lv["label"] for lv in res["key_levels"])
+    assert all("顶底" not in lv["label"] for lv in pat_levels)
 
     # Append 1 bullish breakout bar with close=1.73 -> M-top must be automatically invalidated
     last_row = df_trunc.iloc[-1].copy()
@@ -743,5 +853,79 @@ def test_zigzag_exact_candle_ohlc_match() -> None:
                 bar = bars_by_time[pt["time"]]
                 expected = bar["high"] if pt["type"] == "high" else bar["low"]
                 assert pt["price"] == pytest.approx(expected, abs=1e-4)
+
+
+def test_horizontal_sr_hold_fakeout_and_rejects_sliced() -> None:
+    """detect_horizontal_sr must keep multi-touch hold/fakeout bands and reject >=2 body-cross / >1 side-flip bands."""
+    # 1. Hold + fakeout resistance band at 10.0, with prior trend leg 8.0 -> 10.0 and a distinct recent low at 8.6
+    n = 120
+    closes = np.linspace(9.1, 9.4, n)
+    for i in range(25):
+        closes[i] = 8.0 + (2.0 * i / 24.0)  # up leg 8.0 -> 10.0
+    # Create 3 clean touches around 10.0 at i=40 (hold), i=65 (fakeout wick), i=90 (hold)
+    for center in (40, 65, 90):
+        for k in range(-6, 7):
+            idx = center + k
+            frac = 1.0 - abs(k) / 6.0
+            closes[idx] = 9.35 + 0.60 * frac
+        closes[center] = 9.94
+    # Single distinct V-bottom at i=105 (recent 60 bars) -> recent_prior_low (not multi-touch)
+    for k in range(-4, 5):
+        closes[105 + k] = 8.60 + 0.20 * abs(k)
+
+    opens = closes - 0.02
+    highs = closes + 0.04
+    lows = closes - 0.04
+    # Set exact touch highs & non-piercing closes at the 3 swing tops
+    highs[40] = 10.00
+    highs[65] = 10.06  # fakeout wick above 10.0, close=9.94 holds below
+    highs[90] = 9.99
+
+    df_hold = _make_ohlcv_df(opens, highs, lows, closes, np.full(n, 1_000_000.0), timeframe="1d")
+    atr_hold = compute_atr(df_hold)
+    sh_h, sl_h = find_minor_swings(df_hold, "1d", order=3, atr=atr_hold)
+    piv_h = find_zigzag_pivots(df_hold, "1d", atr=atr_hold, atr_mult=1.5, min_bars=3)
+    _, fib_leg_h = detect_fib_and_leg_poc(df_hold, atr_hold, piv_h, timeframe="1d")
+    hsr_hold = detect_horizontal_sr(df_hold, atr_hold, sh_h, sl_h, piv_h, timeframe="1d", fib_leg=fib_leg_h)
+
+    multi_10 = [lv for lv in hsr_hold if lv["subtype"] == "multi_touch_sr" and abs(lv["price_ref"] - 10.0) <= 0.25]
+    assert len(multi_10) >= 1, f"Expected multi_touch_sr near 10.0, got {hsr_hold}"
+    assert len(multi_10[0]["points"]) >= 2
+    for pt in multi_10[0]["points"]:
+        assert {"time", "ts", "price", "touch_kind"} <= set(pt.keys())
+    subtypes = {lv["subtype"] for lv in hsr_hold}
+    assert any(s.startswith("prior_trend_") or s.startswith("recent_prior_") for s in subtypes), (
+        f"Expected prior_trend_* or recent_prior_* in {subtypes}"
+    )
+
+    # 2. Sliced band at 10.0: 2 swing highs at 10.0 (i=20, i=50) but candle bodies slice through >=2 times
+    n2 = 100
+    c2 = np.full(n2, 9.4)
+    for center in (20, 50):
+        for k in range(-5, 6):
+            c2[center + k] = 9.4 + 0.56 * (1.0 - abs(k) / 5.0)
+    o2 = c2 - 0.02
+    h2 = c2 + 0.04
+    l2 = c2 - 0.04
+    h2[20] = 10.0
+    h2[50] = 10.0
+
+    # Plant 2 full-body slices across [band_low - 0.15*atr, band_high + 0.15*atr] and >1 side flip
+    # Slice 1 (bullish) at i=32: 9.2 -> 10.8, stay above at i=33..35, then Slice 2 (bearish) at i=36: 10.8 -> 9.2
+    o2[32], c2[32], l2[32], h2[32] = 9.20, 10.80, 9.15, 10.85
+    o2[33:36], c2[33:36], l2[33:36], h2[33:36] = 10.70, 10.75, 10.65, 10.80
+    o2[36], c2[36], l2[36], h2[36] = 10.80, 9.20, 9.15, 10.85
+    # Slice 3 (bullish) at i=70: 9.2 -> 10.8
+    o2[70], c2[70], l2[70], h2[70] = 9.20, 10.80, 9.15, 10.85
+
+    df_sliced = _make_ohlcv_df(o2, h2, l2, c2, np.full(n2, 1_000_000.0), timeframe="1d")
+    atr_s = compute_atr(df_sliced)
+    sh_s, sl_s = find_minor_swings(df_sliced, "1d", order=3, atr=atr_s)
+    piv_s = find_zigzag_pivots(df_sliced, "1d", atr=atr_s, atr_mult=1.5, min_bars=3)
+    hsr_sliced = detect_horizontal_sr(df_sliced, atr_s, sh_s, sl_s, piv_s, timeframe="1d")
+
+    sliced_multi = [lv for lv in hsr_sliced if lv["subtype"] == "multi_touch_sr" and abs(lv["price_ref"] - 10.0) <= 0.25]
+    assert sliced_multi == [], f"Sliced horizontal band near 10.0 should have been rejected, got {sliced_multi}"
+
 
 

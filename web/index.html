@@ -88,6 +88,11 @@
     <main class="workspace" id="workspace">
       <aside class="sidebar-left" id="sidebarLeft">
         <div class="filter-panel">
+          <div class="board-tabs" id="boardTabs">
+            <button class="board-tab active" data-board="etf">ETF</button>
+            <button class="board-tab" data-board="sector">行业板块</button>
+            <button class="board-tab" data-board="index">主要指数</button>
+          </div>
           <div class="search-box">
             <input
               type="text"
@@ -99,7 +104,7 @@
           <div class="filter-row" id="categoryFilters">
             <button class="pill active" data-cat="all">全部</button>
             <button class="pill" data-cat="行业">行业</button>
-            <button class="pill" data-cat="宽基策略">宽基</button>
+            <button class="pill" data-cat="宽基策略">宽基策略</button>
             <button class="pill" data-cat="跨境">跨境</button>
             <button class="pill" data-cat="商品">商品</button>
           </div>

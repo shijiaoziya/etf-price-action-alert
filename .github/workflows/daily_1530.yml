@@ -1,4 +1,4 @@
-name: Daily 15:30 ETF Price Action Radar
+name: Daily 15:30 Multi-Board Price Action Radar
 
 on:
   schedule:
@@ -31,12 +31,13 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Restore 1h incremental cache
+      - name: Restore 1h incremental cache (all boards)
         uses: actions/cache@v4
         with:
           path: data/cache/1h
-          key: etf-1h-cache-${{ github.run_id }}
+          key: multiboard-1h-cache-${{ github.run_id }}
           restore-keys: |
+            multiboard-1h-cache-
             etf-1h-cache-
 
       - name: Install dependencies
@@ -44,7 +45,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run daily Price Action pipeline
+      - name: Run daily 3-board Price Action pipeline (ETF + Sector + Index)
         run: |
           python -m src.pipeline.run_daily --full
 

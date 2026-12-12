@@ -1,6 +1,6 @@
-# A股 ETF 价格行为学关键位雷达系统
+# 三板块价格行为学关键位雷达系统
 
-面向 **120 只高流动性 A 股场内 ETF** 的多周期（周线 `1w` / 日线 `1d` / 1小时 `1h`）价格行为学关键位监测、共振打分与可视化看板系统。
+面向 **120 只高流动性 A 股场内 ETF**、**52 个 A 股行业板块** 与 **21 个 A/港/美主要指数** 的多周期（周线 `1w` / 日线 `1d` / 1小时 `1h`）价格行为学关键位监测、共振打分与可视化看板系统。
 
 ---
 
@@ -32,20 +32,20 @@ start_viewer.bat
 
 在 PowerShell（工作目录 `d:\做单提醒`）中执行：
 
-- **全量跑批（联网拉取最新行情 + 清洗校验 + 三周期打分导出）**：
+- **全量跑批（联网拉取三板块最新行情 + 清洗校验 + 三周期打分导出）**：
   ```powershell
   E:\Python\python.exe -m src.pipeline.run_daily --full
   ```
-- **快速重算（仅基于本地 `data/cache/` 缓存，不联网）**：
+- **快速重算（仅基于本地 `data/cache/` 三板块缓存，不联网）**：
   ```powershell
   E:\Python\python.exe -m src.pipeline.run_daily --skip-fetch
   ```
-- **临时开启 AI 复核（仅限 Top 25，受每日上限保护）**：
+- **临时开启 AI 复核（仅限每榜 Top 25，受每日上限保护）**：
   ```powershell
   E:\Python\python.exe -m src.pipeline.run_daily --full --ai
   ```
 
-> 每次跑批均**直接覆盖** `web/data/latest_report.json` 与 `web/data/symbols/<symbol>.json`，不保留历史快照。
+> 每次跑批均**直接覆盖** `web/data/latest_report.json`（含 `boards.etf` / `boards.sector` / `boards.index`）与 `web/data/symbols/<id>.json`，不保留历史快照。
 
 ---
 

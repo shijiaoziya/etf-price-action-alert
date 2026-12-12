@@ -1,0 +1,25 @@
+[
+  {"id": "idx_sh000001", "symbol": "idx_sh000001", "code": "000001", "query_symbol": "sh000001", "name": "上证指数", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sz399001", "symbol": "idx_sz399001", "code": "399001", "query_symbol": "sz399001", "name": "深证成指", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sz399006", "symbol": "idx_sz399006", "code": "399006", "query_symbol": "sz399006", "name": "创业板指", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sh000688", "symbol": "idx_sh000688", "code": "000688", "query_symbol": "sh000688", "name": "科创50", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sh000300", "symbol": "idx_sh000300", "code": "000300", "query_symbol": "sh000300", "name": "沪深300", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sh000905", "symbol": "idx_sh000905", "code": "000905", "query_symbol": "sh000905", "name": "中证500", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sh000852", "symbol": "idx_sh000852", "code": "000852", "query_symbol": "sh000852", "name": "中证1000", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sz399303", "symbol": "idx_sz399303", "code": "399303", "query_symbol": "sz399303", "name": "中证2000", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sh000510", "symbol": "idx_sh000510", "code": "000510", "query_symbol": "sh000510", "name": "中证A500", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sh000016", "symbol": "idx_sh000016", "code": "000016", "query_symbol": "sh000016", "name": "上证50", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sz399673", "symbol": "idx_sz399673", "code": "399673", "query_symbol": "sz399673", "name": "创业板50", "board": "index", "category": "A股", "source": "tencent"},
+  {"id": "idx_sh000698", "symbol": "idx_sh000698", "code": "000698", "query_symbol": "sh000698", "name": "科创100", "board": "index", "category": "A股", "source": "tencent"},
+
+  {"id": "idx_hkHSI", "symbol": "idx_hkHSI", "code": "HSI", "query_symbol": "hkHSI", "name": "恒生指数", "board": "index", "category": "港股", "source": "yahoo", "yahoo_symbol": "^HSI", "tencent_symbol": "hkHSI"},
+  {"id": "idx_hkHSCEI", "symbol": "idx_hkHSCEI", "code": "HSCEI", "query_symbol": "hkHSCEI", "name": "恒生国企", "board": "index", "category": "港股", "source": "yahoo", "yahoo_symbol": "^HSCE", "tencent_symbol": "hkHSCEI"},
+  {"id": "idx_hkHSTECH", "symbol": "idx_hkHSTECH", "code": "HSTECH", "query_symbol": "hkHSTECH", "name": "恒生科技", "board": "index", "category": "港股", "source": "tencent", "tencent_symbol": "hkHSTECH", "yahoo_symbol": "HSTECH.HK", "allow_empty_1h": true},
+
+  {"id": "idx_usGSPC", "symbol": "idx_usGSPC", "code": "GSPC", "query_symbol": "^GSPC", "name": "标普500", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^GSPC", "tencent_symbol": "us.INX"},
+  {"id": "idx_usNDX", "symbol": "idx_usNDX", "code": "NDX", "query_symbol": "^NDX", "name": "纳斯达克100", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^NDX", "tencent_symbol": "us.NDX"},
+  {"id": "idx_usIXIC", "symbol": "idx_usIXIC", "code": "IXIC", "query_symbol": "^IXIC", "name": "纳斯达克综合", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^IXIC", "tencent_symbol": "us.IXIC"},
+  {"id": "idx_usDJI", "symbol": "idx_usDJI", "code": "DJI", "query_symbol": "^DJI", "name": "道琼斯工业", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^DJI", "tencent_symbol": "us.DJI"},
+  {"id": "idx_usRUT", "symbol": "idx_usRUT", "code": "RUT", "query_symbol": "^RUT", "name": "罗素2000", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^RUT"},
+  {"id": "idx_usSOX", "symbol": "idx_usSOX", "code": "SOX", "query_symbol": "^SOX", "name": "费城半导体", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^SOX"}
+]

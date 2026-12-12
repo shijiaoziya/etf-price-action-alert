@@ -32,8 +32,33 @@
     clear() { this._map.clear(); }
   }
 
+  const BOARD_CATEGORIES = {
+    etf: [
+      { cat: 'all', label: '全部' },
+      { cat: '行业', label: '行业' },
+      { cat: '宽基策略', label: '宽基策略' },
+      { cat: '跨境', label: '跨境' },
+      { cat: '商品', label: '商品' },
+    ],
+    sector: [
+      { cat: 'all', label: '全部' },
+      { cat: '科技', label: '科技' },
+      { cat: '周期', label: '周期' },
+      { cat: '消费', label: '消费' },
+      { cat: '医药', label: '医药' },
+      { cat: '金融制造', label: '金融制造' },
+    ],
+    index: [
+      { cat: 'all', label: '全部' },
+      { cat: 'A股', label: 'A股' },
+      { cat: '港股', label: '港股' },
+      { cat: '美股', label: '美股' },
+    ],
+  };
+
   const state = {
     report: null,
+    board: 'etf',
     items: [],
     filteredItems: [],
     selectedSymbol: null,
@@ -93,6 +118,7 @@
     indicatorMenu: document.getElementById('indicatorMenu'),
     refreshBtn: document.getElementById('refreshBtn'),
     refreshBtnText: document.getElementById('refreshBtnText'),
+    boardTabs: document.getElementById('boardTabs'),
     searchInput: document.getElementById('searchInput'),
     categoryFilters: document.getElementById('categoryFilters'),
     etfList: document.getElementById('etfList'),
@@ -449,6 +475,61 @@
     });
   }
 
+  function getItemId(item) {
+    return item ? String(item.id || item.symbol || '') : '';
+  }
+
+  function formatItemPrice(val) {
+    const px = Number(val || 0);
+    return px >= 100 ? px.toFixed(2) : px.toFixed(3);
+  }
+
+  function getBoardItems(report, board) {
+    if (!report) return [];
+    let raw = null;
+    if (report.boards && Array.isArray(report.boards[board])) {
+      raw = report.boards[board];
+    } else if (board === 'etf') {
+      raw = Array.isArray(report.items) ? report.items : [];
+    } else if (Array.isArray(report.items)) {
+      raw = report.items.filter((it) => it && it.board === board);
+    } else {
+      raw = [];
+    }
+    return raw.slice().sort((a, b) => (b.total_score || 0) - (a.total_score || 0));
+  }
+
+  function renderCategoryFilters() {
+    if (!els.categoryFilters) return;
+    const cats = BOARD_CATEGORIES[state.board] || BOARD_CATEGORIES.etf;
+    els.categoryFilters.innerHTML = cats
+      .map((c) => `<button class="pill${c.cat === state.categoryFilter ? ' active' : ''}" data-cat="${c.cat}">${c.label}</button>`)
+      .join('');
+  }
+
+  async function switchBoard(board) {
+    if (!board || board === state.board) return;
+    state.board = board;
+    if (els.boardTabs) {
+      for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
+        tab.classList.toggle('active', tab.dataset.board === board);
+      }
+    }
+    state.categoryFilter = 'all';
+    state.searchQuery = '';
+    if (els.searchInput) els.searchInput.value = '';
+    renderCategoryFilters();
+
+    state.items = getBoardItems(state.report, board);
+    applyFilters();
+
+    if (state.filteredItems.length > 0) {
+      await selectSymbol(getItemId(state.filteredItems[0]));
+    } else {
+      state.selectedSymbol = null;
+    }
+  }
+
   async function loadReport(bustCache) {
     try {
       const qs = bustCache ? `?t=${Date.now()}` : '';
@@ -456,13 +537,13 @@
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       state.report = data;
-      const items = (data.items || []).slice().sort((a, b) => (b.total_score || 0) - (a.total_score || 0));
-      state.items = items;
+      state.items = getBoardItems(data, state.board);
 
       applyFilters();
 
-      if (!state.selectedSymbol && state.filteredItems.length > 0) {
-        await selectSymbol(state.filteredItems[0].symbol);
+      const hasSelected = state.selectedSymbol && state.items.some((it) => getItemId(it) === state.selectedSymbol);
+      if ((!state.selectedSymbol || !hasSelected) && state.filteredItems.length > 0) {
+        await selectSymbol(getItemId(state.filteredItems[0]));
       } else if (state.selectedSymbol) {
         await selectSymbol(state.selectedSymbol, bustCache);
       }
@@ -478,7 +559,7 @@
     state.filteredItems = state.items.filter((item) => {
       if (cat !== 'all' && item.category !== cat) return false;
       if (q) {
-        const hay = `${item.symbol} ${item.name} ${item.sub_category || ''}`.toLowerCase();
+        const hay = `${item.symbol || ''} ${item.code || ''} ${item.id || ''} ${item.name || ''} ${item.sub_category || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -495,16 +576,18 @@
 
     const frag = document.createDocumentFragment();
     for (const item of state.filteredItems) {
+      const itemId = getItemId(item);
+      const displayCode = item.code || item.symbol || itemId;
       const div = document.createElement('div');
-      div.className = `etf-item${item.symbol === state.selectedSymbol ? ' active' : ''}`;
-      div.dataset.symbol = item.symbol;
+      div.className = `etf-item${itemId === state.selectedSymbol ? ' active' : ''}`;
+      div.dataset.symbol = itemId;
 
       const chg = item.change_pct;
       const hasChg = chg !== undefined && chg !== null && Number.isFinite(Number(chg));
       const chgNum = hasChg ? Number(chg) : 0;
       const chgCls = chgNum > 0 ? 'up-text' : chgNum < 0 ? 'down-text' : '';
       const chgStr = hasChg ? `${chgNum >= 0 ? '+' : ''}${chgNum.toFixed(2)}%` : '';
-      const priceStr = Number(item.latest_close || 0).toFixed(3);
+      const priceStr = formatItemPrice(item.latest_close);
 
       div.innerHTML = `
         <div class="etf-row-top">
@@ -512,13 +595,13 @@
           <span class="etf-price ${chgCls}">${priceStr}</span>
         </div>
         <div class="etf-row-bot">
-          <span class="etf-code">${item.symbol}</span>
+          <span class="etf-code">${displayCode}</span>
           ${hasChg ? `<span class="etf-chg ${chgCls}">${chgStr}</span>` : '<span class="etf-chg"></span>'}
         </div>
       `;
 
       div.addEventListener('click', () => {
-        selectSymbol(item.symbol);
+        selectSymbol(itemId);
       });
       frag.appendChild(div);
     }
@@ -569,13 +652,14 @@
       let prefetched = 0;
       for (const item of state.items) {
         if (prefetched >= 2) break;
-        if (item.symbol === state.selectedSymbol || state.symbolDetailCache.has(item.symbol)) continue;
+        const itemId = getItemId(item);
+        if (!itemId || itemId === state.selectedSymbol || state.symbolDetailCache.has(itemId)) continue;
         prefetched++;
-        fetch(`./data/symbols/${item.symbol}.json`, { cache: 'no-store' })
+        fetch(`./data/symbols/${itemId}.json`, { cache: 'no-store' })
           .then((r) => (r.ok ? r.json() : null))
           .then((d) => {
-            if (d && !state.symbolDetailCache.has(item.symbol)) {
-              state.symbolDetailCache.set(item.symbol, d);
+            if (d && !state.symbolDetailCache.has(itemId)) {
+              state.symbolDetailCache.set(itemId, d);
             }
           })
           .catch(() => {});
@@ -585,14 +669,39 @@
 
   function renderTopbarSymbol(detail) {
     els.hdrName.textContent = detail.name || '--';
-    els.hdrCode.textContent = detail.symbol || '------';
+    els.hdrCode.textContent = detail.code || detail.symbol || detail.id || '------';
 
     const chg = detail.change_pct;
     const hasChg = chg !== undefined && chg !== null && Number.isFinite(Number(chg));
+    const pxStr = formatItemPrice(detail.latest_close);
     els.hdrPrice.textContent = hasChg
-      ? `${Number(detail.latest_close || 0).toFixed(3)} ${Number(chg) >= 0 ? '+' : ''}${Number(chg).toFixed(2)}%`
-      : `${Number(detail.latest_close || 0).toFixed(3)}`;
+      ? `${pxStr} ${Number(chg) >= 0 ? '+' : ''}${Number(chg).toFixed(2)}%`
+      : pxStr;
     els.hdrPrice.className = `symbol-price ${hasChg ? (Number(chg) >= 0 ? 'up-text' : 'down-text') : ''}`;
+  }
+
+  function normTimeVal(v) {
+    return typeof v === 'string' && /^\d+$/.test(v) ? Number(v) : v;
+  }
+
+  function normPointTimes(pt) {
+    if (!pt || typeof pt !== 'object') return pt;
+    const t = normTimeVal(pt.time);
+    const e = normTimeVal(pt.exact_1d_time);
+    if (t === pt.time && e === pt.exact_1d_time) return pt;
+    return Object.assign({}, pt, { time: t, exact_1d_time: e });
+  }
+
+  function normLevelTimes(obj) {
+    if (!obj || typeof obj !== 'object') return obj;
+    const out = Object.assign({}, obj);
+    if (out.start_time !== undefined) out.start_time = normTimeVal(out.start_time);
+    if (out.end_time !== undefined) out.end_time = normTimeVal(out.end_time);
+    if (out.startTime !== undefined) out.startTime = normTimeVal(out.startTime);
+    if (out.endTime !== undefined) out.endTime = normTimeVal(out.endTime);
+    if (out.time !== undefined) out.time = normTimeVal(out.time);
+    if (Array.isArray(out.points)) out.points = out.points.map(normPointTimes);
+    return out;
   }
 
   function buildOverlayPayload(detail, currentTf) {
@@ -621,13 +730,13 @@
       const td = tfs[tfKey];
       if (!td) continue;
       for (const lv of td.key_levels || []) {
-        combinedLevels.push(lv);
+        combinedLevels.push(normLevelTimes(lv));
       }
       for (const p of td.patterns || []) {
-        combinedPatterns.push(Object.assign({}, p, { timeframe: tfKey }));
+        combinedPatterns.push(normLevelTimes(Object.assign({}, p, { timeframe: tfKey })));
       }
       if (td.fib_leg) {
-        combinedFibLegs.push(Object.assign({}, td.fib_leg, { timeframe: tfKey }));
+        combinedFibLegs.push(normLevelTimes(Object.assign({}, td.fib_leg, { timeframe: tfKey })));
       }
     }
 
@@ -635,7 +744,7 @@
     for (const tfKey of zigzagTfs) {
       const td = tfs[tfKey];
       if (td && Array.isArray(td.zigzag) && td.zigzag.length > 0) {
-        combinedZigzags.push({ tf: tfKey, points: td.zigzag });
+        combinedZigzags.push({ tf: tfKey, points: td.zigzag.map(normPointTimes) });
       }
     }
 
@@ -653,9 +762,9 @@
       hourlyBars,
       vp: weeklyVp,
       latestClose: detail.latest_close,
-      zigzag: curData.zigzag || [],
+      zigzag: (curData.zigzag || []).map(normPointTimes),
       zigzags: combinedZigzags,
-      calc_window_start_time: curData.calc_window_start_time || null,
+      calc_window_start_time: normTimeVal(curData.calc_window_start_time) || null,
       calc_window_start_ts: curData.calc_window_start_ts || null,
       key_levels: combinedLevels,
       patterns: combinedPatterns,
@@ -718,11 +827,11 @@
     if (!state.chart || !detail || !detail.timeframes) return;
     const tfData = detail.timeframes[tf];
     if (!tfData || !Array.isArray(tfData.bars) || tfData.bars.length === 0) {
-      state.candleSeries.setData([]);
       if (state.indicatorManager) state.indicatorManager.setBars([]);
-      if (state.drawingManager) state.drawingManager.setContext(detail.symbol, tf, []);
-      state.currentBars = [];
+      if (state.drawingManager) state.drawingManager.setContext(getItemId(detail), tf, []);
       updatePrimitives(null);
+      state.candleSeries.setData([]);
+      state.currentBars = [];
       return;
     }
 
@@ -736,6 +845,12 @@
     }
     state.currentBars = bars;
 
+    // 切换周期/标的时（如 1h Unix 时间戳切回 1d/1w yyyy-mm-dd），先清空指标、旧图元与主图旧时间轴索引，防止 LightweightCharts 混用时间格式报错
+    if (state.indicatorManager) state.indicatorManager.setBars([]);
+    if (state.drawingManager) state.drawingManager.setContext(getItemId(detail), tf, []);
+    updatePrimitives(null);
+    state.candleSeries.setData([]);
+
     state.candleSeries.setData(
       bars.map((b) => ({
         time: b.time,
@@ -747,7 +862,7 @@
     );
 
     if (state.indicatorManager) state.indicatorManager.setBars(bars);
-    if (state.drawingManager) state.drawingManager.setContext(detail.symbol, tf, bars);
+    if (state.drawingManager) state.drawingManager.setContext(getItemId(detail), tf, bars);
 
     applyViewportRange(bars);
     refreshPrimitivesOnly();
@@ -914,6 +1029,14 @@
       }
     });
 
+    if (els.boardTabs) {
+      els.boardTabs.addEventListener('click', (e) => {
+        const tab = e.target.closest('.board-tab');
+        if (!tab || !tab.dataset.board) return;
+        switchBoard(tab.dataset.board);
+      });
+    }
+
     els.searchInput.addEventListener('input', (e) => {
       state.searchQuery = e.target.value;
       applyFilters();
@@ -929,10 +1052,13 @@
       applyFilters();
     });
 
-    // Keyboard shortcuts: ↑/↓ switch ETF, 1/2/3 switch timeframe, Esc close popups
+    // Keyboard shortcuts: ↑/↓/Numpad8/2 switch symbol, ←/→/Numpad4/6 switch timeframe, Ctrl+←/→/Numpad4/6 switch board, 1/2/3 switch timeframe, Esc close popups
+    const TF_ORDER = ['1h', '1d', '1w'];
+    const BOARD_ORDER = ['etf', 'sector', 'index'];
     document.addEventListener('keydown', (e) => {
-      const tag = document.activeElement ? document.activeElement.tagName : '';
-      const inInput = tag === 'INPUT' || tag === 'TEXTAREA';
+      const activeEl = document.activeElement;
+      const tag = activeEl ? activeEl.tagName : '';
+      const inInput = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(activeEl && activeEl.isContentEditable);
 
       if (e.key === 'Escape') {
         closeAllDropdowns();
@@ -942,29 +1068,51 @@
           state.selectedLeg = null;
           refreshPrimitivesOnly();
         }
-        if (inInput) document.activeElement.blur();
+        if (inInput && activeEl) activeEl.blur();
         return;
       }
 
       if (inInput) return;
 
-      if (e.key === '1') {
-        setTimeframe('1w');
-      } else if (e.key === '2') {
-        setTimeframe('1d');
-      } else if (e.key === '3') {
-        setTimeframe('1h');
-      } else if (e.key === 'ArrowUp' || e.key === 'ArrowDown') {
-        if (state.filteredItems.length === 0) return;
+      const hasMod = e.ctrlKey || e.metaKey;
+      const isLeft = e.key === 'ArrowLeft' || e.code === 'Numpad4';
+      const isRight = e.key === 'ArrowRight' || e.code === 'Numpad6';
+      const isUp = e.key === 'ArrowUp' || e.code === 'Numpad8';
+      const isDown = e.key === 'ArrowDown' || e.code === 'Numpad2';
+
+      if (isLeft || isRight) {
         e.preventDefault();
-        const idx = state.filteredItems.findIndex((it) => it.symbol === state.selectedSymbol);
+        if (hasMod) {
+          const bIdx = BOARD_ORDER.indexOf(state.board);
+          const nextBoard = isRight
+            ? BOARD_ORDER[(bIdx + 1) % BOARD_ORDER.length]
+            : BOARD_ORDER[(bIdx - 1 + BOARD_ORDER.length) % BOARD_ORDER.length];
+          switchBoard(nextBoard);
+        } else {
+          const tfIdx = TF_ORDER.indexOf(state.timeframe);
+          const curIdx = tfIdx >= 0 ? tfIdx : 1;
+          const nextTf = isLeft
+            ? TF_ORDER[(curIdx + 1) % TF_ORDER.length]
+            : TF_ORDER[(curIdx - 1 + TF_ORDER.length) % TF_ORDER.length];
+          setTimeframe(nextTf);
+        }
+      } else if (isUp || isDown) {
+        e.preventDefault();
+        if (state.filteredItems.length === 0) return;
+        const idx = state.filteredItems.findIndex((it) => getItemId(it) === state.selectedSymbol);
         let nextIdx = 0;
         if (idx >= 0) {
-          nextIdx = e.key === 'ArrowDown'
+          nextIdx = isDown
             ? (idx + 1) % state.filteredItems.length
             : (idx - 1 + state.filteredItems.length) % state.filteredItems.length;
         }
-        selectSymbol(state.filteredItems[nextIdx].symbol);
+        selectSymbol(getItemId(state.filteredItems[nextIdx]));
+      } else if (!hasMod && e.key === '1') {
+        setTimeframe('1w');
+      } else if (!hasMod && e.key === '2') {
+        setTimeframe('1d');
+      } else if (!hasMod && e.key === '3') {
+        setTimeframe('1h');
       }
     });
 
@@ -1013,6 +1161,7 @@
     });
   }
 
+  renderCategoryFilters();
   bindEvents();
   initChart();
   loadReport(false);

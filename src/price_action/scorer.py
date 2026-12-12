@@ -52,6 +52,18 @@ INTERACTION_LABELS_CN = {
 }
 
 
+def _is_scored_level(lv: dict[str, Any]) -> bool:
+    """Return True if a key level participates in scoring; exclude fib, ma_level, and climax_day."""
+    lv_type = str(lv.get("type", ""))
+    if lv_type.startswith("fib_"):
+        return False
+    if lv.get("category") == "ma_level" or lv_type.startswith("ma_"):
+        return False
+    if lv_type == "climax_day":
+        return False
+    return True
+
+
 def load_settings(settings_path: Path | str | None = None) -> dict[str, Any]:
     """Load system settings JSON."""
     path = Path(settings_path) if settings_path else DEFAULT_SETTINGS_PATH
@@ -131,10 +143,19 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
     gaps = detect_significant_gaps(df_win, atr, timeframe=timeframe, min_gap_atr=0.35)
     climax_levels, climax_bars = detect_climax_days(df_win, vol_ma20, timeframe=timeframe, mult=vol_spike_mult)
     vp_poc = compute_window_vp_poc(df_win, timeframe=timeframe, num_bins=45)
-    hsr = detect_horizontal_sr(df_win, atr, swing_highs, swing_lows, pivots, timeframe=timeframe, recent_k=recent_k)
+    fib_levels, fib_leg = detect_fib_and_leg_poc(df_win, atr, pivots, timeframe=timeframe, ratios=fib_ratios)
+    hsr = detect_horizontal_sr(
+        df_win,
+        atr,
+        swing_highs,
+        swing_lows,
+        pivots,
+        timeframe=timeframe,
+        recent_k=recent_k,
+        fib_leg=fib_leg,
+    )
     trendlines = detect_trendlines(df_win, atr, swing_highs, swing_lows, pivots=pivots, timeframe=timeframe, recent_k=max(recent_k, 8))
     pattern_levels, patterns = detect_classic_patterns(df_win, atr, pivots, timeframe=timeframe)
-    fib_levels, fib_leg = detect_fib_and_leg_poc(df_win, atr, pivots, timeframe=timeframe, ratios=fib_ratios)
 
     key_levels: list[dict[str, Any]] = []
     key_levels.extend(zones)
@@ -290,6 +311,12 @@ def _align_weekly_structures_to_1d(res_1w: dict[str, Any], df_1d: pd.DataFrame) 
                 ex_time, ex_ts, _ = _resolve(str(pt["time"]), kind)
                 pt["exact_1d_time"] = ex_time
                 pt["exact_1d_ts"] = ex_ts
+        elif lv.get("type") == "horizontal_sr":
+            for pt in lv.get("points", []):
+                kind = "high" if pt.get("touch_kind") == "high" else "low"
+                ex_time, ex_ts, _ = _resolve(str(pt["time"]), kind)
+                pt["exact_1d_time"] = ex_time
+                pt["exact_1d_ts"] = ex_ts
 
     for pat in res_1w.get("patterns", []):
         for pt in pat.get("points", []):
@@ -423,7 +450,9 @@ def analyze_symbol(
     _apply_unified_weekly_vp(tf_results, data_by_tf, timeframes, vp_bins=vp_bins)
 
     # Reference price, ATR & realized 1d historical volatility (no fixed pct floor)
-    ref_tf = tf_results.get("1d") or next(iter(tf_results.values()))
+    ref_tf = tf_results.get("1d")
+    if not ref_tf or not ref_tf.get("bars"):
+        ref_tf = next((r for r in tf_results.values() if r.get("bars")), ref_tf or {})
     latest_close = float(ref_tf.get("latest_close", 0.0))
     atr_1d = max(float(ref_tf.get("atr_latest", 0.0)), 1e-6)
     ref_df = ref_tf.get("_df", pd.DataFrame())
@@ -481,8 +510,10 @@ def analyze_symbol(
             lv["is_near_latest"] = is_near
             lv["interaction"] = interaction
             lv["interaction_label"] = INTERACTION_LABELS_CN.get(interaction, interaction)
+            scored = bool(is_near and _is_scored_level(lv))
+            lv["counted_in_score"] = scored
 
-            if is_near:
+            if scored:
                 hit_count += 1
                 min_dist_pct = min(min_dist_pct, dist_pct)
                 near_levels_summary.append(

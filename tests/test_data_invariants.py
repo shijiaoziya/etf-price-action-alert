@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from src.data.boards import load_board_universe
 from src.data.cleaner import CANONICAL_COLUMNS, FLOAT_COLS, load_ohlcv, validate_ohlcv
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
@@ -252,3 +253,51 @@ def test_universe_low_correlation(universe: list[dict[str, str]]) -> None:
             high_pairs.append(f"{syms[i]}-{syms[j]}={c:.4f}")
 
     assert not high_pairs, f"Found {len(high_pairs)} ETF pairs with corr >= 0.94: {high_pairs[:20]}"
+
+
+def test_sector_and_index_boards_valid() -> None:
+    """Verify sector (52) and index (21) parquet caches pass validate_ohlcv and latest_report boards are sorted."""
+    sector_items = load_board_universe("sector")
+    index_items = load_board_universe("index")
+    assert len(sector_items) == 52, f"Expected 52 sectors, got {len(sector_items)}"
+    assert len(index_items) == 21, f"Expected 21 indices, got {len(index_items)}"
+
+    failures: list[str] = []
+    for item in sector_items + index_items:
+        item_id = item["id"]
+        for tf in ("1d", "1w", "1h"):
+            parquet_path = CACHE_DIR / tf / f"{item_id}.parquet"
+            if not parquet_path.exists():
+                if tf == "1h" and item.get("allow_empty_1h"):
+                    continue
+                failures.append(f"{item_id} [{tf}]: missing parquet file {parquet_path}")
+                continue
+            df = load_ohlcv(item_id, tf, cache_dir=CACHE_DIR)
+            if df is None or df.empty:
+                failures.append(f"{item_id} [{tf}]: empty DataFrame")
+                continue
+            try:
+                validate_ohlcv(df, item_id, tf)
+            except Exception as exc:
+                failures.append(f"{item_id} [{tf}]: validate_ohlcv failed: {exc}")
+
+    assert not failures, "Sector/Index parquet validation failures:\n" + "\n".join(failures[:30])
+
+    report_path = ROOT_DIR / "web" / "data" / "latest_report.json"
+    assert report_path.exists(), f"Missing {report_path}"
+    with report_path.open("r", encoding="utf-8") as f:
+        report = json.load(f)
+
+    boards = report.get("boards")
+    assert isinstance(boards, dict), "latest_report.json missing 'boards' dict"
+    assert {"etf", "sector", "index"} <= set(boards.keys())
+    assert len(boards["etf"]) == 120
+    assert len(boards["sector"]) == 52
+    assert len(boards["index"]) == 21
+
+    for b_name in ("etf", "sector", "index"):
+        scores = [item["total_score"] for item in boards[b_name]]
+        assert all(a >= b for a, b in zip(scores, scores[1:])), (
+            f"Board '{b_name}' is not sorted descending by total_score"
+        )
+

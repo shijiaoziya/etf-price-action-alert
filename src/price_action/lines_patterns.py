@@ -18,160 +18,312 @@ def detect_horizontal_sr(
     timeframe: str,
     recent_k: int = 5,
     max_levels: int = 5,
+    fib_leg: dict | None = None,
 ) -> list[dict]:
-    """Cluster swing highs/lows within 0.8*ATR into horizontal S/R levels.
+    """Detect 3 precision horizontal S/R types:
 
-    Force-guarantees inclusion of the window's absolute highest high and absolute lowest low,
-    then fills remaining slots with highest SNR multi-touch levels deduplicated within 0.8*ATR.
+    A. multi_touch_sr: micro-band (<= 0.55*ATR) of >=2 swings with strict hold/fakeout touches
+       and anti-pierce filtering (body_cross < 2, side_flip <= 1).
+    B. prior_trend_high / prior_trend_low: exact endpoints from fib_leg.
+    C. recent_prior_high / recent_prior_low: most prominent swing high/low within recent 60 bars (30 for 1w).
+    Deduplicated within 0.6*ATR by priority: multi_touch_sr > prior_trend_* > recent_prior_*.
     """
     if df.empty:
         return []
 
     n = len(df)
+    opens = df["open"].to_numpy(dtype=np.float64)
     highs = df["high"].to_numpy(dtype=np.float64)
     lows = df["low"].to_numpy(dtype=np.float64)
+    closes = df["close"].to_numpy(dtype=np.float64)
     atr_arr = atr.to_numpy(dtype=np.float64)
-    mean_atr = max(float(np.mean(atr_arr)), 1e-6)
-    latest_close = float(df["close"].iloc[-1])
+    mean_atr = max(float(np.nanmean(atr_arr)) if len(atr_arr) else 0.0, 1e-6)
+    latest_close = float(closes[-1])
     times = [format_bar_time(ts, timeframe) for ts in df["timestamp"]]
     ts_arr = [to_unix_ts(ts) for ts in df["timestamp"]]
-    first_ts = ts_arr[0]
     latest_ts = ts_arr[-1]
 
-    # 1. Mandatory structural extremes: absolute high, absolute low, and top-2 prominent highs/lows
-    idx_abs_high = int(np.argmax(highs))
-    idx_abs_low = int(np.argmin(lows))
-    abs_high_pt = SwingPoint(
-        index=idx_abs_high,
-        time=times[idx_abs_high],
-        ts=ts_arr[idx_abs_high],
-        price=float(highs[idx_abs_high]),
-        kind="high",
-        prominence_atr=99.0,
-    )
-    abs_low_pt = SwingPoint(
-        index=idx_abs_low,
-        time=times[idx_abs_low],
-        ts=ts_arr[idx_abs_low],
-        price=float(lows[idx_abs_low]),
-        kind="low",
-        prominence_atr=99.0,
-    )
+    # Deduplicate all swing points by bar index, keeping highest prominence
+    by_idx: dict[int, SwingPoint] = {}
+    for pt in swing_highs + swing_lows + pivots:
+        prev = by_idx.get(pt.index)
+        if prev is None or pt.prominence_atr > prev.prominence_atr:
+            by_idx[pt.index] = pt
+    all_swings = sorted(by_idx.values(), key=lambda p: p.price)
 
-    major_highs = sorted([p for p in (pivots + swing_highs) if p.kind == "high"], key=lambda p: p.prominence_atr, reverse=True)
-    major_lows = sorted([p for p in (pivots + swing_lows) if p.kind == "low"], key=lambda p: p.prominence_atr, reverse=True)
-
-    mandatory_anchors: list[tuple[SwingPoint, str]] = [
-        (abs_high_pt, "前高(区间最高)"),
-        (abs_low_pt, "前低(区间最低)"),
-    ]
-
-    # 2. Regular pool of recent swings + pivots + top major highs/lows
-    pool: list[SwingPoint] = []
-    pool.extend(major_highs[:3])
-    pool.extend(major_lows[:3])
-    pool.extend(extract_recent_k_swings(swing_highs, recent_k))
-    pool.extend(extract_recent_k_swings(swing_lows, recent_k))
-    pool.extend(extract_recent_k_swings(pivots, recent_k * 2))
-
-    cluster_tol = 0.8 * mean_atr
-    touch_tol = 0.40 * mean_atr
-
-    def _count_bar_touches(level_price: float) -> int:
-        last_touch_idx = -10
-        cnt = 0
-        for i in range(n):
-            if i - last_touch_idx < 3:
-                continue
-            if abs(highs[i] - level_price) <= touch_tol or abs(lows[i] - level_price) <= touch_tol:
-                cnt += 1
-                last_touch_idx = i
-        return max(1, cnt)
-
-    selected: list[dict] = []
-
-    # First place mandatory anchors (deduplicated within 0.6 * ATR, preserving exact extreme price)
-    for pt, tag in mandatory_anchors:
-        if any(abs(pt.price - s["price_ref"]) < cluster_tol for s in selected):
-            continue
-        touches = _count_bar_touches(pt.price)
-        role = "resistance" if pt.price > latest_close else "support"
-        selected.append(
-            {
-                "price_ref": round(float(pt.price), 4),
-                "touches": int(touches),
-                "role": role,
-                "anchor_ts": int(pt.ts),
-                "tag": tag,
-                "priority": 10.0 + min(touches, 5),
-            }
-        )
-        if len(selected) >= 2:
-            # Guarantee absolute high and absolute low; fill remaining slots with strongest multi-touch clusters
-            break
-
-    # Cluster remaining pool within 0.6 * ATR
-    pool_sorted = sorted(pool, key=lambda p: p.price)
+    # --- A. Multi-touch / fakeout / role-reversal horizontal bands (<= 0.55 * mean_atr) ---
+    band_tol = 0.55 * mean_atr
     clusters: list[list[SwingPoint]] = []
-    for pt in pool_sorted:
+    for pt in all_swings:
         if not clusters:
             clusters.append([pt])
             continue
-        cur_mean = float(np.mean([p.price for p in clusters[-1]]))
-        if abs(pt.price - cur_mean) <= cluster_tol:
+        cur_min = min(p.price for p in clusters[-1])
+        if pt.price - cur_min <= band_tol:
             clusters[-1].append(pt)
         else:
             clusters.append([pt])
 
-    candidates: list[dict] = []
+    multi_touch_cands: list[dict] = []
     for cl in clusters:
-        rep = max(cl, key=lambda p: (float(p.prominence_atr), int(p.index)))
-        level_price = float(rep.price)
-        touches = max(_count_bar_touches(level_price), len({p.index for p in cl}))
-        latest_idx = max(p.index for p in cl)
-        earliest_ts = min(p.ts for p in cl)
-        if touches < 2 and latest_idx < max(0, n - 40):
+        if len(cl) < 2:
             continue
-        role = "resistance" if level_price > latest_close else "support"
-        recency = 0.4 + 0.6 * (latest_idx / max(1, n - 1))
-        candidates.append(
+        band_low = float(min(p.price for p in cl))
+        band_high = float(max(p.price for p in cl))
+        level_price = 0.5 * (band_low + band_high)
+        cl_indices = {p.index for p in cl}
+
+        raw_touches: list[tuple[int, float, str, float, bool, bool]] = []
+        for i in range(n):
+            loc_atr = float(atr_arr[i]) if np.isfinite(atr_arr[i]) and atr_arr[i] > 0 else mean_atr
+            loc_atr = max(loc_atr, 1e-6)
+
+            is_res_touch = (
+                lows[i] < band_high
+                and highs[i] >= band_low - 0.35 * loc_atr
+                and highs[i] <= band_high + 0.45 * loc_atr
+                and closes[i] <= band_high + 0.10 * loc_atr
+                and opens[i] <= band_high + 0.15 * loc_atr
+            )
+            is_sup_touch = (
+                highs[i] > band_low
+                and lows[i] <= band_high + 0.35 * loc_atr
+                and lows[i] >= band_low - 0.45 * loc_atr
+                and closes[i] >= band_low - 0.10 * loc_atr
+                and opens[i] >= band_low - 0.15 * loc_atr
+            )
+            if not is_res_touch and not is_sup_touch:
+                continue
+
+            is_loc_h = (i == 0 or highs[i] >= highs[i - 1]) and (i == n - 1 or highs[i] >= highs[i + 1])
+            is_loc_l = (i == 0 or lows[i] <= lows[i - 1]) and (i == n - 1 or lows[i] <= lows[i + 1])
+            err_h = abs(float(highs[i]) - level_price)
+            err_l = abs(float(lows[i]) - level_price)
+
+            if is_res_touch and is_sup_touch:
+                if is_loc_h and not is_loc_l:
+                    t_kind, t_val, err, is_loc = "high", float(highs[i]), err_h, True
+                elif is_loc_l and not is_loc_h:
+                    t_kind, t_val, err, is_loc = "low", float(lows[i]), err_l, True
+                elif err_h <= err_l:
+                    t_kind, t_val, err, is_loc = "high", float(highs[i]), err_h, is_loc_h
+                else:
+                    t_kind, t_val, err, is_loc = "low", float(lows[i]), err_l, is_loc_l
+            elif is_res_touch:
+                t_kind, t_val, err, is_loc = "high", float(highs[i]), err_h, is_loc_h
+            else:
+                t_kind, t_val, err, is_loc = "low", float(lows[i]), err_l, is_loc_l
+
+            raw_touches.append((i, t_val, t_kind, err, is_loc, i in cl_indices))
+
+        # NMS with >= 4 bars spacing: swing cluster member first, then local extreme, then closest error
+        raw_touches.sort(key=lambda c: (not c[5], not c[4], c[3], c[0]))
+        chosen: list[tuple[int, float, str]] = []
+        for i, t_val, t_kind, _err, _is_loc, _is_sw in raw_touches:
+            if any(abs(i - c_idx) < 4 for c_idx, _, _ in chosen):
+                continue
+            chosen.append((i, t_val, t_kind))
+
+        if len(chosen) < 2:
+            continue
+        chosen.sort(key=lambda c: c[0])
+
+        # Anti-pierce & side-flip validation from first touch to latest bar
+        first_idx = chosen[0][0]
+        body_cross_cnt = 0
+        side_flip_cnt = 0
+        last_side = 0
+        for i in range(first_idx, n):
+            loc_atr = float(atr_arr[i]) if np.isfinite(atr_arr[i]) and atr_arr[i] > 0 else mean_atr
+            loc_atr = max(loc_atr, 1e-6)
+            zone_lo = band_low - 0.15 * loc_atr
+            zone_hi = band_high + 0.15 * loc_atr
+            body_lo = min(float(opens[i]), float(closes[i]))
+            body_hi = max(float(opens[i]), float(closes[i]))
+            if body_lo < zone_lo and body_hi > zone_hi:
+                body_cross_cnt += 1
+
+            c_val = float(closes[i])
+            cur_side = 1 if c_val > zone_hi else (-1 if c_val < zone_lo else 0)
+            if cur_side != 0:
+                if last_side != 0 and cur_side != last_side:
+                    side_flip_cnt += 1
+                last_side = cur_side
+
+        if body_cross_cnt >= 2 or side_flip_cnt > 1:
+            continue
+
+        high_cnt = sum(1 for _, _, tk in chosen if tk == "high")
+        low_cnt = sum(1 for _, _, tk in chosen if tk == "low")
+        if side_flip_cnt == 1:
+            label = "顶底互换带"
+        elif high_cnt >= low_cnt:
+            label = "多次试探阻力带"
+        else:
+            label = "多次试探支撑带"
+
+        pts = [
             {
-                "price_ref": round(level_price, 4),
-                "touches": int(touches),
+                "time": times[i],
+                "ts": int(ts_arr[i]),
+                "price": round(float(t_val), 4),
+                "touch_kind": tk,
+            }
+            for i, t_val, tk in chosen
+        ]
+        latest_idx = chosen[-1][0]
+        recency = 0.4 + 0.6 * (latest_idx / max(1, n - 1))
+        clean_score = len(pts) * recency - 0.5 * body_cross_cnt - 0.5 * side_flip_cnt
+        role = "resistance" if level_price > latest_close else "support"
+        multi_touch_cands.append(
+            {
+                "tier": 3,
+                "score": clean_score,
+                "subtype": "multi_touch_sr",
+                "label": label,
                 "role": role,
-                "anchor_ts": int(earliest_ts),
-                "tag": None,
-                "priority": touches * recency,
+                "touches": len(pts),
+                "price_ref": round(level_price, 4),
+                "price_low": round(band_low, 4),
+                "price_high": round(band_high, 4),
+                "start_time": pts[0]["time"],
+                "start_ts": pts[0]["ts"],
+                "points": pts,
             }
         )
 
-    candidates.sort(key=lambda c: c["priority"], reverse=True)
-    for cand in candidates:
+    multi_touch_cands.sort(key=lambda c: c["score"], reverse=True)
+    # Keep cleanest 2~3 multi-touch bands (deduplicated within 0.6 * mean_atr)
+    dedup_tol = 0.6 * mean_atr
+    selected: list[dict] = []
+    for cand in multi_touch_cands:
+        if len(selected) >= 3:
+            break
+        if any(abs(cand["price_ref"] - s["price_ref"]) < dedup_tol for s in selected):
+            continue
+        selected.append(cand)
+
+    # --- B. Prior trend high & low from fib_leg ---
+    prior_trend_cands: list[dict] = []
+    if isinstance(fib_leg, dict) and fib_leg.get("start_time") and fib_leg.get("end_time"):
+        is_up = fib_leg.get("direction") == "up"
+        endpoints = [
+            (
+                "prior_trend_low" if is_up else "prior_trend_high",
+                "上段趋势低点" if is_up else "上段趋势高点",
+                "low" if is_up else "high",
+                str(fib_leg["start_time"]),
+                int(fib_leg["start_ts"]),
+                float(fib_leg["start_price"]),
+            ),
+            (
+                "prior_trend_high" if is_up else "prior_trend_low",
+                "上段趋势高点" if is_up else "上段趋势低点",
+                "high" if is_up else "low",
+                str(fib_leg["end_time"]),
+                int(fib_leg["end_ts"]),
+                float(fib_leg["end_price"]),
+            ),
+        ]
+        for sub, lbl, tk, p_time, p_ts, p_val in endpoints:
+            p_r = round(p_val, 4)
+            prior_trend_cands.append(
+                {
+                    "tier": 2,
+                    "score": 1.0,
+                    "subtype": sub,
+                    "label": lbl,
+                    "role": "resistance" if p_val > latest_close else "support",
+                    "touches": 1,
+                    "price_ref": p_r,
+                    "price_low": p_r,
+                    "price_high": p_r,
+                    "start_time": p_time,
+                    "start_ts": p_ts,
+                    "points": [{"time": p_time, "ts": p_ts, "price": p_r, "touch_kind": tk}],
+                }
+            )
+
+    # --- C. Recent prior high & low (last 60 bars, or 30 for 1w) ---
+    recent_bars = 30 if timeframe == "1w" else 60
+    min_idx = max(0, n - recent_bars)
+    recent_high_swings = [p for p in all_swings if p.kind == "high" and p.index >= min_idx]
+    recent_low_swings = [p for p in all_swings if p.kind == "low" and p.index >= min_idx]
+
+    recent_prior_cands: list[dict] = []
+    if recent_high_swings:
+        rh = max(recent_high_swings, key=lambda p: (float(p.prominence_atr), float(p.price)))
+    else:
+        rh_idx = min_idx + int(np.argmax(highs[min_idx:]))
+        rh = SwingPoint(rh_idx, times[rh_idx], ts_arr[rh_idx], float(highs[rh_idx]), "high", 1.0)
+    rh_p = round(float(rh.price), 4)
+    recent_prior_cands.append(
+        {
+            "tier": 1,
+            "score": 1.0,
+            "subtype": "recent_prior_high",
+            "label": "近期前高",
+            "role": "resistance" if rh_p > latest_close else "support",
+            "touches": 1,
+            "price_ref": rh_p,
+            "price_low": rh_p,
+            "price_high": rh_p,
+            "start_time": rh.time,
+            "start_ts": int(rh.ts),
+            "points": [{"time": rh.time, "ts": int(rh.ts), "price": rh_p, "touch_kind": "high"}],
+        }
+    )
+
+    if recent_low_swings:
+        rl = max(recent_low_swings, key=lambda p: (float(p.prominence_atr), -float(p.price)))
+    else:
+        rl_idx = min_idx + int(np.argmin(lows[min_idx:]))
+        rl = SwingPoint(rl_idx, times[rl_idx], ts_arr[rl_idx], float(lows[rl_idx]), "low", 1.0)
+    rl_p = round(float(rl.price), 4)
+    recent_prior_cands.append(
+        {
+            "tier": 1,
+            "score": 1.0,
+            "subtype": "recent_prior_low",
+            "label": "近期前低",
+            "role": "resistance" if rl_p > latest_close else "support",
+            "touches": 1,
+            "price_ref": rl_p,
+            "price_low": rl_p,
+            "price_high": rl_p,
+            "start_time": rl.time,
+            "start_ts": int(rl.ts),
+            "points": [{"time": rl.time, "ts": int(rl.ts), "price": rl_p, "touch_kind": "low"}],
+        }
+    )
+
+    # Merge by priority: multi_touch_sr > prior_trend_* > recent_prior_* within 0.6 * mean_atr
+    for cand in prior_trend_cands + recent_prior_cands:
         if len(selected) >= max_levels:
             break
-        if any(abs(cand["price_ref"] - s["price_ref"]) < cluster_tol for s in selected):
+        if any(abs(cand["price_ref"] - s["price_ref"]) < dedup_tol for s in selected):
             continue
         selected.append(cand)
 
     out: list[dict] = []
-    for idx, item in enumerate(selected):
-        p = item["price_ref"]
-        role_cn = "阻力" if item["role"] == "resistance" else "支撑"
-        label = item["tag"] if item["tag"] else f"水平{role_cn}({item['touches']}触)"
+    for idx, item in enumerate(selected[:max_levels]):
         out.append(
             {
                 "id": f"{timeframe}_hsr_{idx}",
                 "timeframe": timeframe,
                 "type": "horizontal_sr",
+                "subtype": item["subtype"],
                 "kind": "line",
-                "label": label,
+                "label": item["label"],
                 "role": item["role"],
                 "touches": item["touches"],
-                "price_ref": p,
-                "price_low": p,
-                "price_high": p,
-                "start_ts": item.get("anchor_ts", first_ts),
+                "price_ref": item["price_ref"],
+                "price_low": item["price_low"],
+                "price_high": item["price_high"],
+                "start_time": item["start_time"],
+                "start_ts": item["start_ts"],
                 "end_ts": latest_ts,
+                "points": item["points"],
             }
         )
     return out

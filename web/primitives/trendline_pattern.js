@@ -240,11 +240,29 @@
           const yPx = lv.y * vRatio;
           if (yPx < 0 || yPx > height) continue;
 
+          const startXLog = lv.xStart !== undefined && lv.xStart !== null ? Math.max(0, lv.xStart) : 0;
+
           if (lv.level) {
             if (lv.pts && lv.pts.length >= 2) {
               hitEntries.push({ kind: 'polyline', pts: lv.pts, level: lv.level });
-            } else {
-              hitEntries.push({ kind: 'hline', y: lv.y, x1: 0, x2: logicalW, level: lv.level });
+            } else if (startXLog < logicalW) {
+              hitEntries.push({ kind: 'hline', y: lv.y, x1: startXLog, x2: logicalW, level: lv.level });
+            }
+          }
+
+          if (!(lv.pts && lv.pts.length >= 2) && startXLog >= logicalW) continue;
+
+          if (lv.bandYHigh !== null && lv.bandYHigh !== undefined && lv.bandYLow !== null && lv.bandYLow !== undefined) {
+            const bandTop = Math.min(lv.bandYHigh, lv.bandYLow) * vRatio;
+            const bandH = Math.max(1, Math.abs(lv.bandYLow - lv.bandYHigh) * vRatio);
+            const bandX = startXLog * hRatio;
+            const bandW = Math.max(0, width - bandX);
+            if (bandW > 0) {
+              ctx.save();
+              ctx.globalAlpha = (lv.isFocused ? 0.16 : 0.08) * lv.alpha;
+              ctx.fillStyle = lv.bandColor || lv.strokeColor;
+              ctx.fillRect(bandX, bandTop, bandW, bandH);
+              ctx.restore();
             }
           }
 
@@ -262,11 +280,28 @@
               else ctx.lineTo(p.x * hRatio, p.y * vRatio);
             });
           } else {
-            ctx.moveTo(0, yPx);
+            ctx.moveTo(startXLog * hRatio, yPx);
             ctx.lineTo(width, yPx);
           }
           ctx.stroke();
           ctx.setLineDash([]);
+
+          if (lv.touchPts && lv.touchPts.length > 0) {
+            const dotR = (lv.isFocused ? 4.2 : 3.3) * vRatio;
+            for (const p of lv.touchPts) {
+              if (p.x < -8 || p.x > logicalW + 8) continue;
+              ctx.fillStyle = '#131722';
+              ctx.beginPath();
+              ctx.arc(p.x * hRatio, p.y * vRatio, dotR, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.strokeStyle = lv.strokeColor;
+              ctx.lineWidth = (lv.isFocused ? 1.8 : 1.5) * vRatio;
+              ctx.beginPath();
+              ctx.arc(p.x * hRatio, p.y * vRatio, dotR, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+          }
           ctx.restore();
         }
 
@@ -620,9 +655,60 @@
           const isRes = lv.role === 'resistance';
           const isSup = lv.role === 'support';
           const color = isRes ? 'rgba(239, 83, 80, 0.90)' : isSup ? 'rgba(38, 166, 154, 0.90)' : 'rgba(66, 165, 245, 0.90)';
+          const bandColor = isRes ? 'rgb(239, 83, 80)' : isSup ? 'rgb(38, 166, 154)' : 'rgb(66, 165, 245)';
+
+          const touchPts = [];
+          if (Array.isArray(lv.points)) {
+            for (const pt of lv.points) {
+              const px = resolveVertexX(reg, timeScale, pt, this._bars, chartWidth, this._currentTf);
+              const ptPrice = pt && pt.price !== undefined && pt.price !== null ? Number(pt.price) : NaN;
+              const py = Number.isFinite(ptPrice) ? this._series.priceToCoordinate(ptPrice) : y;
+              if (px !== null && py !== null) {
+                touchPts.push({ x: px, y: py });
+              }
+            }
+          }
+
+          let xStart = 0;
+          if (touchPts.length > 0) {
+            xStart = touchPts[0].x;
+          } else {
+            const startTarget =
+              lv.start_ts !== undefined && lv.start_ts !== null
+                ? lv.start_ts
+                : lv.start_time !== undefined && lv.start_time !== null
+                  ? lv.start_time
+                  : null;
+            if (startTarget !== null) {
+              const sx = reg.resolveTimeToX(timeScale, startTarget, this._bars, chartWidth);
+              if (sx !== null) xStart = sx;
+            }
+          }
+
+          let bandYHigh = null;
+          let bandYLow = null;
+          if (
+            lv.subtype === 'multi_touch_sr' &&
+            Number.isFinite(Number(lv.price_high)) &&
+            Number.isFinite(Number(lv.price_low)) &&
+            Number(lv.price_high) > Number(lv.price_low)
+          ) {
+            const yh = this._series.priceToCoordinate(Number(lv.price_high));
+            const yl = this._series.priceToCoordinate(Number(lv.price_low));
+            if (yh !== null && yl !== null) {
+              bandYHigh = yh;
+              bandYLow = yl;
+            }
+          }
+
           hLines.push({
             level: lv,
             y,
+            xStart,
+            touchPts,
+            bandYHigh,
+            bandYLow,
+            bandColor,
             isFocused,
             alpha,
             strokeColor: color,

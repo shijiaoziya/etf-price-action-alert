@@ -48,6 +48,7 @@
     },
     "fibonacci_ratios": [0.382, 0.5, 0.618],
     "ma_key_periods": [5, 10, 20, 60, 100, 250],
+    "excluded_from_scoring": ["fib", "ma_level", "climax_day"],
     "timeframes": ["1w", "1d", "1h"],
     "weights": {
       "1w": 3,
