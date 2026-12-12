@@ -1,6 +1,7 @@
 """Price Action key-level detection, multi-timeframe scoring, and interaction engine."""
 
 from src.price_action.ai_reviewer import review_top_symbols
+from src.price_action.factors import compute_raw_factors, score_board_factors
 from src.price_action.scorer import (
     INTERACTION_LABELS_CN,
     INTERACTION_PRIORITY,
@@ -34,6 +35,7 @@ __all__ = [
     "analyze_timeframe",
     "compute_atr",
     "compute_leg_vp_poc",
+    "compute_raw_factors",
     "compute_volume_ma",
     "compute_volume_profile",
     "compute_weekly_leg_volume_profile",
@@ -45,4 +47,5 @@ __all__ = [
     "load_settings",
     "rank_universe",
     "review_top_symbols",
+    "score_board_factors",
 ]

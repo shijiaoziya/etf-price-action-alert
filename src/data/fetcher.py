@@ -8,7 +8,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +21,7 @@ from src.data.cleaner import (
     CANONICAL_COLUMNS,
     clean_ohlcv,
     load_ohlcv,
+    resample_monthly,
     save_ohlcv,
 )
 from src.data.universe import DEFAULT_UNIVERSE_PATH, load_universe
@@ -34,8 +35,11 @@ FQKLINE_FALLBACK_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 FQKLINE_PROXY_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+DEFAULT_HISTORY_START = "1990-01-01"
 
 _thread_local = threading.local()
+_backfill_lock = threading.Lock()
+_BACKFILL_DONE_CACHE: dict[Path, set[str]] = {}
 
 
 def _get_session() -> requests.Session:
@@ -81,28 +85,74 @@ def _request_json(
     raise RuntimeError(f"Request failed after {retries} attempts: {url} {params} -> {last_exc}")
 
 
-def _build_date_slices(start_date: str = "2020-01-01", end_date: str | None = None) -> list[tuple[str, str]]:
-    """Build <=2.5-year date slices so Tencent 640-bar cap is never hit."""
+def _backfill_marker_path(cache_dir: Path | str) -> Path:
+    return Path(cache_dir) / "1d" / ".backfill_done.json"
+
+
+def _is_backfill_done(cache_id: str, cache_dir: Path | str) -> bool:
+    marker = _backfill_marker_path(cache_dir)
+    with _backfill_lock:
+        if marker not in _BACKFILL_DONE_CACHE:
+            if marker.exists():
+                try:
+                    data = json.loads(marker.read_text(encoding="utf-8"))
+                    _BACKFILL_DONE_CACHE[marker] = set(map(str, data)) if isinstance(data, list) else set()
+                except Exception:
+                    _BACKFILL_DONE_CACHE[marker] = set()
+            else:
+                _BACKFILL_DONE_CACHE[marker] = set()
+        return cache_id in _BACKFILL_DONE_CACHE[marker]
+
+
+def _mark_backfill_done(cache_id: str, cache_dir: Path | str) -> None:
+    marker = _backfill_marker_path(cache_dir)
+    with _backfill_lock:
+        done_set = _BACKFILL_DONE_CACHE.setdefault(marker, set())
+        if marker.exists() and not done_set:
+            try:
+                data = json.loads(marker.read_text(encoding="utf-8"))
+                if isinstance(data, list):
+                    done_set.update(map(str, data))
+            except Exception:
+                pass
+        if cache_id in done_set:
+            return
+        done_set.add(cache_id)
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(json.dumps(sorted(done_set), ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def _build_date_slices(
+    start_date: str = DEFAULT_HISTORY_START,
+    end_date: str | None = None,
+    reverse: bool = True,
+) -> list[tuple[str, str]]:
+    """Build <=2-year date slices so Tencent 640-bar cap is never hit (newest-first when reverse=True)."""
     if end_date is None:
         end_date = date.today().strftime("%Y-%m-%d")
     start_dt = datetime.strptime(start_date, "%Y-%m-%d").date()
     end_dt = datetime.strptime(end_date, "%Y-%m-%d").date()
+    if start_dt > end_dt:
+        return []
 
     slices: list[tuple[str, str]] = []
-    cur = start_dt
-    while cur <= end_dt:
-        # ~2 years per slice (~500 trading days < 640 cap)
-        nxt_year = cur.year + 2
+    cur_end = end_dt
+    while cur_end >= start_dt:
+        prev_year = cur_end.year - 2
         try:
-            slice_end = cur.replace(year=nxt_year)
+            two_years_ago = cur_end.replace(year=prev_year)
         except ValueError:
-            slice_end = cur.replace(year=nxt_year, day=28)
-        if slice_end > end_dt:
-            slice_end = end_dt
-        slices.append((cur.strftime("%Y-%m-%d"), slice_end.strftime("%Y-%m-%d")))
-        if slice_end >= end_dt:
+            two_years_ago = cur_end.replace(year=prev_year, day=28)
+        cur_start = date.fromordinal(two_years_ago.toordinal() + 1)
+        if cur_start < start_dt:
+            cur_start = start_dt
+        slices.append((cur_start.strftime("%Y-%m-%d"), cur_end.strftime("%Y-%m-%d")))
+        if cur_start <= start_dt:
             break
-        cur = date.fromordinal(slice_end.toordinal() + 1)
+        cur_end = date.fromordinal(cur_start.toordinal() - 1)
+
+    if not reverse:
+        slices.reverse()
     return slices
 
 
@@ -147,51 +197,46 @@ def _extract_tencent_dict(payload: dict[str, Any], key: str) -> dict[str, Any]:
     return sub if isinstance(sub, dict) else {}
 
 
-def _fetch_tencent_daily_and_adj(
+def _fetch_tencent_slice(
     query_symbol: str,
     cache_id: str,
-    start_date: str = "2020-01-01",
+    s_start: str,
+    s_end: str,
     timeout: int = 15,
     retries: int = 3,
-) -> tuple[pd.DataFrame, pd.Series]:
-    """Fetch hfq & bfq daily bars from Tencent, return (clean_hfq_daily_df, daily_adj_factor_series)."""
-    slices = _build_date_slices(start_date)
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Fetch one (s_start, s_end) slice of hfq & bfq daily bars from Tencent."""
+    j_hfq = _request_json(
+        FQKLINE_URL,
+        {"param": f"{query_symbol},day,{s_start},{s_end},640,hfq"},
+        timeout=timeout,
+        retries=retries,
+    )
+    d_hfq = _extract_tencent_dict(j_hfq, query_symbol)
+    rows_hfq = d_hfq.get("hfqday") or d_hfq.get("day") or []
+    if not rows_hfq:
+        return pd.DataFrame(columns=CANONICAL_COLUMNS), pd.DataFrame(columns=CANONICAL_COLUMNS)
 
-    hfq_frames: list[pd.DataFrame] = []
-    bfq_frames: list[pd.DataFrame] = []
+    df_hfq = _parse_tencent_bars(rows_hfq, cache_id, is_hourly=False)
 
-    for s_start, s_end in slices:
-        # 1. hfqday (or day for indices)
-        j_hfq = _request_json(
-            FQKLINE_URL,
-            {"param": f"{query_symbol},day,{s_start},{s_end},640,hfq"},
-            timeout=timeout,
-            retries=retries,
-        )
-        d_hfq = _extract_tencent_dict(j_hfq, query_symbol)
-        rows_hfq = d_hfq.get("hfqday") or d_hfq.get("day") or []
-        if rows_hfq:
-            hfq_frames.append(_parse_tencent_bars(rows_hfq, cache_id, is_hourly=False))
+    j_bfq = _request_json(
+        FQKLINE_URL,
+        {"param": f"{query_symbol},day,{s_start},{s_end},640,bfq"},
+        timeout=timeout,
+        retries=retries,
+    )
+    d_bfq = _extract_tencent_dict(j_bfq, query_symbol)
+    rows_bfq = d_bfq.get("day") or []
+    df_bfq = (
+        _parse_tencent_bars(rows_bfq, cache_id, is_hourly=False)
+        if rows_bfq
+        else pd.DataFrame(columns=CANONICAL_COLUMNS)
+    )
+    return df_hfq, df_bfq
 
-        # 2. bfq day (for exact adj_factor = hfq_close / bfq_close)
-        j_bfq = _request_json(
-            FQKLINE_URL,
-            {"param": f"{query_symbol},day,{s_start},{s_end},640,bfq"},
-            timeout=timeout,
-            retries=retries,
-        )
-        d_bfq = _extract_tencent_dict(j_bfq, query_symbol)
-        rows_bfq = d_bfq.get("day") or []
-        if rows_bfq:
-            bfq_frames.append(_parse_tencent_bars(rows_bfq, cache_id, is_hourly=False))
 
-    raw_hfq = pd.concat(hfq_frames, ignore_index=True) if hfq_frames else pd.DataFrame(columns=CANONICAL_COLUMNS)
-    raw_bfq = pd.concat(bfq_frames, ignore_index=True) if bfq_frames else pd.DataFrame(columns=CANONICAL_COLUMNS)
-
-    clean_hfq = clean_ohlcv(raw_hfq, cache_id, timeframe="1d")
-    clean_bfq = clean_ohlcv(raw_bfq, cache_id, timeframe="1d")
-
-    # Compute daily adj_factor indexed by normalized date
+def _compute_adj_series(clean_hfq: pd.DataFrame, clean_bfq: pd.DataFrame) -> pd.Series:
+    """Compute daily adj_factor = hfq_close / bfq_close indexed by normalized date."""
     if not clean_hfq.empty and not clean_bfq.empty:
         merged = pd.merge(
             clean_hfq[["timestamp", "close"]].rename(columns={"close": "hfq_close"}),
@@ -204,15 +249,130 @@ def _fetch_tencent_daily_and_adj(
             merged["hfq_close"] / merged["bfq_close"],
             1.0,
         )
-        adj_series = pd.Series(
+        return pd.Series(
             merged["adj_factor"].to_numpy(dtype="float64"),
             index=pd.DatetimeIndex(merged["timestamp"]),
         ).sort_index()
-    elif not clean_hfq.empty:
-        adj_series = pd.Series(1.0, index=pd.DatetimeIndex(clean_hfq["timestamp"]), dtype="float64")
-    else:
-        adj_series = pd.Series(dtype="float64")
+    if not clean_hfq.empty:
+        return pd.Series(1.0, index=pd.DatetimeIndex(clean_hfq["timestamp"]), dtype="float64")
+    return pd.Series(dtype="float64")
 
+
+def _fetch_tencent_reverse_slices(
+    query_symbol: str,
+    cache_id: str,
+    start_date: str = DEFAULT_HISTORY_START,
+    end_date: str | None = None,
+    timeout: int = 15,
+    retries: int = 3,
+) -> tuple[list[pd.DataFrame], list[pd.DataFrame]]:
+    """Reverse-chronological 2-year slice fetch; stops immediately at listing date or empty slice."""
+    slices = _build_date_slices(start_date=start_date, end_date=end_date, reverse=True)
+    hfq_frames: list[pd.DataFrame] = []
+    bfq_frames: list[pd.DataFrame] = []
+
+    for s_start, s_end in slices:
+        df_hfq, df_bfq = _fetch_tencent_slice(
+            query_symbol, cache_id, s_start, s_end, timeout=timeout, retries=retries
+        )
+        if df_hfq.empty:
+            break
+        hfq_frames.append(df_hfq)
+        if not df_bfq.empty:
+            bfq_frames.append(df_bfq)
+
+        earliest_bar = df_hfq["timestamp"].min().date()
+        slice_start_dt = datetime.strptime(s_start, "%Y-%m-%d").date()
+        if earliest_bar > slice_start_dt + timedelta(days=35):
+            break
+
+    return hfq_frames, bfq_frames
+
+
+def _fetch_tencent_daily_and_adj(
+    query_symbol: str,
+    cache_id: str,
+    start_date: str = DEFAULT_HISTORY_START,
+    end_date: str | None = None,
+    cache_dir: Path | str | None = None,
+    full_history: bool = False,
+    timeout: int = 15,
+    retries: int = 3,
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Fetch hfq & bfq daily bars with smart incremental cache + split detection + listing backfill."""
+    if not full_history and cache_dir is not None:
+        existing_1d = load_ohlcv(cache_id, "1d", cache_dir=cache_dir)
+        if existing_1d is not None and not existing_1d.empty:
+            latest_slices = _build_date_slices(start_date=start_date, end_date=end_date, reverse=True)
+            if latest_slices:
+                s_start, s_end = latest_slices[0]
+                new_hfq_raw, new_bfq_raw = _fetch_tencent_slice(
+                    query_symbol, cache_id, s_start, s_end, timeout=timeout, retries=retries
+                )
+                clean_new_hfq = clean_ohlcv(new_hfq_raw, cache_id, timeframe="1d")
+                clean_new_bfq = clean_ohlcv(new_bfq_raw, cache_id, timeframe="1d")
+
+                ov = pd.merge(
+                    existing_1d[["timestamp", "close"]].rename(columns={"close": "old_close"}),
+                    clean_new_hfq[["timestamp", "close"]].rename(columns={"close": "new_close"}),
+                    on="timestamp",
+                    how="inner",
+                )
+                if not ov.empty:
+                    rel_diff = np.abs(ov["new_close"] - ov["old_close"]) / np.maximum(ov["old_close"], 1e-12)
+                    max_rel_diff = float(rel_diff.max())
+                    if max_rel_diff < 1e-3:
+                        merged_1d = clean_ohlcv(
+                            pd.concat([existing_1d, clean_new_hfq], ignore_index=True),
+                            cache_id,
+                            timeframe="1d",
+                        )
+                        adj_series = _compute_adj_series(clean_new_hfq, clean_new_bfq)
+
+                        earliest_cached = merged_1d["timestamp"].min()
+                        if earliest_cached >= pd.Timestamp("2019-01-01") and not _is_backfill_done(cache_id, cache_dir):
+                            probe_end = (earliest_cached.date() - timedelta(days=1)).strftime("%Y-%m-%d")
+                            if probe_end >= start_date:
+                                older_hfq, _ = _fetch_tencent_reverse_slices(
+                                    query_symbol,
+                                    cache_id,
+                                    start_date=start_date,
+                                    end_date=probe_end,
+                                    timeout=timeout,
+                                    retries=retries,
+                                )
+                                if older_hfq:
+                                    older_raw = pd.concat(older_hfq, ignore_index=True)
+                                    merged_1d = clean_ohlcv(
+                                        pd.concat([older_raw, merged_1d], ignore_index=True),
+                                        cache_id,
+                                        timeframe="1d",
+                                    )
+                            _mark_backfill_done(cache_id, cache_dir)
+
+                        return merged_1d, adj_series
+                    logger.info(
+                        "Split/adj change detected for %s (max_rel_diff=%.6f >= 1e-3); re-fetching full history",
+                        cache_id,
+                        max_rel_diff,
+                    )
+
+    hfq_frames, bfq_frames = _fetch_tencent_reverse_slices(
+        query_symbol,
+        cache_id,
+        start_date=start_date,
+        end_date=end_date,
+        timeout=timeout,
+        retries=retries,
+    )
+    raw_hfq = pd.concat(hfq_frames, ignore_index=True) if hfq_frames else pd.DataFrame(columns=CANONICAL_COLUMNS)
+    raw_bfq = pd.concat(bfq_frames, ignore_index=True) if bfq_frames else pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    clean_hfq = clean_ohlcv(raw_hfq, cache_id, timeframe="1d")
+    clean_bfq = clean_ohlcv(raw_bfq, cache_id, timeframe="1d")
+    adj_series = _compute_adj_series(clean_hfq, clean_bfq)
+    if cache_dir is not None and not clean_hfq.empty:
+        _mark_backfill_done(cache_id, cache_dir)
     return clean_hfq, adj_series
 
 
@@ -401,16 +561,15 @@ def _parse_yahoo_chart(payload: dict[str, Any], cache_id: str, is_hourly: bool =
 def fetch_yahoo_daily(
     yahoo_symbol: str,
     cache_id: str,
-    start_date: str = "2020-01-01",
+    start_date: str = DEFAULT_HISTORY_START,
     timeout: int = 15,
     retries: int = 3,
 ) -> pd.DataFrame:
-    """Fetch daily bars from Yahoo Finance chart API from start_date to present."""
-    p1 = int(datetime.strptime(start_date, "%Y-%m-%d").timestamp())
-    p2 = int(time.time())
+    """Fetch full-history daily bars from Yahoo Finance chart API (range=max)."""
+    del start_date  # Yahoo range=max returns full available listing history
     payload = _request_json(
         YAHOO_CHART_URL.format(symbol=yahoo_symbol),
-        {"interval": "1d", "period1": str(p1), "period2": str(p2)},
+        {"interval": "1d", "range": "max"},
         timeout=timeout,
         retries=retries,
     )
@@ -447,11 +606,12 @@ def fetch_yahoo_hourly_incremental(
 
 def process_one_item(
     item: dict[str, Any],
-    start_date: str = "2020-01-01",
+    start_date: str = DEFAULT_HISTORY_START,
     cache_dir: Path | str = "data/cache",
     hourly_bars: int = 320,
     timeout: int = 15,
     retries: int = 3,
+    full_history: bool = False,
 ) -> dict[str, Any]:
     """Fetch, clean, validate, and cache 1d, 1w, and 1h data for an ETF, sector, or index item."""
     cache_id = str(item.get("id") or item["symbol"])
@@ -466,6 +626,7 @@ def process_one_item(
         "category": item.get("category", ""),
         "name": item.get("name", ""),
         "ok": False,
+        "1M_bars": 0,
         "1d_bars": 0,
         "1w_bars": 0,
         "1h_bars": 0,
@@ -491,10 +652,19 @@ def process_one_item(
 
             if df_1d.empty and item.get("tencent_symbol"):
                 df_1d, adj_series = _fetch_tencent_daily_and_adj(
-                    str(item["tencent_symbol"]), cache_id, start_date=start_date, timeout=timeout, retries=retries
+                    str(item["tencent_symbol"]),
+                    cache_id,
+                    start_date=start_date,
+                    cache_dir=cache_dir,
+                    full_history=full_history,
+                    timeout=timeout,
+                    retries=retries,
                 )
 
             save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
+            df_1M = resample_monthly(df_1d)
+            if not df_1M.empty:
+                save_ohlcv(df_1M, cache_id, "1M", cache_dir=cache_dir)
             df_1w = _resample_daily_to_weekly(df_1d, cache_id)
             save_ohlcv(df_1w, cache_id, "1w", cache_dir=cache_dir)
 
@@ -519,9 +689,18 @@ def process_one_item(
                 or f"{item.get('exchange', '')}{item['symbol']}"
             )
             df_1d, adj_series = _fetch_tencent_daily_and_adj(
-                query_sym, cache_id, start_date=start_date, timeout=timeout, retries=retries
+                query_sym,
+                cache_id,
+                start_date=start_date,
+                cache_dir=cache_dir,
+                full_history=full_history,
+                timeout=timeout,
+                retries=retries,
             )
             save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
+            df_1M = resample_monthly(df_1d)
+            if not df_1M.empty:
+                save_ohlcv(df_1M, cache_id, "1M", cache_dir=cache_dir)
 
             df_1w = _resample_daily_to_weekly(df_1d, cache_id)
             save_ohlcv(df_1w, cache_id, "1w", cache_dir=cache_dir)
@@ -556,6 +735,7 @@ def process_one_item(
                 raise ValueError(f"{cache_id} [1h]: empty OHLCV DataFrame")
 
         result["ok"] = True
+        result["1M_bars"] = len(df_1M)
         result["1d_bars"] = len(df_1d)
         result["1w_bars"] = len(df_1w)
         result["1h_bars"] = len(df_1h)
@@ -570,11 +750,12 @@ def process_one_item(
 
 def process_one_etf(
     etf: dict[str, str],
-    start_date: str = "2020-01-01",
+    start_date: str = DEFAULT_HISTORY_START,
     cache_dir: Path | str = "data/cache",
     hourly_bars: int = 320,
     timeout: int = 15,
     retries: int = 3,
+    full_history: bool = False,
 ) -> dict[str, Any]:
     """Fetch, clean, validate, and cache 1d, 1w, and 1h data for one ETF."""
     item = dict(etf)
@@ -589,19 +770,25 @@ def process_one_etf(
         hourly_bars=hourly_bars,
         timeout=timeout,
         retries=retries,
+        full_history=full_history,
     )
 
 
-def _fetch_items_concurrently(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _fetch_items_concurrently(
+    items: list[dict[str, Any]],
+    full_history: bool = False,
+    max_workers: int | None = None,
+    cache_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache a list of normalized board items."""
     settings = _load_settings()
     ds_cfg = settings.get("data_source", {})
     pag_cfg = ds_cfg.get("pagination", {})
 
-    start_date = pag_cfg.get("daily_start_date", "2020-01-01")
+    start_date = DEFAULT_HISTORY_START
     hourly_bars = int(pag_cfg.get("hourly_fetch_bars", 320))
-    cache_dir = ROOT_DIR / ds_cfg.get("cache", {}).get("dir", "data/cache")
-    concurrency = int(ds_cfg.get("concurrency", 6))
+    resolved_cache_dir = Path(cache_dir) if cache_dir is not None else (ROOT_DIR / ds_cfg.get("cache", {}).get("dir", "data/cache"))
+    concurrency = int(max_workers) if max_workers is not None else int(ds_cfg.get("concurrency", 6))
     timeout = int(ds_cfg.get("timeout_seconds", 15))
     retries = int(ds_cfg.get("retry_count", 3))
 
@@ -612,10 +799,11 @@ def _fetch_items_concurrently(items: list[dict[str, Any]]) -> list[dict[str, Any
                 process_one_item,
                 item,
                 start_date,
-                cache_dir,
+                resolved_cache_dir,
                 hourly_bars,
                 timeout,
                 retries,
+                full_history,
             ): item
             for item in items
         }
@@ -630,6 +818,7 @@ def _fetch_items_concurrently(items: list[dict[str, Any]]) -> list[dict[str, Any
 def fetch_board(
     board: str,
     symbols: list[str] | None = None,
+    full_history: bool = False,
 ) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache all items in a given board ('etf', 'sector', 'index')."""
     items = load_board_universe(board)
@@ -639,18 +828,22 @@ def fetch_board(
             it for it in items
             if it.get("id") in sym_set or it.get("symbol") in sym_set or it.get("code") in sym_set
         ]
-    return _fetch_items_concurrently(items)
+    return _fetch_items_concurrently(items, full_history=full_history)
 
 
-def fetch_all_boards(boards: list[str] | None = None) -> dict[str, list[dict[str, Any]]]:
+def fetch_all_boards(
+    boards: list[str] | None = None,
+    full_history: bool = False,
+) -> dict[str, list[dict[str, Any]]]:
     """Fetch all requested boards (defaults to etf, sector, index)."""
     selected = boards if boards is not None else get_board_names()
-    return {b: fetch_board(b) for b in selected}
+    return {b: fetch_board(b, full_history=full_history) for b in selected}
 
 
 def fetch_all(
     universe_path: Path | str = DEFAULT_UNIVERSE_PATH,
     symbols: list[str] | None = None,
+    full_history: bool = False,
 ) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache all ETFs in the universe."""
     etfs = load_universe(universe_path)
@@ -666,7 +859,81 @@ def fetch_all(
     if symbols:
         sym_set = set(symbols)
         items = [e for e in items if e["symbol"] in sym_set or e["id"] in sym_set]
-    return _fetch_items_concurrently(items)
+    return _fetch_items_concurrently(items, full_history=full_history)
+
+
+def fetch_extra_etfs(
+    extra_list: list[dict[str, Any]],
+    shard_idx: int | None = None,
+    num_shards: int | None = None,
+    max_workers: int = 10,
+    cache_dir: Path | str = ROOT_DIR / "data" / "cache",
+    full_history: bool = False,
+) -> list[dict[str, Any]]:
+    """Concurrently fetch, clean, and cache extra (out-of-pool) ETFs into unified data/cache/{1d,1w,1h}."""
+    selected = list(extra_list)
+    if shard_idx is not None or num_shards is not None:
+        if shard_idx is None or num_shards is None or num_shards <= 0 or not (0 <= shard_idx < num_shards):
+            raise ValueError(f"Invalid shard specification: shard_idx={shard_idx}, num_shards={num_shards}")
+        selected = [it for idx, it in enumerate(selected) if idx % num_shards == shard_idx]
+
+    items: list[dict[str, Any]] = []
+    for e in selected:
+        rec = dict(e)
+        sym = str(rec["symbol"])
+        rec.setdefault("id", sym)
+        rec.setdefault("board", "etf_extra")
+        rec.setdefault("source", "tencent")
+        rec.setdefault("query_symbol", f"{rec.get('exchange', '')}{sym}")
+        rec.setdefault("allow_empty_1h", True)
+        items.append(rec)
+    if not items:
+        return []
+    return _fetch_items_concurrently(
+        items,
+        full_history=full_history,
+        max_workers=max_workers,
+        cache_dir=cache_dir,
+    )
+
+
+def build_monthly_from_cache(cache_dir: Path | str | None = None) -> dict[str, int]:
+    """Scan all cached 1d parquet/csv files and build 1M monthly cache files."""
+    if cache_dir is None:
+        settings = _load_settings()
+        rel_dir = settings.get("data_source", {}).get("cache", {}).get("dir", "data/cache")
+        base_dir = ROOT_DIR / rel_dir
+    else:
+        base_dir = Path(cache_dir)
+
+    dir_1d = base_dir / "1d"
+    if not dir_1d.exists():
+        return {"total": 0, "built": 0, "failed": 0}
+
+    files = sorted(
+        [fp for fp in dir_1d.iterdir() if fp.is_file() and fp.suffix in (".parquet", ".csv")],
+        key=lambda p: p.stem,
+    )
+    built = 0
+    failed = 0
+    for fp in files:
+        sym = fp.stem
+        try:
+            df_1d = load_ohlcv(sym, "1d", cache_dir=base_dir)
+            if df_1d is None or df_1d.empty:
+                failed += 1
+                continue
+            df_1M = resample_monthly(df_1d)
+            if df_1M.empty:
+                failed += 1
+                continue
+            save_ohlcv(df_1M, sym, "1M", cache_dir=base_dir)
+            built += 1
+        except Exception as exc:
+            failed += 1
+            logger.warning("Failed building 1M for %s: %s", sym, exc)
+
+    return {"total": len(files), "built": built, "failed": failed}
 
 
 def _print_summary(label: str, results: list[dict[str, Any]], elapsed: float) -> int:
@@ -709,16 +976,28 @@ def main() -> int:
     parser.add_argument("--symbol", nargs="+", help="Fetch specific symbol(s)")
     parser.add_argument("--board", choices=get_board_names(), help="Fetch a specific board (etf, sector, index)")
     parser.add_argument("--all-boards", action="store_true", help="Fetch all boards (etf, sector, index)")
+    parser.add_argument("--full-history", action="store_true", help="Force full-history fetch back to listing date")
+    parser.add_argument("--build-monthly", action="store_true", help="Build 1M monthly cache from all existing 1d cache files")
     args = parser.parse_args()
 
-    if not args.all and not args.symbol and not args.board and not args.all_boards:
-        parser.error("Specify --all, --symbol <code...>, --board <name>, or --all-boards")
+    if not args.all and not args.symbol and not args.board and not args.all_boards and not args.build_monthly:
+        parser.error("Specify --all, --symbol <code...>, --board <name>, --all-boards, or --build-monthly")
+
+    if args.build_monthly:
+        t0 = time.perf_counter()
+        stats = build_monthly_from_cache()
+        elapsed = time.perf_counter() - t0
+        print(
+            f"[1M] BUILD_MONTHLY: built={stats['built']}/{stats['total']} "
+            f"(failed={stats['failed']}) in {elapsed:.2f}s"
+        )
+        return 0 if stats["failed"] == 0 else 1
 
     if args.all_boards:
         exit_code = 0
         for b in get_board_names():
             t0 = time.perf_counter()
-            res = fetch_board(b, symbols=args.symbol)
+            res = fetch_board(b, symbols=args.symbol, full_history=args.full_history)
             rc = _print_summary(b, res, time.perf_counter() - t0)
             if rc != 0:
                 exit_code = 1
@@ -726,11 +1005,11 @@ def main() -> int:
 
     if args.board:
         t0 = time.perf_counter()
-        res = fetch_board(args.board, symbols=args.symbol)
+        res = fetch_board(args.board, symbols=args.symbol, full_history=args.full_history)
         return _print_summary(args.board, res, time.perf_counter() - t0)
 
     t0 = time.perf_counter()
-    results = fetch_all(symbols=args.symbol)
+    results = fetch_all(symbols=args.symbol, full_history=args.full_history)
     return _print_summary("etf", results, time.perf_counter() - t0)
 
 

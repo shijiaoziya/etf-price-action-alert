@@ -8,29 +8,331 @@
   const UP_COLOR = '#ef5350';
   const DOWN_COLOR = '#26a69a';
 
-  class LRUCache {
-    constructor(maxSize) {
-      this._maxSize = maxSize || 30;
-      this._map = new Map();
+  const DiskCache = (() => {
+    const DB_NAME = 'pa_alert_cache_v1';
+    const DB_VERSION = 2;
+    let dbPromise = null;
+
+    function open() {
+      if (dbPromise) return dbPromise;
+      dbPromise = new Promise((resolve) => {
+        try {
+          if (typeof indexedDB === 'undefined') {
+            resolve(null);
+            return;
+          }
+          const req = indexedDB.open(DB_NAME, DB_VERSION);
+          req.onupgradeneeded = (e) => {
+            try {
+              const db = e.target.result;
+              if (!db.objectStoreNames.contains('meta')) {
+                db.createObjectStore('meta');
+              }
+              if (!db.objectStoreNames.contains('symbols')) {
+                db.createObjectStore('symbols');
+              }
+              if (!db.objectStoreNames.contains('history1d')) {
+                db.createObjectStore('history1d');
+              }
+            } catch (_) {}
+          };
+          req.onsuccess = () => resolve(req.result);
+          req.onerror = () => resolve(null);
+          req.onblocked = () => resolve(null);
+        } catch (_) {
+          resolve(null);
+        }
+      });
+      return dbPromise;
     }
-    get(key) {
-      if (!this._map.has(key)) return null;
-      const val = this._map.get(key);
-      this._map.delete(key);
-      this._map.set(key, val);
-      return val;
-    }
-    set(key, val) {
-      if (this._map.has(key)) this._map.delete(key);
-      else if (this._map.size >= this._maxSize) {
-        const oldestKey = this._map.keys().next().value;
-        this._map.delete(oldestKey);
+
+    async function syncVersion(versionKey) {
+      if (!versionKey) return false;
+      try {
+        const db = await open();
+        if (!db) return false;
+        const curVersion = await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('meta', 'readonly');
+            const req = tx.objectStore('meta').get('version');
+            req.onsuccess = () => resolve(req.result || '');
+            req.onerror = () => resolve('');
+          } catch (_) {
+            resolve('');
+          }
+        });
+        if (curVersion === versionKey) return true;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction(['meta', 'symbols'], 'readwrite');
+            tx.objectStore('symbols').clear();
+            tx.objectStore('meta').clear();
+            tx.objectStore('meta').put(versionKey, 'version');
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          } catch (_) {
+            resolve(false);
+          }
+        });
+      } catch (_) {
+        return false;
       }
-      this._map.set(key, val);
     }
-    has(key) { return this._map.has(key); }
-    clear() { this._map.clear(); }
+
+    async function getSymbol(id) {
+      if (!id) return null;
+      try {
+        const db = await open();
+        if (!db) return null;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('symbols', 'readonly');
+            const req = tx.objectStore('symbols').get(id);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+          } catch (_) {
+            resolve(null);
+          }
+        });
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function putSymbol(id, raw) {
+      if (!id || !raw) return false;
+      try {
+        const db = await open();
+        if (!db) return false;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('symbols', 'readwrite');
+            tx.objectStore('symbols').put(raw, id);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          } catch (_) {
+            resolve(false);
+          }
+        });
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function putSymbolsBatch(entries) {
+      if (!Array.isArray(entries) || entries.length === 0) return false;
+      try {
+        const db = await open();
+        if (!db) return false;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('symbols', 'readwrite');
+            const store = tx.objectStore('symbols');
+            for (const entry of entries) {
+              const id = Array.isArray(entry) ? entry[0] : entry && entry.id;
+              const raw = Array.isArray(entry) ? entry[1] : entry && entry.raw;
+              if (id && raw) store.put(raw, id);
+            }
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          } catch (_) {
+            resolve(false);
+          }
+        });
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function hasBoardLoaded(board) {
+      if (!board) return false;
+      try {
+        const db = await open();
+        if (!db) return false;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('meta', 'readonly');
+            const req = tx.objectStore('meta').get(`board_loaded_${board}`);
+            req.onsuccess = () => resolve(Boolean(req.result));
+            req.onerror = () => resolve(false);
+          } catch (_) {
+            resolve(false);
+          }
+        });
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function markBoardLoaded(board) {
+      if (!board) return false;
+      try {
+        const db = await open();
+        if (!db) return false;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('meta', 'readwrite');
+            tx.objectStore('meta').put(true, `board_loaded_${board}`);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          } catch (_) {
+            resolve(false);
+          }
+        });
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function getMeta(key) {
+      if (!key) return null;
+      try {
+        const db = await open();
+        if (!db) return null;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('meta', 'readonly');
+            const req = tx.objectStore('meta').get(key);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+          } catch (_) {
+            resolve(null);
+          }
+        });
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function putMeta(key, val) {
+      if (!key) return false;
+      try {
+        const db = await open();
+        if (!db) return false;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('meta', 'readwrite');
+            tx.objectStore('meta').put(val, key);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          } catch (_) {
+            resolve(false);
+          }
+        });
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function getHistory1d(id) {
+      if (!id) return null;
+      try {
+        const db = await open();
+        if (!db) return null;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('history1d', 'readonly');
+            const req = tx.objectStore('history1d').get(id);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+          } catch (_) {
+            resolve(null);
+          }
+        });
+      } catch (_) {
+        return null;
+      }
+    }
+
+    async function putHistory1d(id, bars) {
+      if (!id || !bars) return false;
+      try {
+        const db = await open();
+        if (!db) return false;
+        return await new Promise((resolve) => {
+          try {
+            const tx = db.transaction('history1d', 'readwrite');
+            tx.objectStore('history1d').put(bars, id);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+          } catch (_) {
+            resolve(false);
+          }
+        });
+      } catch (_) {
+        return false;
+      }
+    }
+
+    return {
+      syncVersion,
+      getSymbol,
+      putSymbol,
+      putSymbolsBatch,
+      hasBoardLoaded,
+      markBoardLoaded,
+      getMeta,
+      putMeta,
+      getHistory1d,
+      putHistory1d,
+    };
+  })();
+
+  function unpackSymbolDetail(raw) {
+    if (!raw || typeof raw !== 'object') return raw;
+    if (raw._unpacked) return raw;
+
+    const tfs = raw.timeframes;
+    if (!tfs || typeof tfs !== 'object') {
+      raw._unpacked = true;
+      return raw;
+    }
+
+    const sharedVp = raw.shared_vp;
+    for (const [tfKey, tfData] of Object.entries(tfs)) {
+      if (!tfData || typeof tfData !== 'object') continue;
+      if (sharedVp && !tfData.volume_profile) {
+        tfData.volume_profile = sharedVp[tfKey] !== undefined ? sharedVp[tfKey] : sharedVp;
+      }
+      const rawBars = tfData.bars;
+      if (!Array.isArray(rawBars)) continue;
+
+      let objBars = rawBars;
+      if (rawBars.length > 0 && Array.isArray(rawBars[0])) {
+        objBars = rawBars.map((b) => ({
+          time: b[0],
+          open: Number(b[1]),
+          high: Number(b[2]),
+          low: Number(b[3]),
+          close: Number(b[4]),
+          volume: b[5] !== undefined ? Number(b[5]) : 0,
+        }));
+        tfData.bars = objBars;
+      }
+
+      tfData._candles = objBars.map((b) => ({
+        time: b.time,
+        open: Number(b.open),
+        high: Number(b.high),
+        low: Number(b.low),
+        close: Number(b.close),
+      }));
+
+      if (window.PALabelRegistry && window.PALabelRegistry.prepareBarsIndex) {
+        window.PALabelRegistry.prepareBarsIndex(objBars);
+      }
+    }
+
+    raw._unpacked = true;
+    return raw;
   }
+
+  const SORT_LABELS = {
+    score: '关键度',
+    change_pct: '涨幅',
+    momentum: '动量',
+    reversal: '反转',
+  };
 
   const BOARD_CATEGORIES = {
     etf: [
@@ -62,12 +364,22 @@
     items: [],
     filteredItems: [],
     selectedSymbol: null,
-    symbolDetailCache: new LRUCache(30),
+    symbolDetailCache: new Map(),
+    cacheVersion: '',
+    loadedBoards: new Set(),
+    preloadingBoards: new Set(),
+    extraEtfs: [],
+    extraEtfMap: new Map(),
+    extraEtfsLoaded: false,
+    extraEtfsLoading: false,
+    loadingOlderHistory: new Set(),
+    selectSeq: 0,
+    lastRenderedTimeKind: null,
     timeframe: '1d',
     viewportBars: '150',
     farMode: 'dim', // 'dim' | 'hide'
     showHigherTf: false,
-    overlays: { '1w': false, '1d': true, '1h': false },
+    overlays: { '1M': false, '1w': false, '1d': true, '1h': false },
     layers: {
       zigzag: true,
       zones: true,
@@ -82,6 +394,8 @@
     },
     categoryFilter: 'all',
     searchQuery: '',
+    sortBy: 'score',
+    sortDir: 'desc',
     selectedLevelIds: null, // Set<string> | null
     hoverFocusIds: null,    // Set<string> | null
     selectedLeg: null,      // { id, timeframe, startTime, endTime, startTs, endTs, startPrice, endPrice } | null
@@ -121,6 +435,7 @@
     boardTabs: document.getElementById('boardTabs'),
     searchInput: document.getElementById('searchInput'),
     categoryFilters: document.getElementById('categoryFilters'),
+    sortBar: document.getElementById('sortBar'),
     etfList: document.getElementById('etfList'),
     drawingToolbar: document.getElementById('drawingToolbar'),
     chartWrapper: document.getElementById('chartWrapper'),
@@ -199,6 +514,7 @@
   }
 
   function tfLabel(tf) {
+    if (tf === '1M') return '月线';
     if (tf === '1w') return '周线';
     if (tf === '1d') return '日线';
     if (tf === '1h') return '1H';
@@ -367,6 +683,13 @@
     state.primitives = { zones: zonesPrim, trendlinePattern: tpPrim, vp: vpPrim, climax: climaxPrim };
     state.resizeObserver = ro;
 
+    chart.timeScale().subscribeVisibleLogicalRangeChange((range) => {
+      if (state.timeframe === '1d' && range && range.from < 80 && state.selectedSymbol) {
+        const detail = state.symbolDetailCache.get(state.selectedSymbol);
+        if (detail) loadOlderDailyHistory(detail, false);
+      }
+    });
+
     bindChartHitEvents();
 
     chart.subscribeCrosshairMove((param) => {
@@ -507,6 +830,38 @@
       .join('');
   }
 
+  function updateSortBarUI() {
+    if (!els.sortBar) return;
+    for (const btn of els.sortBar.querySelectorAll('.sort-btn')) {
+      const key = btn.dataset.sort;
+      const isAct = key === state.sortBy;
+      btn.classList.toggle('active', isAct);
+      const label = SORT_LABELS[key] || key;
+      btn.textContent = isAct ? `${label} ${state.sortDir === 'asc' ? '↑' : '↓'}` : label;
+    }
+  }
+
+  function getSortScore(item, sortBy) {
+    if (!item) return null;
+    let val = null;
+    if (sortBy === 'score') {
+      val = item.total_score;
+    } else if (sortBy === 'change_pct') {
+      val = item.change_pct;
+    } else if (sortBy === 'momentum') {
+      val = item.momentum_score !== undefined ? item.momentum_score
+        : item.momentum !== undefined ? item.momentum
+          : (item.factors && item.factors.momentum_score);
+    } else if (sortBy === 'reversal') {
+      val = item.reversal_score !== undefined ? item.reversal_score
+        : item.reversal !== undefined ? item.reversal
+          : (item.factors && item.factors.reversal_score);
+    }
+    if (val === undefined || val === null || val === '') return null;
+    const num = Number(val);
+    return Number.isFinite(num) ? num : null;
+  }
+
   async function switchBoard(board) {
     if (!board || board === state.board) return;
     state.board = board;
@@ -528,25 +883,159 @@
     } else {
       state.selectedSymbol = null;
     }
+    preloadBoardBundle(board);
+  }
+
+  async function preloadBoardBundle(board) {
+    if (!board || state.loadedBoards.has(board) || state.preloadingBoards.has(board)) return;
+    state.preloadingBoards.add(board);
+    try {
+      const diskLoaded = await DiskCache.hasBoardLoaded(board);
+      if (diskLoaded) {
+        const boardItems = getBoardItems(state.report, board);
+        const idsToWarm = boardItems
+          .map((it) => getItemId(it))
+          .filter((id) => id && !state.symbolDetailCache.has(id));
+        const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 30));
+        let idx = 0;
+        const warmChunk = () => {
+          const end = Math.min(idx + 12, idsToWarm.length);
+          const batch = [];
+          for (; idx < end; idx++) {
+            const id = idsToWarm[idx];
+            batch.push(
+              DiskCache.getSymbol(id).then((raw) => {
+                if (raw && !state.symbolDetailCache.has(id)) {
+                  state.symbolDetailCache.set(id, unpackSymbolDetail(raw));
+                }
+              })
+            );
+          }
+          Promise.all(batch).then(() => {
+            if (idx < idsToWarm.length) {
+              idleFn(warmChunk);
+            } else {
+              state.loadedBoards.add(board);
+            }
+          });
+        };
+        if (idsToWarm.length > 0) {
+          idleFn(warmChunk);
+        } else {
+          state.loadedBoards.add(board);
+        }
+        return;
+      }
+
+      const ver = encodeURIComponent(state.cacheVersion || '');
+      const resp = await fetch(`./data/bundle_${board}.json?v=${ver}`, { cache: 'force-cache' });
+      if (!resp.ok) return;
+      const bundle = await resp.json();
+      const rawContainer = (bundle && bundle.items !== undefined)
+        ? bundle.items
+        : (bundle && bundle.symbols !== undefined)
+          ? bundle.symbols
+          : bundle;
+      if (!rawContainer || typeof rawContainer !== 'object') return;
+
+      const entries = [];
+      if (Array.isArray(rawContainer)) {
+        for (const raw of rawContainer) {
+          const id = raw && getItemId(raw);
+          if (id) entries.push([id, raw]);
+        }
+      } else {
+        for (const [id, raw] of Object.entries(rawContainer)) {
+          if (!id || !raw || typeof raw !== 'object') continue;
+          entries.push([id, raw]);
+        }
+      }
+      if (entries.length > 0) {
+        await DiskCache.putSymbolsBatch(entries);
+        for (const [id, raw] of entries) {
+          if (!state.symbolDetailCache.has(id)) {
+            state.symbolDetailCache.set(id, unpackSymbolDetail(raw));
+          }
+        }
+        await DiskCache.markBoardLoaded(board);
+      }
+      state.loadedBoards.add(board);
+    } catch (_) {
+      // 网络/缓存异常静默降级为单标的按需拉取
+    } finally {
+      state.preloadingBoards.delete(board);
+    }
+  }
+
+  async function loadExtraEtfsIndex() {
+    if (state.extraEtfsLoaded || state.extraEtfsLoading) return;
+    state.extraEtfsLoading = true;
+    try {
+      const cached = await DiskCache.getMeta('etf_extra_index');
+      if (cached && cached.version === state.cacheVersion && Array.isArray(cached.items)) {
+        state.extraEtfs = cached.items;
+        state.extraEtfMap = new Map(cached.items.map((it) => [getItemId(it), it]));
+        state.extraEtfsLoaded = true;
+        if (state.board === 'etf' && state.searchQuery.trim()) {
+          applyFilters();
+        }
+        return;
+      }
+
+      const ver = encodeURIComponent(state.cacheVersion || '');
+      const resp = await fetch(`./data/etf_extra_index.json?v=${ver}`, { cache: 'force-cache' });
+      if (!resp.ok) {
+        state.extraEtfsLoaded = true;
+        return;
+      }
+      const data = await resp.json();
+      const rawList = Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : []);
+      const normalized = rawList.map((it) => (it && it.in_pool === undefined ? { ...it, in_pool: false } : it));
+      state.extraEtfs = normalized;
+      state.extraEtfMap = new Map(normalized.map((it) => [getItemId(it), it]));
+      state.extraEtfsLoaded = true;
+      await DiskCache.putMeta('etf_extra_index', { version: state.cacheVersion, items: normalized });
+      if (state.board === 'etf' && state.searchQuery.trim()) {
+        applyFilters();
+      }
+    } catch (_) {
+      state.extraEtfsLoaded = true;
+    } finally {
+      state.extraEtfsLoading = false;
+    }
   }
 
   async function loadReport(bustCache) {
     try {
-      const qs = bustCache ? `?t=${Date.now()}` : '';
-      const resp = await fetch(`./data/latest_report.json${qs}`, { cache: 'no-store' });
+      const resp = await fetch(`./data/latest_report.json?t=${Date.now()}`, { cache: 'no-store' });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
       state.report = data;
-      state.items = getBoardItems(data, state.board);
+      const cacheVersion = `${data.trading_date || ''}|${data.generated_at || ''}`;
+      state.cacheVersion = cacheVersion;
+      if (bustCache) {
+        state.symbolDetailCache.clear();
+        state.loadedBoards.clear();
+        state.extraEtfsLoaded = false;
+      }
+      await DiskCache.syncVersion(cacheVersion);
 
+      state.items = getBoardItems(data, state.board);
       applyFilters();
 
-      const hasSelected = state.selectedSymbol && state.items.some((it) => getItemId(it) === state.selectedSymbol);
+      const hasSelected = state.selectedSymbol && (
+        state.items.some((it) => getItemId(it) === state.selectedSymbol) ||
+        state.extraEtfMap.has(state.selectedSymbol)
+      );
       if ((!state.selectedSymbol || !hasSelected) && state.filteredItems.length > 0) {
         await selectSymbol(getItemId(state.filteredItems[0]));
       } else if (state.selectedSymbol) {
         await selectSymbol(state.selectedSymbol, bustCache);
       }
+
+      preloadBoardBundle(state.board);
+      const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 200));
+      idleFn(() => loadExtraEtfsIndex());
     } catch (err) {
       els.etfList.innerHTML = `<div class="empty-hint">加载失败: ${err.message}</div>`;
     }
@@ -556,15 +1045,48 @@
     const q = state.searchQuery.trim().toLowerCase();
     const cat = state.categoryFilter;
 
-    state.filteredItems = state.items.filter((item) => {
+    const matchItem = (item) => {
       if (cat !== 'all' && item.category !== cat) return false;
       if (q) {
         const hay = `${item.symbol || ''} ${item.code || ''} ${item.id || ''} ${item.name || ''} ${item.sub_category || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
+    };
+
+    const filtered = state.items.filter(matchItem);
+    if (state.board === 'etf' && q && state.extraEtfs.length > 0) {
+      const seenIds = new Set(filtered.map((it) => getItemId(it)));
+      for (const extra of state.extraEtfs) {
+        const eid = getItemId(extra);
+        if (!eid || seenIds.has(eid)) continue;
+        if (matchItem(extra)) {
+          filtered.push(extra);
+          seenIds.add(eid);
+        }
+      }
+    }
+
+    const sortBy = state.sortBy;
+    const dir = state.sortDir === 'asc' ? 1 : -1;
+    filtered.sort((a, b) => {
+      const aInPool = a.in_pool !== false ? 1 : 0;
+      const bInPool = b.in_pool !== false ? 1 : 0;
+      if (aInPool !== bInPool) return bInPool - aInPool;
+
+      const va = getSortScore(a, sortBy);
+      const vb = getSortScore(b, sortBy);
+      if (va !== null && vb !== null) {
+        if (va !== vb) return (va - vb) * dir;
+      } else if (va !== null || vb !== null) {
+        return va !== null ? -1 : 1;
+      }
+      const ra = Number.isFinite(Number(a.rank)) ? Number(a.rank) : Infinity;
+      const rb = Number.isFinite(Number(b.rank)) ? Number(b.rank) : Infinity;
+      return ra - rb;
     });
 
+    state.filteredItems = filtered;
     renderEtfList();
   }
 
@@ -574,6 +1096,8 @@
       return;
     }
 
+    const showFactorBadge = state.sortBy === 'momentum' || state.sortBy === 'reversal';
+    const badgePrefix = state.sortBy === 'momentum' ? '动' : '反';
     const frag = document.createDocumentFragment();
     for (const item of state.filteredItems) {
       const itemId = getItemId(item);
@@ -589,13 +1113,22 @@
       const chgStr = hasChg ? `${chgNum >= 0 ? '+' : ''}${chgNum.toFixed(2)}%` : '';
       const priceStr = formatItemPrice(item.latest_close);
 
+      let factorBadgeHtml = '';
+      if (showFactorBadge) {
+        const fVal = getSortScore(item, state.sortBy);
+        if (fVal !== null) {
+          factorBadgeHtml = `<span class="etf-factor-badge">${badgePrefix} ${fVal.toFixed(1)}</span>`;
+        }
+      }
+      const extraBadgeHtml = item.in_pool === false ? '<span class="extra-badge">库外</span>' : '';
+
       div.innerHTML = `
         <div class="etf-row-top">
           <span class="etf-name" title="${item.name}">${item.name}</span>
           <span class="etf-price ${chgCls}">${priceStr}</span>
         </div>
         <div class="etf-row-bot">
-          <span class="etf-code">${displayCode}</span>
+          <span class="etf-code-wrap"><span class="etf-code">${displayCode}</span>${extraBadgeHtml}${factorBadgeHtml}</span>
           ${hasChg ? `<span class="etf-chg ${chgCls}">${chgStr}</span>` : '<span class="etf-chg"></span>'}
         </div>
       `;
@@ -611,6 +1144,7 @@
   }
 
   async function selectSymbol(symbol, forceReload) {
+    const seq = ++state.selectSeq;
     state.selectedSymbol = symbol;
     state.selectedLevelIds = null;
     state.hoverFocusIds = null;
@@ -626,45 +1160,129 @@
       }
     }
 
-    els.chartLoading.classList.remove('hidden');
+    let showedLoading = false;
     try {
       let detail = !forceReload ? state.symbolDetailCache.get(symbol) : null;
+      if (!detail && !forceReload) {
+        const rawDisk = await DiskCache.getSymbol(symbol);
+        if (seq !== state.selectSeq) return;
+        if (rawDisk) {
+          detail = unpackSymbolDetail(rawDisk);
+          state.symbolDetailCache.set(symbol, detail);
+        }
+      }
       if (!detail) {
-        const qs = forceReload ? `?t=${Date.now()}` : '';
-        const resp = await fetch(`./data/symbols/${symbol}.json${qs}`, { cache: 'no-store' });
+        showedLoading = true;
+        els.chartLoading.classList.remove('hidden');
+        const isExtra = state.extraEtfMap.has(symbol) && !state.items.some((it) => getItemId(it) === symbol);
+        const ver = encodeURIComponent(state.cacheVersion || '');
+        const url = isExtra
+          ? `./data/symbols_extra/${symbol}.json?v=${ver}${forceReload ? `&t=${Date.now()}` : ''}`
+          : `./data/symbols/${symbol}.json${forceReload ? `?t=${Date.now()}` : ''}`;
+        const resp = await fetch(url, { cache: forceReload ? 'no-store' : 'default' });
+        if (seq !== state.selectSeq) return;
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-        detail = await resp.json();
+        const rawNet = await resp.json();
+        if (seq !== state.selectSeq) return;
+        DiskCache.putSymbol(symbol, rawNet);
+        detail = unpackSymbolDetail(rawNet);
         state.symbolDetailCache.set(symbol, detail);
       }
+      if (seq !== state.selectSeq) return;
       renderTopbarSymbol(detail);
       renderChartForTimeframe(detail, state.timeframe);
-      scheduleIdlePrefetch();
     } catch (err) {
-      showToast(`加载 ${symbol} 失败: ${err.message}`);
+      if (seq === state.selectSeq) {
+        showToast(`加载 ${symbol} 失败: ${err.message}`);
+      }
     } finally {
-      els.chartLoading.classList.add('hidden');
+      if (showedLoading && seq === state.selectSeq) {
+        els.chartLoading.classList.add('hidden');
+      }
     }
   }
 
-  function scheduleIdlePrefetch() {
-    const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 150));
-    idleFn(() => {
-      let prefetched = 0;
-      for (const item of state.items) {
-        if (prefetched >= 2) break;
-        const itemId = getItemId(item);
-        if (!itemId || itemId === state.selectedSymbol || state.symbolDetailCache.has(itemId)) continue;
-        prefetched++;
-        fetch(`./data/symbols/${itemId}.json`, { cache: 'no-store' })
-          .then((r) => (r.ok ? r.json() : null))
-          .then((d) => {
-            if (d && !state.symbolDetailCache.has(itemId)) {
-              state.symbolDetailCache.set(itemId, d);
-            }
-          })
-          .catch(() => {});
+  async function loadOlderDailyHistory(detail, fitAfter) {
+    if (!detail || !detail.timeframes || !detail.timeframes['1d']) return;
+    const tfData = detail.timeframes['1d'];
+    if (!tfData.has_older_1d || tfData._older1dLoaded) return;
+    const itemId = getItemId(detail);
+    if (!itemId || state.loadingOlderHistory.has(itemId)) return;
+    state.loadingOlderHistory.add(itemId);
+
+    try {
+      let olderRaw = await DiskCache.getHistory1d(itemId);
+      if (!olderRaw) {
+        const resp = await fetch(`./data/history_1d/${itemId}.json`, { cache: 'force-cache' });
+        if (!resp.ok) {
+          tfData._older1dLoaded = true;
+          return;
+        }
+        const json = await resp.json();
+        olderRaw = Array.isArray(json) ? json : (json && Array.isArray(json.bars) ? json.bars : null);
+        if (!olderRaw) {
+          tfData._older1dLoaded = true;
+          return;
+        }
+        DiskCache.putHistory1d(itemId, olderRaw);
       }
-    });
+
+      const olderBars = olderRaw.map((b) => (Array.isArray(b) ? {
+        time: b[0],
+        open: Number(b[1]),
+        high: Number(b[2]),
+        low: Number(b[3]),
+        close: Number(b[4]),
+        volume: b[5] !== undefined ? Number(b[5]) : 0,
+      } : b));
+
+      const existingTimes = new Set((tfData.bars || []).map((b) => b.time));
+      const newOlderBars = olderBars.filter((b) => b && b.time && !existingTimes.has(b.time));
+      tfData._older1dLoaded = true;
+
+      if (newOlderBars.length === 0) {
+        if (fitAfter && state.selectedSymbol === itemId && state.timeframe === '1d' && state.chart) {
+          state.chart.timeScale().fitContent();
+        }
+        return;
+      }
+
+      const merged = newOlderBars.concat(tfData.bars || []);
+      tfData.bars = merged;
+      tfData._candles = merged.map((b) => ({
+        time: b.time,
+        open: Number(b.open),
+        high: Number(b.high),
+        low: Number(b.low),
+        close: Number(b.close),
+      }));
+      if (window.PALabelRegistry && window.PALabelRegistry.prepareBarsIndex) {
+        window.PALabelRegistry.prepareBarsIndex(merged);
+      }
+
+      if (state.selectedSymbol === itemId && state.timeframe === '1d' && state.chart && state.candleSeries) {
+        const ts = state.chart.timeScale();
+        const prevRange = ts.getVisibleLogicalRange();
+        state.currentBars = merged;
+        state.candleSeries.setData(tfData._candles);
+        if (state.indicatorManager) state.indicatorManager.setBars(merged);
+        if (state.drawingManager) state.drawingManager.setContext(itemId, '1d', merged);
+
+        if (fitAfter) {
+          ts.fitContent();
+        } else if (prevRange) {
+          ts.setVisibleLogicalRange({
+            from: prevRange.from + newOlderBars.length,
+            to: prevRange.to + newOlderBars.length,
+          });
+        }
+        refreshPrimitivesOnly();
+      }
+    } catch (_) {
+      // 历史懒加载失败静默降级
+    } finally {
+      state.loadingOlderHistory.delete(itemId);
+    }
   }
 
   function renderTopbarSymbol(detail) {
@@ -701,25 +1319,25 @@
     if (out.endTime !== undefined) out.endTime = normTimeVal(out.endTime);
     if (out.time !== undefined) out.time = normTimeVal(out.time);
     if (Array.isArray(out.points)) out.points = out.points.map(normPointTimes);
+    if (Array.isArray(out.curve_points)) out.curve_points = out.curve_points.map(normPointTimes);
+    if (Array.isArray(out.upper_points)) out.upper_points = out.upper_points.map(normPointTimes);
+    if (Array.isArray(out.lower_points)) out.lower_points = out.lower_points.map(normPointTimes);
+    if (Array.isArray(out.neckline_points)) out.neckline_points = out.neckline_points.map(normPointTimes);
     return out;
   }
+
+  const TF_RANK = { '1h': 0, '1d': 1, '1w': 2, '1M': 3 };
 
   function buildOverlayPayload(detail, currentTf) {
     const tfs = detail && detail.timeframes ? detail.timeframes : {};
     const curData = tfs[currentTf];
     if (!curData) return null;
 
-    const allowedTfs = [];
-    if (currentTf === '1w') {
-      if (state.overlays['1w']) allowedTfs.push('1w');
-    } else if (currentTf === '1d') {
-      if (state.overlays['1d']) allowedTfs.push('1d');
-      if (state.overlays['1w']) allowedTfs.push('1w');
-    } else {
-      if (state.overlays['1h']) allowedTfs.push('1h');
-      if (state.overlays['1d']) allowedTfs.push('1d');
-      if (state.overlays['1w']) allowedTfs.push('1w');
-    }
+    const curRank = TF_RANK[currentTf] !== undefined ? TF_RANK[currentTf] : 1;
+    const allTfKeys = ['1h', '1d', '1w', '1M'];
+    const allowedTfs = allTfKeys.filter(
+      (tfKey) => state.overlays[tfKey] && (TF_RANK[tfKey] !== undefined ? TF_RANK[tfKey] : 1) >= curRank
+    );
 
     const combinedLevels = [];
     const combinedPatterns = [];
@@ -740,7 +1358,16 @@
       }
     }
 
-    const zigzagTfs = currentTf === '1w' ? ['1w'] : currentTf === '1d' ? ['1d', '1w'] : ['1h', '1d', '1w'];
+    const defaultZigzagTfs =
+      currentTf === '1M' ? ['1M']
+        : currentTf === '1w' ? ['1w', '1M']
+          : currentTf === '1d' ? ['1d', '1w']
+            : ['1h', '1d'];
+    const zigzagTfs = allTfKeys.filter(
+      (tfKey) =>
+        defaultZigzagTfs.includes(tfKey) ||
+        ((TF_RANK[tfKey] !== undefined ? TF_RANK[tfKey] : 1) > curRank && state.overlays[tfKey])
+    );
     for (const tfKey of zigzagTfs) {
       const td = tfs[tfKey];
       if (td && Array.isArray(td.zigzag) && td.zigzag.length > 0) {
@@ -750,6 +1377,7 @@
 
     const climaxData = (tfs['1d'] && tfs['1d'].climax_bars) || [];
     const weeklyVp = (tfs['1w'] && tfs['1w'].vp) || (tfs['1d'] && tfs['1d'].vp) || curData.vp || null;
+    const monthlyBars = (tfs['1M'] && tfs['1M'].bars) || [];
     const weeklyBars = (tfs['1w'] && tfs['1w'].bars) || [];
     const dailyBars = (tfs['1d'] && tfs['1d'].bars) || [];
     const hourlyBars = (tfs['1h'] && tfs['1h'].bars) || [];
@@ -757,6 +1385,7 @@
     return {
       currentTf,
       bars: curData.bars || [],
+      monthlyBars,
       weeklyBars,
       dailyBars,
       hourlyBars,
@@ -777,9 +1406,17 @@
     if (!state.chart || !bars || bars.length === 0) return;
     if (state.viewportBars === 'all') {
       state.chart.timeScale().fitContent();
+      if (state.timeframe === '1d' && state.selectedSymbol) {
+        const detail = state.symbolDetailCache.get(state.selectedSymbol);
+        if (detail) loadOlderDailyHistory(detail, true);
+      }
       return;
     }
-    const count = state.viewportBars === '250' ? 250 : (state.timeframe === '1w' ? 120 : 150);
+    const count =
+      state.viewportBars === '250' ? 250
+        : state.timeframe === '1M' ? 96
+          : state.timeframe === '1w' ? 120
+            : 150;
     if (bars.length > count) {
       state.chart.timeScale().setVisibleLogicalRange({
         from: bars.length - count,
@@ -791,30 +1428,40 @@
   }
 
   function applyHigherTfToOverlays() {
-    if (state.timeframe === '1w') {
+    if (state.timeframe === '1M') {
+      state.overlays['1M'] = true;
+      state.overlays['1w'] = false;
+      state.overlays['1d'] = false;
+      state.overlays['1h'] = false;
+    } else if (state.timeframe === '1w') {
+      state.overlays['1M'] = state.showHigherTf;
       state.overlays['1w'] = true;
+      state.overlays['1d'] = false;
+      state.overlays['1h'] = false;
     } else if (state.timeframe === '1d') {
+      state.overlays['1M'] = false;
+      state.overlays['1w'] = state.showHigherTf;
       state.overlays['1d'] = true;
-      state.overlays['1w'] = state.showHigherTf;
+      state.overlays['1h'] = false;
     } else {
-      state.overlays['1h'] = true;
+      state.overlays['1M'] = false;
+      state.overlays['1w'] = false;
       state.overlays['1d'] = state.showHigherTf;
-      state.overlays['1w'] = state.showHigherTf;
+      state.overlays['1h'] = true;
     }
   }
 
   function syncOverlayButtonsState() {
+    const curRank = TF_RANK[state.timeframe] !== undefined ? TF_RANK[state.timeframe] : 1;
     for (const btn of els.tfOverlayBar.querySelectorAll('.layer-chip')) {
       const ov = btn.dataset.overlay;
-      const applicable =
-        (state.timeframe === '1w' && ov === '1w') ||
-        (state.timeframe === '1d' && (ov === '1w' || ov === '1d')) ||
-        state.timeframe === '1h';
+      const ovRank = TF_RANK[ov] !== undefined ? TF_RANK[ov] : 1;
+      const applicable = ovRank >= curRank;
       btn.classList.toggle('disabled', !applicable);
-      btn.classList.toggle('active', applicable && state.overlays[ov]);
+      btn.classList.toggle('active', applicable && Boolean(state.overlays[ov]));
     }
     if (els.higherTfBtn) {
-      const hasHigher = state.timeframe !== '1w';
+      const hasHigher = state.timeframe !== '1M';
       els.higherTfBtn.disabled = !hasHigher;
       els.higherTfBtn.classList.toggle('disabled', !hasHigher);
       els.higherTfBtn.classList.toggle('active-higher', hasHigher && state.showHigherTf);
@@ -832,34 +1479,42 @@
       updatePrimitives(null);
       state.candleSeries.setData([]);
       state.currentBars = [];
+      state.lastRenderedTimeKind = null;
       return;
     }
 
-    state.chart.applyOptions({
-      timeScale: { timeVisible: tf === '1h', secondsVisible: false },
-    });
+    const timeKind = tf === '1h' ? 'num' : 'str';
+    const isCrossTimeFormat = state.lastRenderedTimeKind !== null && state.lastRenderedTimeKind !== timeKind;
 
-    const bars = tfData.bars;
-    if (window.PALabelRegistry && window.PALabelRegistry.prepareBarsIndex) {
-      window.PALabelRegistry.prepareBarsIndex(bars);
+    if (isCrossTimeFormat || state.lastRenderedTimeKind === null) {
+      state.chart.applyOptions({
+        timeScale: { timeVisible: tf === '1h', secondsVisible: false },
+      });
     }
+
+    if (!tfData._candles) {
+      unpackSymbolDetail(detail);
+    }
+    const bars = tfData.bars;
     state.currentBars = bars;
 
-    // 切换周期/标的时（如 1h Unix 时间戳切回 1d/1w yyyy-mm-dd），先清空指标、旧图元与主图旧时间轴索引，防止 LightweightCharts 混用时间格式报错
-    if (state.indicatorManager) state.indicatorManager.setBars([]);
-    if (state.drawingManager) state.drawingManager.setContext(getItemId(detail), tf, []);
-    updatePrimitives(null);
-    state.candleSeries.setData([]);
+    // 仅当跨时间格式切换（1h <-> 1d/1w）时先清空指标、旧图元与主图旧时间轴索引，防止 LightweightCharts 混用时间格式报错
+    if (isCrossTimeFormat) {
+      if (state.indicatorManager) state.indicatorManager.setBars([]);
+      if (state.drawingManager) state.drawingManager.setContext(getItemId(detail), tf, []);
+      updatePrimitives(null);
+      state.candleSeries.setData([]);
+    }
 
-    state.candleSeries.setData(
-      bars.map((b) => ({
-        time: b.time,
-        open: Number(b.open),
-        high: Number(b.high),
-        low: Number(b.low),
-        close: Number(b.close),
-      }))
-    );
+    const candles = tfData._candles || bars.map((b) => ({
+      time: b.time,
+      open: Number(b.open),
+      high: Number(b.high),
+      low: Number(b.low),
+      close: Number(b.close),
+    }));
+    state.candleSeries.setData(candles);
+    state.lastRenderedTimeKind = timeKind;
 
     if (state.indicatorManager) state.indicatorManager.setBars(bars);
     if (state.drawingManager) state.drawingManager.setContext(getItemId(detail), tf, bars);
@@ -940,7 +1595,7 @@
 
     if (els.higherTfBtn) {
       els.higherTfBtn.addEventListener('click', () => {
-        if (state.timeframe === '1w') return;
+        if (state.timeframe === '1M') return;
         state.showHigherTf = !state.showHigherTf;
         applyHigherTfToOverlays();
         syncOverlayButtonsState();
@@ -991,10 +1646,12 @@
       if (!chip || chip.classList.contains('disabled')) return;
       const ov = chip.dataset.overlay;
       state.overlays[ov] = !state.overlays[ov];
-      if (state.timeframe === '1d') {
-        state.showHigherTf = Boolean(state.overlays['1w']);
+      if (state.timeframe === '1w') {
+        state.showHigherTf = Boolean(state.overlays['1M']);
+      } else if (state.timeframe === '1d') {
+        state.showHigherTf = Boolean(state.overlays['1w'] || state.overlays['1M']);
       } else if (state.timeframe === '1h') {
-        state.showHigherTf = Boolean(state.overlays['1d'] || state.overlays['1w']);
+        state.showHigherTf = Boolean(state.overlays['1d'] || state.overlays['1w'] || state.overlays['1M']);
       }
       syncOverlayButtonsState();
       refreshPrimitivesOnly();
@@ -1052,8 +1709,24 @@
       applyFilters();
     });
 
-    // Keyboard shortcuts: ↑/↓/Numpad8/2 switch symbol, ←/→/Numpad4/6 switch timeframe, Ctrl+←/→/Numpad4/6 switch board, 1/2/3 switch timeframe, Esc close popups
-    const TF_ORDER = ['1h', '1d', '1w'];
+    if (els.sortBar) {
+      els.sortBar.addEventListener('click', (e) => {
+        const btn = e.target.closest('.sort-btn');
+        if (!btn || !btn.dataset.sort) return;
+        const nextSort = btn.dataset.sort;
+        if (state.sortBy === nextSort) {
+          state.sortDir = state.sortDir === 'desc' ? 'asc' : 'desc';
+        } else {
+          state.sortBy = nextSort;
+          state.sortDir = 'desc';
+        }
+        updateSortBarUI();
+        applyFilters();
+      });
+    }
+
+    // Keyboard shortcuts: ↑/↓/Numpad8/2 switch symbol, ←/→/Numpad4/6 switch timeframe, Ctrl+←/→/Numpad4/6 switch board, 1/2/3/4 switch timeframe, Esc close popups
+    const TF_ORDER = ['1M', '1w', '1d', '1h'];
     const BOARD_ORDER = ['etf', 'sector', 'index'];
     document.addEventListener('keydown', (e) => {
       const activeEl = document.activeElement;
@@ -1090,8 +1763,8 @@
           switchBoard(nextBoard);
         } else {
           const tfIdx = TF_ORDER.indexOf(state.timeframe);
-          const curIdx = tfIdx >= 0 ? tfIdx : 1;
-          const nextTf = isLeft
+          const curIdx = tfIdx >= 0 ? tfIdx : 2;
+          const nextTf = isRight
             ? TF_ORDER[(curIdx + 1) % TF_ORDER.length]
             : TF_ORDER[(curIdx - 1 + TF_ORDER.length) % TF_ORDER.length];
           setTimeframe(nextTf);
@@ -1108,10 +1781,12 @@
         }
         selectSymbol(getItemId(state.filteredItems[nextIdx]));
       } else if (!hasMod && e.key === '1') {
-        setTimeframe('1w');
+        setTimeframe('1M');
       } else if (!hasMod && e.key === '2') {
-        setTimeframe('1d');
+        setTimeframe('1w');
       } else if (!hasMod && e.key === '3') {
+        setTimeframe('1d');
+      } else if (!hasMod && e.key === '4') {
         setTimeframe('1h');
       }
     });

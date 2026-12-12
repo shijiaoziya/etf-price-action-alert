@@ -6,18 +6,26 @@ import argparse
 import json
 import logging
 import os
+import shutil
 import sys
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from src.data.boards import get_board_names, load_board_universe
-from src.data.cleaner import load_ohlcv
-from src.data.fetcher import fetch_all, fetch_all_boards, fetch_board
-from src.data.universe import load_universe
+from src.data.cleaner import load_ohlcv, resample_monthly
+from src.data.fetcher import fetch_all, fetch_all_boards, fetch_board, fetch_extra_etfs
+from src.data.universe import (
+    DEFAULT_EXTRA_UNIVERSE_PATH,
+    discover_extra_etfs,
+    load_extra_etf_universe,
+    load_universe,
+    save_extra_etf_universe,
+)
 from src.price_action.ai_reviewer import review_top_symbols
+from src.price_action.factors import compute_raw_factors, score_board_factors
 from src.price_action.scorer import analyze_symbol, load_settings, rank_universe
 from src.price_action.swings import format_bar_time
 
@@ -25,6 +33,7 @@ logger = logging.getLogger(__name__)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_SETTINGS_PATH = ROOT_DIR / "config" / "settings.json"
+RECENT_1D_BARS = 1250
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -66,20 +75,44 @@ def _dataframe_to_full_bars(df: Any, timeframe: str) -> list[dict[str, Any]]:
     return bars
 
 
+def _dataframe_to_compact_tuples(df: Any, timeframe: str) -> list[list[Any]]:
+    """Convert OHLCV DataFrame to compact 6-tuple list [time, open, high, low, close, volume]."""
+    if df is None or df.empty:
+        return []
+    bars: list[list[Any]] = []
+    for row in df.itertuples(index=False):
+        bars.append(
+            [
+                format_bar_time(row.timestamp, timeframe),
+                round(float(row.open), 4),
+                round(float(row.high), 4),
+                round(float(row.low), 4),
+                round(float(row.close), 4),
+                int(round(float(row.volume))),
+            ]
+        )
+    return bars
+
+
 def _analyze_one_item(
     meta: dict[str, Any],
     cache_dir: Path,
     timeframes: list[str],
     settings: dict[str, Any],
+    history_1d_dir: Path | None = None,
 ) -> dict[str, Any] | None:
-    """Load cached OHLCV for one symbol, run 250-bar Price Action analysis, and export full-history bars."""
+    """Load cached OHLCV for one symbol, run 250-bar Price Action analysis, and export recent/full bars."""
     import pandas as pd
 
     item_id = str(meta.get("id") or meta["symbol"])
     data_by_tf: dict[str, Any] = {}
+    missing_1m = False
     for tf in timeframes:
         df = load_ohlcv(item_id, tf, cache_dir=cache_dir)
         if df is None:
+            if tf == "1M":
+                missing_1m = True
+                continue
             if tf == "1h" and meta.get("allow_empty_1h"):
                 logger.info("Allowing empty 1h cache for %s (%s)", item_id, meta.get("name", ""))
                 data_by_tf[tf] = pd.DataFrame()
@@ -88,14 +121,24 @@ def _analyze_one_item(
             return None
         data_by_tf[tf] = df.sort_values("timestamp").reset_index(drop=True)
 
+    if missing_1m:
+        df_1d_tmp = data_by_tf.get("1d")
+        if df_1d_tmp is not None and not df_1d_tmp.empty:
+            logger.info("Resampling missing 1M cache from 1d for %s (%s)", item_id, meta.get("name", ""))
+            data_by_tf["1M"] = resample_monthly(df_1d_tmp).sort_values("timestamp").reset_index(drop=True)
+        else:
+            data_by_tf["1M"] = pd.DataFrame()
+
     result = analyze_symbol(meta, data_by_tf, settings)
     result["id"] = item_id
     result["code"] = str(meta.get("code") or meta["symbol"])
     result["board"] = str(meta.get("board") or "etf")
+    result["in_pool"] = bool(meta.get("in_pool", True))
     result["change_pct"] = _compute_change_pct(data_by_tf.get("1d"))
+    result["_raw_factors"] = compute_raw_factors(data_by_tf.get("1d"))
 
-    # Replace 250-bar window bars with full 2020+ history for frontend display,
-    # while recording the 250-bar calculation window start timestamp.
+    # Replace 250-bar window bars with full history for 1w/1h and recent 1250 bars for 1d
+    # (exporting older 1d bars to history_1d/<id>.json for lazy loading).
     lookback = int(settings.get("analysis", {}).get("lookback_bars", 250))
     tf_map = result.get("timeframes", {})
     for tf in timeframes:
@@ -103,7 +146,24 @@ def _analyze_one_item(
         tf_res = tf_map.get(tf)
         if df_full is None or df_full.empty or tf_res is None:
             continue
-        tf_res["bars"] = _dataframe_to_full_bars(df_full, tf)
+        if tf == "1d":
+            total_1d = len(df_full)
+            tf_res["total_1d_bars"] = total_1d
+            if total_1d > RECENT_1D_BARS:
+                df_recent = df_full.iloc[-RECENT_1D_BARS:]
+                df_older = df_full.iloc[:-RECENT_1D_BARS]
+                tf_res["bars"] = _dataframe_to_full_bars(df_recent, tf)
+                tf_res["has_older_1d"] = True
+                if history_1d_dir is not None:
+                    _atomic_write_json(
+                        history_1d_dir / f"{item_id}.json",
+                        _dataframe_to_compact_tuples(df_older, tf),
+                    )
+            else:
+                tf_res["bars"] = _dataframe_to_full_bars(df_full, tf)
+                tf_res["has_older_1d"] = False
+        else:
+            tf_res["bars"] = _dataframe_to_full_bars(df_full, tf)
         win_start_ts = df_full["timestamp"].iloc[max(0, len(df_full) - lookback)]
         tf_res["calc_window_start_time"] = format_bar_time(win_start_ts, tf)
         tf_res["calc_window_start_ts"] = int(format_bar_time(win_start_ts, "1h"))
@@ -112,7 +172,7 @@ def _analyze_one_item(
 
 
 def _build_report_entry(item: dict[str, Any], ai_note: Any) -> dict[str, Any]:
-    """Build lightweight summary entry for latest_report.json."""
+    """Build lightweight summary entry for latest_report.json (without near_levels)."""
     item_id = str(item.get("id") or item["symbol"])
     return {
         "rank": item["rank"],
@@ -120,6 +180,7 @@ def _build_report_entry(item: dict[str, Any], ai_note: Any) -> dict[str, Any]:
         "symbol": item["symbol"],
         "code": str(item.get("code") or item["symbol"]),
         "board": str(item.get("board") or "etf"),
+        "in_pool": bool(item.get("in_pool", True)),
         "name": item["name"],
         "exchange": item.get("exchange", ""),
         "category": item.get("category", ""),
@@ -131,12 +192,282 @@ def _build_report_entry(item: dict[str, Any], ai_note: Any) -> dict[str, Any]:
         "proximity_threshold": item["proximity_threshold"],
         "scores": item["scores"],
         "total_score": item["total_score"],
+        "momentum_score": item.get("momentum_score", 50.0),
+        "reversal_score": item.get("reversal_score", 50.0),
+        "factors": item.get("factors", {}),
         "near_levels_count": item["near_levels_count"],
         "min_distance_pct": item["min_distance_pct"],
         "primary_interaction": item["primary_interaction"],
         "primary_interaction_label": item["primary_interaction_label"],
-        "near_levels": item["near_levels"],
         "ai_note": ai_note,
+    }
+
+
+def _compact_symbol_for_bundle(item: dict[str, Any]) -> dict[str, Any]:
+    """Compact one symbol payload for board bundle export (array bars + shared_vp)."""
+    compact = dict(item)
+    tfs = item.get("timeframes")
+    if not isinstance(tfs, dict):
+        return compact
+
+    compact_tfs: dict[str, Any] = {}
+    vp_list: list[Any] = []
+    vp_keys: list[str] = []
+
+    for tf_key, tf_res in tfs.items():
+        if not isinstance(tf_res, dict):
+            compact_tfs[tf_key] = tf_res
+            continue
+        tf_copy = dict(tf_res)
+        bars = tf_copy.get("bars")
+        if isinstance(bars, list) and bars and isinstance(bars[0], dict):
+            tf_copy["bars"] = [
+                [
+                    b["time"],
+                    b["open"],
+                    b["high"],
+                    b["low"],
+                    b["close"],
+                    b.get("volume", 0),
+                ]
+                for b in bars
+            ]
+        if tf_copy.get("volume_profile") is not None:
+            vp_list.append(tf_copy["volume_profile"])
+            vp_keys.append(tf_key)
+        compact_tfs[tf_key] = tf_copy
+
+    if vp_list and all(vp == vp_list[0] for vp in vp_list[1:]):
+        compact["shared_vp"] = vp_list[0]
+        for tf_key in vp_keys:
+            compact_tfs[tf_key].pop("volume_profile", None)
+
+    compact["timeframes"] = compact_tfs
+    return compact
+
+
+def _analyze_items_batch(
+    metas: list[dict[str, Any]],
+    cache_dir: Path,
+    timeframes: list[str],
+    settings: dict[str, Any],
+    history_1d_dir: Path | None = None,
+    proc_workers: int | None = None,
+) -> list[dict[str, Any]]:
+    """Run _analyze_one_item in parallel processes for >2 items or sequentially for small batches."""
+    if not metas:
+        return []
+    workers = proc_workers if proc_workers is not None else min(os.cpu_count() or 4, 6)
+    analyzed: list[dict[str, Any]] = []
+    if len(metas) > 2:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            futs = [
+                pool.submit(_analyze_one_item, meta, cache_dir, timeframes, settings, history_1d_dir)
+                for meta in metas
+            ]
+            for fut in futs:
+                res = fut.result()
+                if res is not None:
+                    analyzed.append(res)
+    else:
+        for meta in metas:
+            res = _analyze_one_item(meta, cache_dir, timeframes, settings, history_1d_dir)
+            if res is not None:
+                analyzed.append(res)
+    return analyzed
+
+
+def _parse_shard(shard_spec: str | None) -> tuple[int, int] | None:
+    """Parse '<idx>/<total>' shard specification."""
+    if not shard_spec:
+        return None
+    parts = shard_spec.strip().split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid --shard format '{shard_spec}', expected '<idx>/<total>'")
+    idx = int(parts[0])
+    total = int(parts[1])
+    if total <= 0 or not (0 <= idx < total):
+        raise ValueError(f"Invalid --shard range '{shard_spec}', expected 0 <= idx < total")
+    return idx, total
+
+
+def _build_extra_shard_entry(item: dict[str, Any]) -> dict[str, Any]:
+    """Build compact shard entry for extra ETFs (retaining _raw_factors for merge-stage scoring)."""
+    item_id = str(item.get("id") or item["symbol"])
+    return {
+        "id": item_id,
+        "symbol": item["symbol"],
+        "code": str(item.get("code") or item["symbol"]),
+        "board": "etf_extra",
+        "in_pool": False,
+        "name": item["name"],
+        "exchange": item.get("exchange", ""),
+        "category": item.get("category", ""),
+        "sub_category": item.get("sub_category", ""),
+        "latest_close": item["latest_close"],
+        "change_pct": item["change_pct"],
+        "latest_date": item.get("latest_date"),
+        "scores": item["scores"],
+        "total_score": item["total_score"],
+        "near_levels_count": item["near_levels_count"],
+        "min_distance_pct": item["min_distance_pct"],
+        "primary_interaction": item["primary_interaction"],
+        "primary_interaction_label": item["primary_interaction_label"],
+        "_raw_factors": item.get("_raw_factors"),
+    }
+
+
+def run_extra_etfs_pipeline(
+    skip_fetch: bool = False,
+    shard: str | None = None,
+    extra_limit: int | None = None,
+    settings_path: Path | str | None = None,
+    extra_universe_path: Path | str = DEFAULT_EXTRA_UNIVERSE_PATH,
+) -> dict[str, Any]:
+    """Fetch/analyze out-of-pool non-money ETFs for one shard and export symbols_extra + extra_shards."""
+    t0 = time.perf_counter()
+    settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
+    ds_cfg = settings.get("data_source", {})
+    cache_dir = ROOT_DIR / ds_cfg.get("cache", {}).get("dir", "data/cache")
+    timeframes = list(settings.get("analysis", {}).get("timeframes", ["1w", "1d", "1h"]))
+
+    out_cfg = settings.get("output", {})
+    latest_report_path = ROOT_DIR / out_cfg.get("latest_report_path", "web/data/latest_report.json")
+    data_dir = latest_report_path.parent
+    symbols_extra_dir = data_dir / "symbols_extra"
+    history_1d_dir = data_dir / "history_1d"
+    extra_shards_dir = data_dir / "extra_shards"
+    symbols_extra_dir.mkdir(parents=True, exist_ok=True)
+    history_1d_dir.mkdir(parents=True, exist_ok=True)
+    extra_shards_dir.mkdir(parents=True, exist_ok=True)
+
+    uni_path = Path(extra_universe_path)
+    if uni_path.exists():
+        extra_list = load_extra_etf_universe(uni_path)
+    else:
+        logger.info("Extra ETF universe %s not found; discovering via Eastmoney...", uni_path)
+        extra_list = discover_extra_etfs()
+        save_extra_etf_universe(extra_list, uni_path)
+
+    if extra_limit is not None and extra_limit > 0:
+        extra_list = extra_list[:extra_limit]
+
+    parsed_shard = _parse_shard(shard)
+    shard_idx = parsed_shard[0] if parsed_shard is not None else 0
+    if parsed_shard is not None:
+        _, total_shards = parsed_shard
+        selected = [it for idx, it in enumerate(extra_list) if idx % total_shards == shard_idx]
+    else:
+        selected = list(extra_list)
+
+    metas: list[dict[str, Any]] = []
+    for raw in selected:
+        m = dict(raw)
+        sym = str(m["symbol"])
+        m["id"] = sym
+        m["code"] = str(m.get("code") or sym)
+        m["board"] = "etf_extra"
+        m["in_pool"] = False
+        m.setdefault("source", "tencent")
+        m.setdefault("query_symbol", f"{m.get('exchange', '')}{sym}")
+        m.setdefault("allow_empty_1h", True)
+        metas.append(m)
+
+    if not skip_fetch and metas:
+        logger.info("Fetching %d extra ETFs for shard %s...", len(metas), shard or "0/1")
+        fetch_extra_etfs(metas, cache_dir=cache_dir)
+
+    logger.info("Analyzing %d extra ETFs for shard %s...", len(metas), shard or "0/1")
+    analyzed = _analyze_items_batch(
+        metas,
+        cache_dir=cache_dir,
+        timeframes=timeframes,
+        settings=settings,
+        history_1d_dir=history_1d_dir,
+    )
+
+    generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    shard_entries: list[dict[str, Any]] = []
+    for item in analyzed:
+        item_id = str(item.get("id") or item["symbol"])
+        item["generated_at"] = generated_at
+        shard_entries.append(_build_extra_shard_entry(item))
+
+        compact_item = _compact_symbol_for_bundle(item)
+        compact_item.pop("_raw_factors", None)
+        compact_item["format"] = "compact_v1"
+        _atomic_write_json(symbols_extra_dir / f"{item_id}.json", compact_item)
+
+    shard_path = extra_shards_dir / f"shard_{shard_idx}.json"
+    _atomic_write_json(shard_path, shard_entries)
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    logger.info("Extra ETF shard %d completed in %.2fs (%d/%d analyzed)", shard_idx, elapsed, len(shard_entries), len(metas))
+    return {
+        "shard_idx": shard_idx,
+        "requested": len(metas),
+        "analyzed": len(shard_entries),
+        "elapsed_seconds": elapsed,
+        "shard_path": str(shard_path),
+    }
+
+
+def merge_extra_etfs_pipeline(settings_path: Path | str | None = None) -> dict[str, Any]:
+    """Merge extra_shards/shard_*.json, compute cross-sectional factors, export etf_extra_index.json, and clean up."""
+    t0 = time.perf_counter()
+    settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
+    out_cfg = settings.get("output", {})
+    latest_report_path = ROOT_DIR / out_cfg.get("latest_report_path", "web/data/latest_report.json")
+    data_dir = latest_report_path.parent
+    extra_shards_dir = data_dir / "extra_shards"
+    index_path = data_dir / "etf_extra_index.json"
+
+    items: list[dict[str, Any]] = []
+    if extra_shards_dir.exists():
+        for shard_file in sorted(extra_shards_dir.glob("shard_*.json")):
+            with shard_file.open("r", encoding="utf-8") as f:
+                part = json.load(f)
+            if isinstance(part, list):
+                items.extend(part)
+
+    # Sort by total_score desc, min_distance_pct asc, id asc for deterministic ranking
+    items.sort(
+        key=lambda x: (
+            -float(x.get("total_score", 0.0)),
+            float(x.get("min_distance_pct", 9999.0)),
+            str(x.get("id") or x.get("symbol") or ""),
+        )
+    )
+    for rank_idx, item in enumerate(items, start=1):
+        item["rank"] = rank_idx
+        item["in_pool"] = False
+
+    score_board_factors(items)
+    for item in items:
+        item.pop("_raw_factors", None)
+
+    trading_dates = [str(it["latest_date"]) for it in items if it.get("latest_date")]
+    trading_date = max(trading_dates) if trading_dates else None
+    generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    payload = {
+        "generated_at": generated_at,
+        "trading_date": trading_date,
+        "count": len(items),
+        "items": items,
+    }
+    _atomic_write_json(index_path, payload)
+
+    if extra_shards_dir.exists():
+        shutil.rmtree(extra_shards_dir, ignore_errors=True)
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    logger.info("Merged %d extra ETFs into %s in %.2fs", len(items), index_path, elapsed)
+    return {
+        "count": len(items),
+        "trading_date": trading_date,
+        "elapsed_seconds": elapsed,
+        "index_path": str(index_path),
     }
 
 
@@ -161,6 +492,7 @@ def run_pipeline(
     out_cfg = settings.get("output", {})
     latest_report_path = ROOT_DIR / out_cfg.get("latest_report_path", "web/data/latest_report.json")
     symbols_dir = ROOT_DIR / out_cfg.get("symbols_dir", "web/data/symbols")
+    history_1d_dir = latest_report_path.parent / "history_1d"
 
     sym_set = set(symbols) if symbols else None
     board_items_meta: dict[str, list[dict[str, Any]]] = {}
@@ -210,33 +542,37 @@ def run_pipeline(
         for r in fail_list:
             logger.warning("Fetch failed %s (%s): %s", r.get("id") or r["symbol"], r.get("name", ""), r.get("error"))
 
-    max_workers = min(8, max(1, int(ds_cfg.get("concurrency", 6))))
+    proc_workers = min(os.cpu_count() or 4, 6)
     generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
     symbols_dir.mkdir(parents=True, exist_ok=True)
+    history_1d_dir.mkdir(parents=True, exist_ok=True)
     active_ids: set[str] = set()
     boards_report: dict[str, list[dict[str, Any]]] = {}
+    bundles_by_board: dict[str, dict[str, dict[str, Any]]] = {}
     all_trading_dates: list[str] = []
 
     for b in selected_boards:
         metas = board_items_meta[b]
         logger.info("Running 3-timeframe Price Action analysis for board '%s' (%d items)...", b, len(metas))
-        analyzed: list[dict[str, Any]] = []
-        if metas:
-            with ThreadPoolExecutor(max_workers=max_workers) as pool:
-                futs = {
-                    pool.submit(_analyze_one_item, meta, cache_dir, timeframes, settings): meta
-                    for meta in metas
-                }
-                for fut in as_completed(futs):
-                    res = fut.result()
-                    if res is not None:
-                        analyzed.append(res)
+        analyzed = _analyze_items_batch(
+            metas,
+            cache_dir=cache_dir,
+            timeframes=timeframes,
+            settings=settings,
+            history_1d_dir=history_1d_dir,
+            proc_workers=proc_workers,
+        )
 
         ranked = rank_universe(analyzed)
+        score_board_factors(ranked)
+        for item in ranked:
+            item.pop("_raw_factors", None)
+
         ranked = review_top_symbols(ranked, settings)
         all_trading_dates.extend(str(r["latest_date"]) for r in ranked if r.get("latest_date"))
 
         board_entries: list[dict[str, Any]] = []
+        bundle_items: dict[str, dict[str, Any]] = {}
         for item in ranked:
             item_id = str(item.get("id") or item["symbol"])
             active_ids.add(item_id)
@@ -246,10 +582,24 @@ def run_pipeline(
 
             _atomic_write_json(symbols_dir / f"{item_id}.json", item)
             board_entries.append(_build_report_entry(item, ai_note))
+            bundle_items[item_id] = _compact_symbol_for_bundle(item)
 
         boards_report[b] = board_entries
+        bundles_by_board[b] = bundle_items
 
     trading_date = max(all_trading_dates) if all_trading_dates else None
+
+    for b in selected_boards:
+        bundle_items = bundles_by_board.get(b, {})
+        bundle_payload = {
+            "format": "compact_v1",
+            "board": b,
+            "trading_date": trading_date,
+            "generated_at": generated_at,
+            "count": len(bundle_items),
+            "symbols": bundle_items,
+        }
+        _atomic_write_json(latest_report_path.parent / f"bundle_{b}.json", bundle_payload)
 
     # Remove stale symbol JSONs if running full multi-board universe
     if not symbols and universe_path is None and boards is None:
@@ -317,7 +667,34 @@ def main() -> int:
     parser.add_argument("--ai", action="store_true", help="Force enable AI review for Top-N symbols (rate-limited)")
     parser.add_argument("--symbols", nargs="+", help="Optional subset of symbol IDs/codes to process")
     parser.add_argument("--boards", nargs="+", choices=get_board_names(), help="Optional subset of boards (etf, sector, index)")
+    parser.add_argument("--with-extra-etfs", action="store_true", help="Also fetch/analyze all out-of-pool non-money ETFs after core boards")
+    parser.add_argument("--extra-only", action="store_true", help="Only run out-of-pool extra ETFs (optionally with --shard)")
+    parser.add_argument("--merge-extra", action="store_true", help="Merge extra_shards/shard_*.json into etf_extra_index.json")
+    parser.add_argument("--shard", type=str, default=None, help="Shard spec '<idx>/<total>' for --extra-only")
+    parser.add_argument("--extra-limit", type=int, default=None, help="Optional limit on extra ETFs count (for local sampling)")
     args = parser.parse_args()
+
+    if args.merge_extra:
+        merge_res = merge_extra_etfs_pipeline()
+        print(
+            f"EXTRA_MERGE_DONE: count={merge_res['count']} | "
+            f"trading_date={merge_res['trading_date']} | "
+            f"elapsed={merge_res['elapsed_seconds']:.2f}s"
+        )
+        return 0
+
+    if args.extra_only:
+        extra_res = run_extra_etfs_pipeline(
+            skip_fetch=bool(args.skip_fetch),
+            shard=args.shard,
+            extra_limit=args.extra_limit,
+        )
+        print(
+            f"EXTRA_SHARD_DONE: shard={extra_res['shard_idx']} | "
+            f"analyzed={extra_res['analyzed']}/{extra_res['requested']} | "
+            f"elapsed={extra_res['elapsed_seconds']:.2f}s"
+        )
+        return 0
 
     summary = run_pipeline(
         skip_fetch=bool(args.skip_fetch),
@@ -343,6 +720,18 @@ def main() -> int:
                 f"score={row['total_score']} (1w={sc['1w']},1d={sc['1d']},1h={sc['1h']}) | "
                 f"{row['primary_interaction_label']}"
             )
+
+    if args.with_extra_etfs:
+        extra_res = run_extra_etfs_pipeline(
+            skip_fetch=bool(args.skip_fetch),
+            shard=args.shard,
+            extra_limit=args.extra_limit,
+        )
+        merge_res = merge_extra_etfs_pipeline()
+        print(
+            f"WITH_EXTRA_DONE: analyzed={extra_res['analyzed']}/{extra_res['requested']} | "
+            f"merged={merge_res['count']} | elapsed={extra_res['elapsed_seconds'] + merge_res['elapsed_seconds']:.2f}s"
+        )
     return 0
 
 

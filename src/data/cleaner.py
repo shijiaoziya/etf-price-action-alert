@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 CANONICAL_COLUMNS = ["timestamp", "symbol", "open", "high", "low", "close", "volume"]
 FLOAT_COLS = ["open", "high", "low", "close", "volume"]
-Timeframe = Literal["1d", "1w", "1h"]
+Timeframe = Literal["1M", "1w", "1d", "1h"]
 
 
 def detect_parquet_engine() -> str | None:
@@ -166,3 +166,39 @@ def load_ohlcv(symbol: str, timeframe: str, cache_dir: Path | str = "data/cache"
     if "timestamp" in df.columns:
         df["timestamp"] = pd.to_datetime(df["timestamp"])
     return df
+
+
+def resample_monthly(df_1d: pd.DataFrame) -> pd.DataFrame:
+    """Resample hfq daily bars to monthly bars ('ME'), using each month's last actual trading day."""
+    if df_1d is None or df_1d.empty:
+        return pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    df = df_1d.sort_values("timestamp").copy()
+    df["timestamp"] = pd.to_datetime(df["timestamp"], errors="coerce")
+    df = df.dropna(subset=["timestamp"])
+    if df.empty:
+        return pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    symbol = str(df["symbol"].iloc[0])
+    df["_ts"] = df["timestamp"]
+    agg = (
+        df.set_index("timestamp")
+        .resample("ME")
+        .agg(
+            timestamp=("_ts", "max"),
+            open=("open", "first"),
+            high=("high", "max"),
+            low=("low", "min"),
+            close=("close", "last"),
+            volume=("volume", "sum"),
+        )
+        .dropna(subset=["timestamp", "open", "close"])
+        .reset_index(drop=True)
+    )
+    if agg.empty:
+        return pd.DataFrame(columns=CANONICAL_COLUMNS)
+    agg["symbol"] = symbol
+    out = clean_ohlcv(agg[CANONICAL_COLUMNS], symbol, timeframe="1M")
+    if not out.empty:
+        validate_ohlcv(out, symbol, timeframe="1M")
+    return out

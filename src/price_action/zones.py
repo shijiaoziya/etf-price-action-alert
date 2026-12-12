@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+from numpy.lib.stride_tricks import sliding_window_view
 
 from src.price_action.swings import SwingPoint, format_bar_time, to_unix_ts
+
+# 2026-12-12 (#179): max consolidation box height / mid price per timeframe.
+ZONE_MAX_HEIGHT_PCT = {"1h": 0.05, "1d": 0.08, "1w": 0.14, "1M": 0.20}
 
 
 def _count_internal_reversals(
@@ -58,11 +62,23 @@ def detect_consolidation_zones(
     swing_highs: list[SwingPoint],
     swing_lows: list[SwingPoint],
     timeframe: str,
-    max_zones: int = 2,
+    max_zones: int = 10,
 ) -> list[dict]:
-    """Identify compact horizontal consolidation platforms between two trend legs (中枢平台)."""
+    """Identify ALL compact horizontal consolidation platforms (中枢平台) between two trend legs.
+
+    2026-12-12 老板硬要求 (#179): platforms must be NARROW relative to the big move
+    (0.5..2.0 ATR trimmed box, <= 3.0 ATR full envelope, <= 16% / 22% of the 250-bar range,
+    height / mid capped per timeframe), no single bar range > 2.2 ATR or close jump > 1.8 ATR inside,
+    and every time-disjoint qualifying platform is kept (dedup by time overlap only, up to 10).
+    """
     n = len(df)
-    min_w, max_w = (6, 18) if timeframe == "1w" else (8, 35)
+    if timeframe == "1M":
+        min_w, max_w = (5, 18)
+    elif timeframe == "1w":
+        min_w, max_w = (6, 28)
+    else:
+        min_w, max_w = (8, 60)
+    max_height_pct = ZONE_MAX_HEIGHT_PCT.get(timeframe, 0.08)
     if n < min_w + 3:
         return []
 
@@ -76,38 +92,59 @@ def detect_consolidation_zones(
     full_250_range = float(np.max(highs) - np.min(lows))
     if full_250_range <= 1e-8:
         return []
-    max_height_full = 0.30 * full_250_range
+    max_height_full = 0.16 * full_250_range
+    max_span_full = 0.22 * full_250_range
 
     candidates: list[dict] = []
 
-    for w in range(min_w, min(max_w, n - 3) + 1):
+    widths = [w for w in range(min_w, min(max_w, n - 3) + 1) if w <= 24 or (w - 24) % 2 == 0]
+    for w in widths:
         x_centered = np.arange(w, dtype=np.float64) - 0.5 * (w - 1)
         denom = w * (w * w - 1) / 12.0
         if denom <= 0:
             continue
 
-        for start in range(3, n - w + 1):
-            end = start + w - 1
-            win_atr = max(float(np.mean(atr_arr[start : end + 1])), 1e-6)
+        last_start = n - w
+        if last_start < 3:
+            continue
+        # Vectorized pre-filter over every start in [3, n - w] (identical math to the scalar checks)
+        H = sliding_window_view(highs, w)[3 : last_start + 1]
+        Lw = sliding_window_view(lows, w)[3 : last_start + 1]
+        C = sliding_window_view(closes, w)[3 : last_start + 1]
+        A_mean = np.maximum(np.mean(sliding_window_view(atr_arr, w)[3 : last_start + 1], axis=1), 1e-6)
+        ZL = np.quantile(Lw, 0.10, axis=1)
+        ZH = np.quantile(H, 0.90, axis=1)
+        HT = ZH - ZL
+        FS = np.max(H, axis=1) - np.min(Lw, axis=1)
+        MID = 0.5 * (ZH + ZL)
+        INS = np.mean((C >= ZL[:, None]) & (C <= ZH[:, None]), axis=1)
+        DRIFT = np.abs((C @ x_centered) / denom * (w - 1))
+        pre = (
+            (HT >= 0.5 * A_mean)
+            & (HT <= 2.0 * A_mean)
+            & (HT <= max_height_full)
+            & (FS <= 3.0 * A_mean)
+            & (FS <= max_span_full)
+            & (MID > 0)
+            & (HT <= max_height_pct * np.maximum(MID, 1e-12))
+            # No big candles / jumps inside a platform
+            & ~np.any((H - Lw) > 2.2 * A_mean[:, None], axis=1)
+            & ~np.any(np.abs(np.diff(C, axis=1)) > 1.8 * A_mean[:, None], axis=1)
+            & (INS >= 0.82)
+            & (DRIFT <= 0.40 * HT)
+        )
 
+        for k in np.flatnonzero(pre):
+            start = 3 + int(k)
+            end = start + w - 1
+            win_atr = float(A_mean[k])
             win_h = highs[start : end + 1]
             win_l = lows[start : end + 1]
-            win_c = closes[start : end + 1]
-
-            z_low = float(np.quantile(win_l, 0.10))
-            z_high = float(np.quantile(win_h, 0.90))
+            z_low = float(ZL[k])
+            z_high = float(ZH[k])
             height = z_high - z_low
-            if height < 0.6 * win_atr or height > 2.8 * win_atr or height > max_height_full:
-                continue
-
-            inside_close = float(np.mean((win_c >= z_low) & (win_c <= z_high)))
-            if inside_close < 0.80:
-                continue
-
-            slope = float(np.dot(x_centered, win_c - float(np.mean(win_c)))) / denom
-            net_drift = abs(slope * (w - 1))
-            if net_drift > 0.45 * height:
-                continue
+            inside_close = float(INS[k])
+            net_drift = float(DRIFT[k])
 
             rev_thr = max(0.32 * height, 0.25 * win_atr)
             reversals = _count_internal_reversals(win_h, win_l, rev_thr)
@@ -177,27 +214,23 @@ def detect_consolidation_zones(
     if not candidates:
         return []
 
-    # Sort by score descending and merge/deduplicate overlapping zones
+    # Sort by score descending; deduplicate by TIME overlap only (same price band at different times is kept)
     candidates.sort(key=lambda c: c["score"], reverse=True)
     selected: list[dict] = []
     for cand in candidates:
         overlaps = False
+        w_c = cand["end_idx"] - cand["start_idx"] + 1
         for sel in selected:
-            # Check both time and price overlap
             t_inter = max(0, min(cand["end_idx"], sel["end_idx"]) - max(cand["start_idx"], sel["start_idx"]) + 1)
-            t_union = max(cand["end_idx"], sel["end_idx"]) - min(cand["start_idx"], sel["start_idx"]) + 1
-            p_inter = max(0.0, min(cand["price_high"], sel["price_high"]) - max(cand["price_low"], sel["price_low"]))
-            p_union = max(cand["price_high"], sel["price_high"]) - min(cand["price_low"], sel["price_low"])
-            if p_union > 0 and (p_inter / p_union) > 0.35:
-                overlaps = True
-                break
-            if p_union > 0 and t_inter > 0 and (p_inter / p_union) > 0.15 and (t_inter / max(1, t_union)) > 0.25:
+            w_s = sel["end_idx"] - sel["start_idx"] + 1
+            if t_inter / max(1, min(w_c, w_s)) > 0.20:
                 overlaps = True
                 break
         if not overlaps:
             selected.append(cand)
             if len(selected) >= max_zones:
                 break
+    selected.sort(key=lambda c: c["start_idx"])
 
     zones: list[dict] = []
     for idx, z in enumerate(selected):

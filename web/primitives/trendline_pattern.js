@@ -45,7 +45,7 @@
     if (!pt) return null;
     if (
       currentTf === '1h' &&
-      (sourceTf === '1d' || sourceTf === '1w' || typeof pt.exact_1d_time === 'string' || typeof pt.time === 'string')
+      (sourceTf === '1d' || sourceTf === '1w' || sourceTf === '1M' || typeof pt.exact_1d_time === 'string' || typeof pt.time === 'string')
     ) {
       const dateTarget =
         pt.exact_1d_time !== undefined && pt.exact_1d_time !== null
@@ -64,7 +64,7 @@
         };
       }
     }
-    if (currentTf !== '1w') {
+    if (currentTf !== '1M' && (currentTf !== '1w' || sourceTf === '1M')) {
       if (pt.exact_1d_time !== undefined && pt.exact_1d_time !== null) {
         const x = reg.resolveTimeToX(timeScale, pt.exact_1d_time, bars, chartWidth);
         if (x !== null) {
@@ -105,7 +105,7 @@
 
   function resolveVertexTs(reg, pt, currentTf) {
     if (!pt) return null;
-    if (currentTf !== '1w') {
+    if (currentTf !== '1w' && currentTf !== '1M') {
       if (pt.exact_1d_ts !== undefined && pt.exact_1d_ts !== null) return pt.exact_1d_ts;
       if (pt.exact_1d_time !== undefined && pt.exact_1d_time !== null) {
         const parsed = reg.parseTimeToTs(pt.exact_1d_time);
@@ -113,6 +113,12 @@
       }
     }
     return pt.ts || reg.parseTimeToTs(pt.time);
+  }
+
+  function extractPatternKey(id, explicitPatternId) {
+    if (explicitPatternId) return explicitPatternId;
+    const m = /^(.+)_pat_(?:tb|neck|mm|origin|upper|lower)_(\d+)$/.exec(String(id || ''));
+    return m ? `${m[1]}_pattern_${m[2]}` : null;
   }
 
   class TrendlinePatternRenderer {
@@ -184,7 +190,7 @@
                 ctx.save();
                 ctx.globalAlpha = 1.0;
                 ctx.strokeStyle = seg.isSelected ? '#ffd54f' : '#f8fafc';
-                ctx.lineWidth = (zz.lineWidth + 1.4) * vRatio;
+                ctx.lineWidth = (zz.lineWidth + 0.8) * vRatio;
                 ctx.setLineDash([]);
                 ctx.beginPath();
                 ctx.moveTo(seg.p1.x * hRatio, seg.p1.y * vRatio);
@@ -196,7 +202,7 @@
           }
 
           for (const pt of zz.pts) {
-            ctx.fillStyle = pt.type === 'high' ? '#ef5350' : '#26a69a';
+            ctx.fillStyle = pt.type === 'high' ? '#fde047' : '#7dd3fc';
             ctx.beginPath();
             ctx.arc(pt.x * hRatio, pt.y * vRatio, zz.dotRadius * vRatio, 0, Math.PI * 2);
             ctx.fill();
@@ -221,7 +227,7 @@
           ctx.save();
           ctx.globalAlpha = lf.isFocused ? 1.0 : 0.88;
           ctx.strokeStyle = lf.color;
-          ctx.lineWidth = (lf.isFocused ? 2.6 : 1.5) * vRatio;
+          ctx.lineWidth = (lf.isFocused ? 1.7 : 1.0) * vRatio;
           ctx.setLineDash([6 * hRatio, 4 * hRatio]);
           ctx.beginPath();
           ctx.moveTo(startXLog * hRatio, yPx);
@@ -235,8 +241,8 @@
         for (const fl of data.fibLegs) {
           ctx.save();
           ctx.globalAlpha = fl.alpha;
-          ctx.strokeStyle = 'rgba(255, 213, 79, 0.65)';
-          ctx.lineWidth = (fl.tf === '1w' ? 2.0 : 1.2) * vRatio;
+          ctx.strokeStyle = 'rgba(251, 191, 36, 0.65)';
+          ctx.lineWidth = (fl.tf === '1w' ? 1.45 : 1.0) * vRatio;
           ctx.setLineDash([5 * hRatio, 4 * hRatio]);
           ctx.beginPath();
           ctx.moveTo(fl.x1 * hRatio, fl.y1 * vRatio);
@@ -244,10 +250,10 @@
           ctx.stroke();
           ctx.setLineDash([]);
 
-          ctx.fillStyle = '#ffd54f';
+          ctx.fillStyle = '#fbbf24';
           for (const pt of [{ x: fl.x1, y: fl.y1 }, { x: fl.x2, y: fl.y2 }]) {
             ctx.beginPath();
-            ctx.arc(pt.x * hRatio, pt.y * vRatio, 3.0 * vRatio, 0, Math.PI * 2);
+            ctx.arc(pt.x * hRatio, pt.y * vRatio, 2.2 * vRatio, 0, Math.PI * 2);
             ctx.fill();
           }
           ctx.restore();
@@ -256,13 +262,27 @@
         // 3. Classic Patterns polyline (active latest pattern highlighted directly on top of ZigZag, zero text)
         for (const pat of data.patterns) {
           if (pat.pts.length < 2) continue;
+          if (pat.id) {
+            hitEntries.push({
+              kind: 'polyline',
+              pts: pat.pts,
+              level: {
+                id: pat.id,
+                pattern_id: pat.id,
+                timeframe: pat.tf,
+                type: 'pattern_structure',
+                label: pat.label,
+                price_ref: pat.top_bottom_price,
+              },
+            });
+          }
           ctx.save();
           ctx.globalAlpha = pat.alpha;
           const isBear = pat.bias === 'bearish';
-          const patColor = isBear ? '#ff5252' : '#00e5ff';
+          const patColor = isBear ? '#e879f9' : '#7dd3fc';
           const isWeeklyOverlay = pat.tf === '1w' && pat.currentTf !== '1w';
           ctx.strokeStyle = patColor;
-          ctx.lineWidth = (isWeeklyOverlay ? 3.4 : 2.8) * vRatio;
+          ctx.lineWidth = (pat.isFocused ? (isWeeklyOverlay ? 2.4 : 2.0) : (isWeeklyOverlay ? 1.8 : 1.35)) * vRatio;
           ctx.setLineDash([]);
           ctx.beginPath();
           pat.pts.forEach((p, idx) => {
@@ -272,12 +292,138 @@
           ctx.stroke();
 
           ctx.fillStyle = patColor;
-          const dotR = (isWeeklyOverlay ? 4.8 : 4.0) * vRatio;
+          const dotR = (pat.isFocused ? 3.2 : 2.2) * vRatio;
           for (const p of pat.pts) {
             ctx.beginPath();
             ctx.arc(p.x * hRatio, p.y * vRatio, dotR, 0, Math.PI * 2);
             ctx.fill();
           }
+          ctx.restore();
+        }
+
+        // 3b. Triangles / Wedges / Channels dual-boundary structures (hairline + faint fill + touch circles)
+        for (const gp of data.geoPatterns || []) {
+          const hasUpper = gp.upperPts && gp.upperPts.length >= 2;
+          const hasLower = gp.lowerPts && gp.lowerPts.length >= 2;
+          if (!hasUpper && !hasLower) continue;
+
+          const levelMeta = {
+            id: gp.id,
+            pattern_id: gp.id,
+            timeframe: gp.tf,
+            type: gp.pattern_type || gp.geometry_kind,
+            label: gp.displayLabel,
+            status: gp.status,
+            bias: gp.bias,
+            price_ref: gp.price_ref,
+          };
+          if (gp.id) {
+            if (hasUpper) hitEntries.push({ kind: 'polyline', pts: gp.upperPts, level: levelMeta });
+            if (hasLower) hitEntries.push({ kind: 'polyline', pts: gp.lowerPts, level: levelMeta });
+          }
+
+          const isBear = gp.bias === 'bearish';
+          const isChannel = gp.geometry_kind === 'channel';
+          const strokeColor = isBear ? '#e879f9' : (isChannel ? '#93c5fd' : '#7dd3fc');
+          const fillRgb = isBear ? '232, 121, 249' : (isChannel ? '147, 197, 253' : '125, 211, 252');
+
+          ctx.save();
+          if (hasUpper && hasLower) {
+            const poly = gp.upperPts.concat(gp.lowerPts.slice().reverse());
+            ctx.fillStyle = `rgba(${fillRgb}, ${gp.isFocused ? 0.12 : 0.04 * gp.alpha})`;
+            ctx.beginPath();
+            poly.forEach((p, idx) => {
+              if (idx === 0) ctx.moveTo(p.x * hRatio, p.y * vRatio);
+              else ctx.lineTo(p.x * hRatio, p.y * vRatio);
+            });
+            ctx.closePath();
+            ctx.fill();
+          }
+
+          ctx.globalAlpha = gp.alpha;
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = (gp.isFocused ? gp.lineWidth + 0.8 : gp.lineWidth) * vRatio;
+          ctx.setLineDash([]);
+
+          for (const boundary of [gp.upperPts, gp.lowerPts]) {
+            if (!boundary || boundary.length < 2) continue;
+            ctx.beginPath();
+            boundary.forEach((p, idx) => {
+              if (idx === 0) ctx.moveTo(p.x * hRatio, p.y * vRatio);
+              else ctx.lineTo(p.x * hRatio, p.y * vRatio);
+            });
+            ctx.stroke();
+
+            for (const p of boundary) {
+              if (p.isProjected || p.x < -8 || p.x > logicalW + 8) continue;
+              ctx.fillStyle = '#131722';
+              ctx.beginPath();
+              ctx.arc(p.x * hRatio, p.y * vRatio, 2.6 * vRatio, 0, Math.PI * 2);
+              ctx.fill();
+
+              ctx.strokeStyle = strokeColor;
+              ctx.lineWidth = (gp.isFocused ? 1.4 : 1.0) * vRatio;
+              ctx.beginPath();
+              ctx.arc(p.x * hRatio, p.y * vRatio, 2.6 * vRatio, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+          }
+          ctx.restore();
+        }
+
+        // 3c. Rounding Top / Bottom parabolic curve structures (hairline + faint fill to neckline)
+        for (const rp of data.roundingPatterns || []) {
+          if (!rp.curvePts || rp.curvePts.length < 2) continue;
+          if (rp.id) {
+            hitEntries.push({
+              kind: 'polyline',
+              pts: rp.curvePts,
+              level: {
+                id: rp.id,
+                pattern_id: rp.id,
+                timeframe: rp.tf,
+                type: rp.pattern_type,
+                label: rp.displayLabel,
+                status: rp.status,
+                bias: rp.bias,
+                price_ref: rp.price_ref,
+              },
+            });
+          }
+
+          const isBear = rp.bias === 'bearish';
+          const strokeColor = isBear ? '#e879f9' : '#7dd3fc';
+          const fillRgb = isBear ? '232, 121, 249' : '125, 211, 252';
+          const neckYLog = rp.neckY !== null && rp.neckY !== undefined ? rp.neckY : rp.curvePts[0].y;
+
+          ctx.save();
+          ctx.fillStyle = `rgba(${fillRgb}, ${rp.isFocused ? 0.12 : 0.04 * rp.alpha})`;
+          ctx.beginPath();
+          rp.curvePts.forEach((p, idx) => {
+            if (idx === 0) ctx.moveTo(p.x * hRatio, p.y * vRatio);
+            else ctx.lineTo(p.x * hRatio, p.y * vRatio);
+          });
+          ctx.lineTo(rp.curvePts[rp.curvePts.length - 1].x * hRatio, neckYLog * vRatio);
+          ctx.lineTo(rp.curvePts[0].x * hRatio, neckYLog * vRatio);
+          ctx.closePath();
+          ctx.fill();
+
+          ctx.globalAlpha = rp.alpha;
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = (rp.isFocused ? rp.lineWidth + 0.8 : rp.lineWidth) * vRatio;
+          ctx.lineJoin = 'round';
+          ctx.lineCap = 'round';
+          ctx.setLineDash([]);
+          ctx.beginPath();
+          ctx.moveTo(rp.curvePts[0].x * hRatio, rp.curvePts[0].y * vRatio);
+          for (let i = 1; i < rp.curvePts.length - 1; i++) {
+            const xc = ((rp.curvePts[i].x + rp.curvePts[i + 1].x) * 0.5) * hRatio;
+            const yc = ((rp.curvePts[i].y + rp.curvePts[i + 1].y) * 0.5) * vRatio;
+            ctx.quadraticCurveTo(rp.curvePts[i].x * hRatio, rp.curvePts[i].y * vRatio, xc, yc);
+          }
+          const lastP = rp.curvePts[rp.curvePts.length - 1];
+          ctx.lineTo(lastP.x * hRatio, lastP.y * vRatio);
+          ctx.stroke();
           ctx.restore();
         }
 
@@ -305,7 +451,7 @@
             const bandW = Math.max(0, width - bandX);
             if (bandW > 0) {
               ctx.save();
-              ctx.globalAlpha = (lv.isFocused ? 0.16 : 0.08) * lv.alpha;
+              ctx.globalAlpha = (lv.isFocused ? 0.13 : 0.05) * lv.alpha;
               ctx.fillStyle = lv.bandColor || lv.strokeColor;
               ctx.fillRect(bandX, bandTop, bandW, bandH);
               ctx.restore();
@@ -315,7 +461,7 @@
           ctx.save();
           ctx.globalAlpha = lv.alpha;
           ctx.strokeStyle = lv.strokeColor;
-          ctx.lineWidth = (lv.isFocused ? Math.max(2.8, lv.lineWidth + 1.2) : lv.lineWidth) * vRatio;
+          ctx.lineWidth = (lv.isFocused ? (lv.focusedLineWidth || (lv.lineWidth + 0.7)) : lv.lineWidth) * vRatio;
           if (!lv.isFocused && lv.dash && lv.dash.length) {
             ctx.setLineDash(lv.dash.map((d) => d * hRatio));
           }
@@ -333,7 +479,7 @@
           ctx.setLineDash([]);
 
           if (lv.touchPts && lv.touchPts.length > 0) {
-            const dotR = (lv.isFocused ? 4.2 : 3.3) * vRatio;
+            const dotR = (lv.touchDotR !== undefined ? lv.touchDotR : 2.8) * vRatio;
             for (const p of lv.touchPts) {
               if (p.x < -8 || p.x > logicalW + 8) continue;
               ctx.fillStyle = '#131722';
@@ -342,7 +488,7 @@
               ctx.fill();
 
               ctx.strokeStyle = lv.strokeColor;
-              ctx.lineWidth = (lv.isFocused ? 1.8 : 1.5) * vRatio;
+              ctx.lineWidth = (lv.isFocused ? 1.4 : 1.0) * vRatio;
               ctx.beginPath();
               ctx.arc(p.x * hRatio, p.y * vRatio, dotR, 0, Math.PI * 2);
               ctx.stroke();
@@ -371,10 +517,10 @@
           ctx.save();
           ctx.globalAlpha = tl.alpha;
           const isUp = tl.direction === 'up';
-          const lineColor = isUp ? '#26c6da' : '#ff7043';
+          const lineColor = isUp ? '#60a5fa' : '#f59e0b';
 
           ctx.strokeStyle = lineColor;
-          ctx.lineWidth = (tl.isFocused ? Math.max(3.0, tl.lineWidth + 1.2) : tl.lineWidth) * vRatio;
+          ctx.lineWidth = (tl.isFocused ? tl.lineWidth + 0.75 : tl.lineWidth) * vRatio;
           ctx.beginPath();
           ctx.moveTo(pFirst.x * hRatio, pFirst.y * vRatio);
           ctx.lineTo(pLast.x * hRatio, pLast.y * vRatio);
@@ -384,13 +530,13 @@
             const p = tl.pts[i];
             ctx.fillStyle = '#131722';
             ctx.beginPath();
-            ctx.arc(p.x * hRatio, p.y * vRatio, 3.6 * vRatio, 0, Math.PI * 2);
+            ctx.arc(p.x * hRatio, p.y * vRatio, 2.8 * vRatio, 0, Math.PI * 2);
             ctx.fill();
 
             ctx.strokeStyle = lineColor;
-            ctx.lineWidth = 1.5 * vRatio;
+            ctx.lineWidth = (tl.isFocused ? 1.4 : 1.0) * vRatio;
             ctx.beginPath();
-            ctx.arc(p.x * hRatio, p.y * vRatio, 3.6 * vRatio, 0, Math.PI * 2);
+            ctx.arc(p.x * hRatio, p.y * vRatio, 2.8 * vRatio, 0, Math.PI * 2);
             ctx.stroke();
           }
           ctx.restore();
@@ -401,7 +547,7 @@
           ctx.save();
           ctx.globalAlpha = ma.alpha;
           ctx.strokeStyle = ma.color;
-          ctx.lineWidth = (ma.isFocused ? Math.max(2.8, ma.lineWidth + 1.2) : ma.lineWidth) * vRatio;
+          ctx.lineWidth = (ma.isFocused ? Math.max(1.8, ma.lineWidth + 0.75) : ma.lineWidth) * vRatio;
           ctx.setLineDash([]);
 
           if (ma.pts && ma.pts.length >= 2) {
@@ -534,7 +680,7 @@
       const zigzagsOut = [];
       const selectedLeg = this._opts.selectedLeg || null;
       if (this._opts.showZigzag && Array.isArray(this._zigzags)) {
-        const orderRank = { '1h': 0, '1d': 1, '1w': 2 };
+        const orderRank = { '1h': 0, '1d': 1, '1w': 2, '1M': 3 };
         const sortedSeries = this._zigzags.slice().sort(
           (a, b) => (orderRank[a.tf] || 0) - (orderRank[b.tf] || 0)
         );
@@ -542,7 +688,7 @@
           if (!series || !Array.isArray(series.points)) continue;
           const tf = series.tf || this._currentTf;
           let rawPoints = series.points;
-          if (this._currentTf === '1h' && (tf === '1d' || tf === '1w') && firstBarTs !== null) {
+          if (this._currentTf === '1h' && (tf === '1d' || tf === '1w' || tf === '1M') && firstBarTs !== null) {
             let firstInRangeIdx = -1;
             for (let i = 0; i < rawPoints.length; i++) {
               const pTs = resolveVertexTs(reg, rawPoints[i], this._currentTf);
@@ -575,6 +721,7 @@
             }
           }
           if (pts.length >= 2) {
+            const isMonthly = tf === '1M';
             const isWeekly = tf === '1w';
             const isDaily = tf === '1d';
             const segments = [];
@@ -609,10 +756,10 @@
               tf,
               pts,
               segments,
-              lineWidth: isWeekly ? 2.0 : isDaily ? 1.2 : 1.0,
-              alpha: isWeekly ? 0.28 : isDaily ? 0.22 : 0.18,
-              strokeColor: isWeekly ? '#cbd5e1' : isDaily ? '#94a3b8' : '#64748b',
-              dotRadius: isWeekly ? 2.6 : isDaily ? 2.0 : 1.6,
+              lineWidth: isMonthly ? 1.55 : isWeekly ? 1.25 : isDaily ? 0.85 : 0.70,
+              alpha: isMonthly ? 0.30 : isWeekly ? 0.28 : isDaily ? 0.22 : 0.18,
+              strokeColor: isMonthly ? '#e2e8f0' : isWeekly ? '#cbd5e1' : isDaily ? '#94a3b8' : '#64748b',
+              dotRadius: isMonthly ? 2.3 : isWeekly ? 2.0 : isDaily ? 1.5 : 1.2,
             });
           }
         }
@@ -634,9 +781,9 @@
           else if (xStart2 !== null) startX = xStart2;
 
           const ratios = [
-            { key: '382', ratio: 0.382, label: '0.382', color: 'rgba(255, 213, 79, 0.88)' },
-            { key: '500', ratio: 0.500, label: '0.500', color: 'rgba(255, 183, 77, 0.92)' },
-            { key: '618', ratio: 0.618, label: '0.618', color: 'rgba(255, 138, 101, 0.95)' },
+            { key: '382', ratio: 0.382, label: '0.382', color: 'rgba(253, 224, 71, 0.85)' },
+            { key: '500', ratio: 0.500, label: '0.500', color: 'rgba(251, 191, 36, 0.88)' },
+            { key: '618', ratio: 0.618, label: '0.618', color: 'rgba(245, 158, 11, 0.92)' },
           ];
           for (const r of ratios) {
             const price = isUp ? (hi - r.ratio * diff) : (lo + r.ratio * diff);
@@ -664,8 +811,43 @@
       const hLines = [];
       const trendlines = [];
       const patternsOut = [];
+      const geoPatternsOut = [];
+      const roundingPatternsOut = [];
       const fibLegsOut = [];
       const maLines = [];
+
+      const focusedPatternIds = new Set();
+      if (focusedIds && focusedIds.size > 0) {
+        const patIdSet = new Set(this._patterns.map((p) => p && p.id).filter(Boolean));
+        const lvById = new Map();
+        for (const lv of this._keyLevels) {
+          if (lv && lv.id) lvById.set(lv.id, lv);
+        }
+        for (const fid of focusedIds) {
+          if (patIdSet.has(fid)) {
+            focusedPatternIds.add(fid);
+          }
+          const matchedLv = lvById.get(fid);
+          const patKey = extractPatternKey(fid, matchedLv && matchedLv.pattern_id);
+          if (patKey) focusedPatternIds.add(patKey);
+        }
+      }
+
+      const nearPatternIds = new Set();
+      for (const lv of this._keyLevels) {
+        if (!lv || !lv.is_near_latest) continue;
+        if (
+          lv.type === 'pattern_top_bottom' ||
+          lv.type === 'pattern_neckline' ||
+          lv.type === 'pattern_measured_move' ||
+          lv.type === 'pattern_origin' ||
+          lv.type === 'pattern_upper' ||
+          lv.type === 'pattern_lower'
+        ) {
+          const patKey = extractPatternKey(lv.id, lv.pattern_id);
+          if (patKey) nearPatternIds.add(patKey);
+        }
+      }
 
       for (const lv of this._keyLevels) {
         const tf = lv.timeframe || '1d';
@@ -716,15 +898,21 @@
           continue;
         }
 
-        if (hideFar && !lv.is_near_latest) continue;
+        const alwaysKeepPattern =
+          lv.type === 'pattern_top_bottom' ||
+          lv.type === 'pattern_neckline' ||
+          lv.type === 'pattern_origin' ||
+          lv.type === 'pattern_upper' ||
+          lv.type === 'pattern_lower';
+        if (hideFar && !lv.is_near_latest && !alwaysKeepPattern) continue;
 
         if (lv.type === 'horizontal_sr' && this._opts.showHsr) {
           const y = this._series.priceToCoordinate(lv.price_ref);
           if (y === null) continue;
           const isRes = lv.role === 'resistance';
           const isSup = lv.role === 'support';
-          const color = isRes ? 'rgba(239, 83, 80, 0.90)' : isSup ? 'rgba(38, 166, 154, 0.90)' : 'rgba(66, 165, 245, 0.90)';
-          const bandColor = isRes ? 'rgb(239, 83, 80)' : isSup ? 'rgb(38, 166, 154)' : 'rgb(66, 165, 245)';
+          const color = isRes ? 'rgba(251, 191, 36, 0.88)' : isSup ? 'rgba(96, 165, 250, 0.88)' : 'rgba(192, 132, 252, 0.88)';
+          const bandColor = isRes ? 'rgb(251, 191, 36)' : isSup ? 'rgb(96, 165, 250)' : 'rgb(192, 132, 252)';
 
           const touchPts = [];
           if (Array.isArray(lv.points)) {
@@ -782,6 +970,7 @@
             alpha,
             strokeColor: color,
             lineWidth: baseWidth,
+            focusedLineWidth: Math.max(1.8, baseWidth + 0.75),
             dash: [],
           });
         } else if (lv.type === 'trendline' && this._opts.showTrendlines && Array.isArray(lv.points) && lv.points.length >= 2) {
@@ -854,16 +1043,110 @@
           }
           const isNeck = lv.type === 'pattern_neckline';
           const isMM = lv.type === 'pattern_measured_move';
+          const isTB = lv.type === 'pattern_top_bottom';
+          const patKey = extractPatternKey(lv.id, lv.pattern_id);
+          const isPatFocused = isFocused || Boolean(patKey && focusedPatternIds.has(patKey));
+          const isNear = Boolean(lv.is_near_latest);
+          const patAlpha = isPatFocused ? 1.0 : (isNear ? 0.92 : (isMM ? 0.30 : 0.44));
+
+          let xStart = 0;
+          const startTarget =
+            lv.start_ts !== undefined && lv.start_ts !== null
+              ? lv.start_ts
+              : lv.start_time !== undefined && lv.start_time !== null
+                ? lv.start_time
+                : null;
+          if (startTarget !== null) {
+            const sx = reg.resolveTimeToX(timeScale, startTarget, this._bars, chartWidth);
+            if (sx !== null) xStart = sx;
+          }
+
           hLines.push({
             level: lv,
             y,
-            isFocused,
-            alpha,
+            xStart,
+            isFocused: isPatFocused,
+            alpha: patAlpha,
             pts: pts && pts.length >= 2 ? pts : null,
-            strokeColor: isNeck ? 'rgba(255, 167, 38, 0.95)' : isMM ? 'rgba(171, 71, 188, 0.90)' : 'rgba(144, 164, 174, 0.72)',
-            lineWidth: isNeck ? Math.max(1.8, baseWidth) : baseWidth,
+            strokeColor: isTB ? (lv.bias === 'bearish' ? '#e879f9' : '#7dd3fc') : isNeck ? '#fbbf24' : '#c084fc',
+            lineWidth: baseWidth,
+            focusedLineWidth: baseWidth + 0.7,
             dash: [],
           });
+        } else if (this._opts.showPatterns && lv.type === 'pattern_origin') {
+          const y = this._series.priceToCoordinate(lv.price_ref);
+          if (y === null) continue;
+          const patKey = extractPatternKey(lv.id, lv.pattern_id);
+          const isPatFocused = isFocused || Boolean(patKey && focusedPatternIds.has(patKey));
+          const isNear = Boolean(lv.is_near_latest);
+          let xStart = 0;
+          const startTarget =
+            lv.start_ts !== undefined && lv.start_ts !== null
+              ? lv.start_ts
+              : lv.start_time !== undefined && lv.start_time !== null
+                ? lv.start_time
+                : null;
+          if (startTarget !== null) {
+            const sx = reg.resolveTimeToX(timeScale, startTarget, this._bars, chartWidth);
+            if (sx !== null) xStart = sx;
+          }
+          hLines.push({
+            level: lv,
+            y,
+            xStart,
+            isFocused: isPatFocused,
+            alpha: isPatFocused ? 1.0 : (isNear ? 0.85 : 0.42),
+            strokeColor: isPatFocused || isNear ? '#fde047' : '#94a3b8',
+            lineWidth: Math.min(0.95, baseWidth),
+            focusedLineWidth: Math.min(1.6, baseWidth + 0.65),
+            dash: [4, 3],
+          });
+        } else if (
+          this._opts.showPatterns &&
+          (lv.type === 'pattern_upper' || lv.type === 'pattern_lower') &&
+          Array.isArray(lv.points) &&
+          lv.points.length >= 2
+        ) {
+          const isUpper = lv.type === 'pattern_upper';
+          const pts = [];
+          const touchPts = [];
+          for (const pt of lv.points) {
+            const x = resolveVertexX(
+              reg,
+              timeScale,
+              pt,
+              this._bars,
+              chartWidth,
+              this._currentTf,
+              lv.timeframe,
+              isUpper ? 'high' : 'low'
+            );
+            const py = this._series.priceToCoordinate(pt.price);
+            if (x !== null && py !== null) {
+              pts.push({ x, y: py });
+              if (!pt.is_projected) touchPts.push({ x, y: py });
+            }
+          }
+          if (pts.length >= 2) {
+            const patKey = extractPatternKey(lv.id, lv.pattern_id);
+            const isPatFocused = isFocused || Boolean(patKey && focusedPatternIds.has(patKey));
+            const isNear = Boolean(lv.is_near_latest);
+            const isChannelLv =
+              String(lv.pattern_type || '').includes('channel') || String(lv.label || '').includes('通道');
+            hLines.push({
+              level: lv,
+              y: pts[0].y,
+              isFocused: isPatFocused,
+              alpha: isPatFocused ? 1.0 : (isNear ? 0.92 : 0.44),
+              pts,
+              touchPts,
+              touchDotR: 2.6,
+              strokeColor: lv.bias === 'bearish' ? '#e879f9' : (isChannelLv ? '#93c5fd' : '#7dd3fc'),
+              lineWidth: baseWidth,
+              focusedLineWidth: baseWidth + 0.8,
+              dash: [],
+            });
+          }
         } else if (
           this._opts.showFib &&
           (lv.type === 'fib_382' || lv.type === 'fib_500' || lv.type === 'fib_618')
@@ -871,30 +1154,108 @@
           const y = this._series.priceToCoordinate(lv.price_ref);
           if (y === null) continue;
           const colorMap = {
-            fib_382: 'rgba(255, 213, 79, 0.80)',
-            fib_500: 'rgba(255, 183, 77, 0.85)',
-            fib_618: 'rgba(255, 138, 101, 0.90)',
+            fib_382: 'rgba(253, 224, 71, 0.80)',
+            fib_500: 'rgba(251, 191, 36, 0.85)',
+            fib_618: 'rgba(245, 158, 11, 0.90)',
           };
           hLines.push({
             level: lv,
             y,
             isFocused,
             alpha,
-            strokeColor: colorMap[lv.type] || 'rgba(255, 213, 79, 0.8)',
-            lineWidth: baseWidth,
+            strokeColor: colorMap[lv.type] || 'rgba(251, 191, 36, 0.85)',
+            lineWidth: 1.0,
+            focusedLineWidth: 1.7,
             dash: [5, 4],
           });
         }
       }
 
-      // 2. Classic pattern polylines (latest 1 active pattern per timeframe)
-      if (this._opts.showPatterns && !hideFar) {
-        const latestByTf = new Map();
+      // 2. Classic & geometric pattern structures (up to 2 per timeframe: ongoing + previous)
+      if (this._opts.showPatterns) {
         for (const pat of this._patterns) {
-          if (!pat || !Array.isArray(pat.points) || pat.points.length < 2) continue;
-          latestByTf.set(pat.timeframe || '1d', pat);
-        }
-        for (const pat of latestByTf.values()) {
+          if (!pat) continue;
+          const tf = pat.timeframe || '1d';
+          const isPatFocused = Boolean(pat.id && focusedPatternIds.has(pat.id));
+          const isAnyPatLineNear = Boolean(pat.is_near_latest || (pat.id && nearPatternIds.has(pat.id)));
+          const patAlpha = isPatFocused ? 1.0 : (isAnyPatLineNear ? 0.85 : 0.38);
+
+          if (
+            pat.geometry_kind === 'triangle' ||
+            pat.geometry_kind === 'wedge' ||
+            pat.geometry_kind === 'channel'
+          ) {
+            const resolveBoundary = (rawPts, kind) => {
+              const out = [];
+              if (!Array.isArray(rawPts)) return out;
+              for (const pt of rawPts) {
+                const x = resolveVertexX(reg, timeScale, pt, this._bars, chartWidth, this._currentTf, tf, kind);
+                const y = this._series.priceToCoordinate(pt.price);
+                if (x !== null && y !== null) {
+                  out.push({ x, y, isProjected: Boolean(pt.is_projected) });
+                }
+              }
+              return out;
+            };
+            const upperPts = resolveBoundary(pat.upper_points, 'high');
+            const lowerPts = resolveBoundary(pat.lower_points, 'low');
+            if (upperPts.length >= 2 || lowerPts.length >= 2) {
+              const statusTag = pat.status === 'ongoing' ? '正在发生' : pat.status === 'previous' ? '上一个结构' : '';
+              const baseLabel = reg.normalizePatternLabel(pat.label || pat.pattern_type || '');
+              const displayLabel = baseLabel ? (statusTag ? `${baseLabel} · ${statusTag}` : baseLabel) : statusTag;
+              geoPatternsOut.push({
+                id: pat.id || null,
+                pattern_type: pat.pattern_type || pat.geometry_kind,
+                geometry_kind: pat.geometry_kind,
+                displayLabel,
+                status: pat.status || '',
+                tf,
+                bias: pat.bias || 'bullish',
+                price_ref: pat.price_ref !== undefined ? pat.price_ref : pat.top_bottom_price,
+                lineWidth: reg.tfLineWidth(tf),
+                isFocused: isPatFocused,
+                alpha: patAlpha,
+                upperPts,
+                lowerPts,
+              });
+            }
+            continue;
+          }
+
+          if (pat.geometry_kind === 'rounding') {
+            const curvePts = [];
+            if (Array.isArray(pat.curve_points)) {
+              for (const pt of pat.curve_points) {
+                const x = resolveVertexX(reg, timeScale, pt, this._bars, chartWidth, this._currentTf, tf, pt.type || null);
+                const y = this._series.priceToCoordinate(pt.price);
+                if (x !== null && y !== null) curvePts.push({ x, y });
+              }
+            }
+            if (curvePts.length >= 2) {
+              const neckPrice = pat.neckline_price !== undefined && pat.neckline_price !== null ? Number(pat.neckline_price) : NaN;
+              const neckY = Number.isFinite(neckPrice) ? this._series.priceToCoordinate(neckPrice) : null;
+              const statusTag = pat.status === 'ongoing' ? '正在发生' : pat.status === 'previous' ? '上一个结构' : '';
+              const baseLabel = reg.normalizePatternLabel(pat.label || pat.pattern_type || '');
+              const displayLabel = baseLabel ? (statusTag ? `${baseLabel} · ${statusTag}` : baseLabel) : statusTag;
+              roundingPatternsOut.push({
+                id: pat.id || null,
+                pattern_type: pat.pattern_type || 'rounding_top',
+                displayLabel,
+                status: pat.status || '',
+                tf,
+                bias: pat.bias || (pat.pattern_type === 'rounding_bottom' ? 'bullish' : 'bearish'),
+                price_ref: pat.top_bottom_price !== undefined ? pat.top_bottom_price : pat.price_ref,
+                lineWidth: reg.tfLineWidth(tf),
+                isFocused: isPatFocused,
+                alpha: patAlpha,
+                curvePts,
+                neckY,
+              });
+            }
+            continue;
+          }
+
+          if (!Array.isArray(pat.points) || pat.points.length < 2) continue;
           const pts = [];
           for (const pt of pat.points) {
             const x = resolveVertexX(
@@ -904,7 +1265,7 @@
               this._bars,
               chartWidth,
               this._currentTf,
-              pat.timeframe,
+              tf,
               pt.type || pt.kind || (pat.bias === 'bearish' ? 'high' : 'low')
             );
             const y = this._series.priceToCoordinate(pt.price);
@@ -912,9 +1273,13 @@
           }
           if (pts.length >= 2) {
             patternsOut.push({
-              tf: pat.timeframe || '1d',
+              id: pat.id || null,
+              label: pat.label || '',
+              top_bottom_price: pat.top_bottom_price !== undefined ? pat.top_bottom_price : pat.price_ref,
+              tf,
               currentTf: this._currentTf,
-              alpha: focusedIds && focusedIds.size > 0 ? 0.35 : 1.0,
+              isFocused: isPatFocused,
+              alpha: patAlpha,
               bias: pat.bias || 'bearish',
               pts,
             });
@@ -952,6 +1317,8 @@
         hLines,
         trendlines,
         patterns: patternsOut,
+        geoPatterns: geoPatternsOut,
+        roundingPatterns: roundingPatternsOut,
         fibLegs: fibLegsOut,
         maLines,
       };

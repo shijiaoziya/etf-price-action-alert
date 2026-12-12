@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+import math
+
 import numpy as np
 import pandas as pd
 
 from src.price_action.swings import SwingPoint, extract_recent_k_swings, format_bar_time, to_unix_ts
 from src.price_action.volume_profile import compute_leg_vp_poc
+
+# 2026-12-12: every reversal pattern (M/W, triple, H&S) must be >= 2.0 * ATR tall to be drawn.
+CLASSIC_MIN_HEIGHT_ATR = 2.0
 
 
 def detect_horizontal_sr(
@@ -245,7 +250,7 @@ def detect_horizontal_sr(
             )
 
     # --- C. Recent prior high & low (last 60 bars, or 30 for 1w) ---
-    recent_bars = 30 if timeframe == "1w" else 60
+    recent_bars = 30 if timeframe == "1w" else (24 if timeframe == "1M" else 60)
     min_idx = max(0, n - recent_bars)
     recent_high_swings = [p for p in all_swings if p.kind == "high" and p.index >= min_idx]
     recent_low_swings = [p for p in all_swings if p.kind == "low" and p.index >= min_idx]
@@ -487,6 +492,584 @@ def detect_trendlines(
     return out
 
 
+def _fit_line_ols(pts: list[SwingPoint]) -> tuple[float, float]:
+    """Fit y = a * t + b via OLS on SwingPoint indices and prices."""
+    x = np.asarray([p.index for p in pts], dtype=np.float64)
+    y = np.asarray([p.price for p in pts], dtype=np.float64)
+    if len(x) < 2:
+        return 0.0, float(y[0]) if len(y) else 0.0
+    x_mean = float(np.mean(x))
+    y_mean = float(np.mean(y))
+    dx = x - x_mean
+    ss_xx = float(np.sum(dx * dx))
+    if ss_xx <= 1e-12:
+        return 0.0, y_mean
+    a = float(np.sum(dx * (y - y_mean)) / ss_xx)
+    b = y_mean - a * x_mean
+    return a, b
+
+
+# 2026-12-12 strict audit (claude-pa-architect): the previous version produced 1043 structures over
+# 579 (symbol, tf) groups (falling_wedge=204, symmetrical_triangle=133) because any 2 highs + 2 lows
+# trivially "fit" two OLS lines. New hard gates (all must pass):
+#   * >= 5 alternating ZigZag touches (one side >= 3), same-side touches >= max(3, span//8) bars apart;
+#   * 3-point sides must fit their line within 0.35 * ATR (no "wide chop" boundaries);
+#   * zero closes outside the boundaries inside the formation, <= 1 wick poking > 0.6 * ATR per side;
+#   * slope classes by total drift over the span (flat <= 0.45 ATR and <= 0.015 ATR/bar, sloped >= 1.5 ATR,
+#     anything in between is ambiguous and rejected);
+#   * converging patterns: end width <= 0.60 * start width and apex within [end, end + 1.5 * span];
+#   * channels: slope ratio 0.80..1.25 and width ratio 0.85..1.18, width >= 2 ATR;
+#   * "有始": an entry swing into the first touch >= 0.8 * start width;
+#   * "有终": boundaries stop at the first decisive close-out (>= 0.3 * ATR) or at the apex.
+TWC_MIN_SPAN = {"1M": 8, "1w": 10}
+TWC_FIT_TOL_ATR = 0.35
+TWC_FLAT_DRIFT_ATR = 0.45
+TWC_FLAT_SLOPE_ATR = 0.015
+TWC_SLOPED_DRIFT_ATR = 1.5
+
+
+def detect_triangles_wedges_channels(
+    df: pd.DataFrame,
+    atr: pd.Series,
+    pivots: list[SwingPoint],
+    timeframe: str,
+) -> list[dict]:
+    """Detect strictly validated triangles, wedges, and parallel channels (same-timeframe candidates)."""
+    n = len(df)
+    if n < 20 or len(pivots) < 4:
+        return []
+
+    highs = df["high"].to_numpy(dtype=np.float64)
+    lows = df["low"].to_numpy(dtype=np.float64)
+    closes = df["close"].to_numpy(dtype=np.float64)
+    atr_arr = atr.to_numpy(dtype=np.float64)
+    times = [format_bar_time(ts, timeframe) for ts in df["timestamp"]]
+    ts_arr = [to_unix_ts(ts) for ts in df["timestamp"]]
+    last_idx = n - 1
+    recency_limit = max(0, n - 90)
+    min_span = TWC_MIN_SPAN.get(timeframe, 15)
+    max_span = 120
+
+    windows: list[tuple[list[SwingPoint], bool, SwingPoint | None]] = []
+    # Confirmed ZigZag windows (5 to 8 pivots) with the preceding pivot as entry anchor
+    for i in range(max(1, len(pivots) - 10), len(pivots) - 4):
+        for j in range(i + 5, min(len(pivots), i + 8) + 1):
+            win = pivots[i:j]
+            span = win[-1].index - win[0].index
+            if min_span <= span <= max_span and win[-1].index >= recency_limit:
+                windows.append((list(win), False, pivots[i - 1]))
+
+    # Live forming boundary touch in the last 1~6 bars
+    if len(pivots) >= 5 and pivots[-1].index < last_idx:
+        last_piv = pivots[-1]
+        next_kind = "low" if last_piv.kind == "high" else "high"
+        if next_kind == "high":
+            idx_live = last_piv.index + 1 + int(np.argmax(highs[last_piv.index + 1 :]))
+            price_live = float(highs[idx_live])
+        else:
+            idx_live = last_piv.index + 1 + int(np.argmin(lows[last_piv.index + 1 :]))
+            price_live = float(lows[idx_live])
+        if idx_live >= n - 6 and idx_live - last_piv.index >= 3:
+            live_pt = SwingPoint(
+                index=idx_live,
+                time=times[idx_live],
+                ts=ts_arr[idx_live],
+                price=price_live,
+                kind=next_kind,
+                prominence_atr=1.0,
+            )
+            for i in range(max(1, len(pivots) - 7), len(pivots) - 3):
+                win = list(pivots[i:]) + [live_pt]
+                span = win[-1].index - win[0].index
+                if min_span <= span <= max_span:
+                    windows.append((win, True, pivots[i - 1]))
+
+    candidates: list[dict] = []
+    for win, is_live, entry_pt in windows:
+        u_pts = [p for p in win if p.kind == "high"]
+        d_pts = [p for p in win if p.kind == "low"]
+        if len(u_pts) < 2 or len(d_pts) < 2 or len(win) < 5:
+            continue
+        if max(len(u_pts), len(d_pts)) < 3:
+            continue
+
+        start_idx = win[0].index
+        end_idx = win[-1].index
+        span = end_idx - start_idx
+        local_atr = max(float(np.mean(atr_arr[start_idx : end_idx + 1])), 1e-6)
+
+        # Touch independence: same-side touches must be clearly separated swings
+        min_gap = max(3, span // 8)
+        if any(b.index - a.index < min_gap for a, b in zip(u_pts, u_pts[1:])):
+            continue
+        if any(b.index - a.index < min_gap for a, b in zip(d_pts, d_pts[1:])):
+            continue
+
+        a_u, b_u = _fit_line_ols(u_pts)
+        a_d, b_d = _fit_line_ols(d_pts)
+        fit_tol = TWC_FIT_TOL_ATR * local_atr
+        if any(abs(p.price - (a_u * p.index + b_u)) > fit_tol for p in u_pts):
+            continue
+        if any(abs(p.price - (a_d * p.index + b_d)) > fit_tol for p in d_pts):
+            continue
+
+        u_start = a_u * start_idx + b_u
+        d_start = a_d * start_idx + b_d
+        u_end = a_u * end_idx + b_u
+        d_end = a_d * end_idx + b_d
+        w_start = u_start - d_start
+        w_end = u_end - d_end
+        if w_start < 2.0 * local_atr or w_end <= 0.3 * local_atr:
+            continue
+
+        # Containment: no close outside, at most one wick poking far outside per side
+        t_seg = np.arange(start_idx, end_idx + 1, dtype=np.float64)
+        u_seg = a_u * t_seg + b_u
+        d_seg = a_d * t_seg + b_d
+        c_seg = closes[start_idx : end_idx + 1]
+        if np.any(c_seg > u_seg + 0.25 * local_atr) or np.any(c_seg < d_seg - 0.25 * local_atr):
+            continue
+        if int(np.sum(highs[start_idx : end_idx + 1] > u_seg + 0.6 * local_atr)) > 1:
+            continue
+        if int(np.sum(lows[start_idx : end_idx + 1] < d_seg - 0.6 * local_atr)) > 1:
+            continue
+
+        # "有始": a real entry swing into the first touch
+        if entry_pt is None or abs(win[0].price - entry_pt.price) < 0.8 * w_start:
+            continue
+
+        if is_live and end_idx < last_idx:
+            if win[-1].kind == "high" and np.any(closes[end_idx + 1 :] > u_end + 0.5 * local_atr):
+                continue
+            if win[-1].kind == "low" and np.any(closes[end_idx + 1 :] < d_end - 0.5 * local_atr):
+                continue
+
+        drift_u = a_u * span / local_atr
+        drift_d = a_d * span / local_atr
+        conv = w_end / w_start
+        # 2026-12-12 (#187): "flat" needs BOTH total drift <= 0.45 ATR AND slope <= 0.015 ATR/bar
+        flat_u = abs(drift_u) <= TWC_FLAT_DRIFT_ATR and abs(a_u) / local_atr <= TWC_FLAT_SLOPE_ATR
+        flat_d = abs(drift_d) <= TWC_FLAT_DRIFT_ATR and abs(a_d) / local_atr <= TWC_FLAT_SLOPE_ATR
+
+        pattern_type = ""
+        label = ""
+        bias = ""
+        geometry_kind = ""
+        t_apex: float | None = None
+        apex_ok = False
+        if abs(a_u - a_d) > 1e-12 and conv < 1.0:
+            t_apex = (b_d - b_u) / (a_u - a_d)
+            apex_ok = 0.0 <= (t_apex - end_idx) <= 1.5 * span
+
+        # 1. Parallel channel
+        if (
+            drift_u * drift_d > 0
+            and min(abs(drift_u), abs(drift_d)) >= TWC_SLOPED_DRIFT_ATR
+            and 0.80 <= (a_u / a_d) <= 1.25
+            and 0.85 <= conv <= 1.18
+            and w_end >= 2.0 * local_atr
+        ):
+            geometry_kind = "channel"
+            t_apex = None
+            if drift_u > 0:
+                pattern_type, label, bias = "ascending_channel", "上升通道（看涨延续）", "bullish"
+            else:
+                pattern_type, label, bias = "descending_channel", "下降通道（看跌延续）", "bearish"
+        elif conv <= 0.60 and apex_ok:
+            # 2. Wedges: both boundaries slope the same way and converge
+            if drift_u >= 1.0 and drift_d >= TWC_SLOPED_DRIFT_ATR and a_d >= 1.3 * a_u:
+                geometry_kind = "wedge"
+                pattern_type, label, bias = "rising_wedge", "上升楔形（看跌）", "bearish"
+            elif drift_d <= -1.0 and drift_u <= -TWC_SLOPED_DRIFT_ATR and abs(a_u) >= 1.3 * abs(a_d):
+                geometry_kind = "wedge"
+                pattern_type, label, bias = "falling_wedge", "下降楔形（看涨）", "bullish"
+            # 3. Triangles
+            elif flat_u and drift_d >= TWC_SLOPED_DRIFT_ATR:
+                geometry_kind = "triangle"
+                pattern_type, label, bias = "ascending_triangle", "上升三角（看涨）", "bullish"
+            elif flat_d and drift_u <= -TWC_SLOPED_DRIFT_ATR:
+                geometry_kind = "triangle"
+                pattern_type, label, bias = "descending_triangle", "下降三角（看跌）", "bearish"
+            elif drift_u <= -1.0 and drift_d >= 1.0 and 0.5 <= (abs(a_u) / abs(a_d)) <= 2.0:
+                geometry_kind = "triangle"
+                pattern_type = "symmetrical_triangle"
+                bias = ""
+        if not pattern_type:
+            continue
+
+        # "有终": first decisive close outside the boundaries after the last touch (before the apex)
+        limit_idx = last_idx if t_apex is None else min(last_idx, int(math.floor(t_apex)))
+        break_idx: int | None = None
+        break_dir = ""
+        for k in range(end_idx + 1, limit_idx + 1):
+            u_k = a_u * k + b_u
+            d_k = a_d * k + b_d
+            atr_k = max(float(atr_arr[k]), 1e-6)
+            if closes[k] > u_k + 0.3 * atr_k:
+                break_idx, break_dir = k, "up"
+                break
+            if closes[k] < d_k - 0.3 * atr_k:
+                break_idx, break_dir = k, "down"
+                break
+
+        if pattern_type == "symmetrical_triangle":
+            if break_dir == "up":
+                bias = "bullish"
+            elif break_dir == "down":
+                bias = "bearish"
+            else:
+                pre_idx = max(0, start_idx - 40)
+                bias = "bullish" if closes[start_idx] >= closes[pre_idx] else "bearish"
+            label = "对称三角（看涨）" if bias == "bullish" else "对称三角（看跌）"
+
+        proj_idx = break_idx if break_idx is not None else limit_idx
+        proj_idx = max(proj_idx, end_idx)
+
+        upper_points = [{"time": p.time, "ts": p.ts, "price": round(float(a_u * p.index + b_u), 4)} for p in u_pts]
+        if proj_idx > u_pts[-1].index:
+            upper_points.append(
+                {"time": times[proj_idx], "ts": ts_arr[proj_idx], "price": round(float(a_u * proj_idx + b_u), 4)}
+            )
+        lower_points = [{"time": p.time, "ts": p.ts, "price": round(float(a_d * p.index + b_d), 4)} for p in d_pts]
+        if proj_idx > d_pts[-1].index:
+            lower_points.append(
+                {"time": times[proj_idx], "ts": ts_arr[proj_idx], "price": round(float(a_d * proj_idx + b_d), 4)}
+            )
+
+        # Completed long ago (broken / past apex well before today) -> previous lifecycle hint
+        stale_after = max(5, span // 3)
+        status_hint = ""
+        if break_idx is not None and (last_idx - break_idx) > stale_after:
+            status_hint = "previous"
+        elif t_apex is not None and break_idx is None and (last_idx - limit_idx) > stale_after:
+            status_hint = "previous"
+
+        measured = (u_end + w_start) if bias == "bullish" else max(1e-4, d_end - w_start)
+        cand = {
+            "pattern_type": pattern_type,
+            "geometry_kind": geometry_kind,
+            "label": label,
+            "bias": bias,
+            "start_ts": win[0].ts,
+            "start_idx": start_idx,
+            "end_idx": end_idx,
+            "points": [p.to_dict() for p in win],
+            "upper_points": upper_points,
+            "lower_points": lower_points,
+            "top_bottom_price": round(float(u_end), 4),
+            "neckline_price": round(float(d_end), 4),
+            "measured_move_price": round(float(measured), 4),
+            "touches": len(win),
+            "priority": (1.6 if is_live else 0.8) + 0.1 * min(len(win) - 5, 3),
+        }
+        if break_idx is not None:
+            cand["breakout_direction"] = break_dir
+            cand["breakout_time"] = times[break_idx]
+            cand["breakout_ts"] = ts_arr[break_idx]
+        if status_hint:
+            cand["status_hint"] = status_hint
+        candidates.append(cand)
+
+    return candidates
+
+
+# 2026-12-12: rounding top / bottom (圆弧顶 / 圆弧底) via quadratic fit on normalized u in [0, 1].
+ROUNDING_WINDOWS = {"1M": (12, 60), "1w": (18, 80)}
+ROUNDING_DEFAULT_WINDOW = (25, 120)
+ROUNDING_MIN_R2 = 0.72
+ROUNDING_MAX_RESID_ATR = 2.2
+ROUNDING_VERTEX_RANGE = (0.25, 0.75)
+
+
+def _beats_hinge_fit(y: np.ndarray, u_v: float, ext_rel: int, sse_quad: float, ratio: float) -> bool:
+    """Return True if the quadratic SSE is <= ``ratio`` * the best V-shaped hinge SSE (knots near the vertex)."""
+    L = len(y)
+    x = np.arange(L, dtype=np.float64)
+    centre = int(round(u_v * (L - 1)))
+    knots = {min(L - 3, max(2, centre + d)) for d in range(-3, 4)}
+    knots.add(min(L - 3, max(2, int(ext_rel))))
+    best = math.inf
+    for m in knots:
+        X = np.column_stack([np.ones(L), x, np.maximum(0.0, x - m)])
+        coef, *_ = np.linalg.lstsq(X, y, rcond=None)
+        r = y - X @ coef
+        best = min(best, float(r @ r))
+    return sse_quad <= ratio * best
+
+
+def detect_rounding_top_bottom(
+    df: pd.DataFrame,
+    atr: pd.Series,
+    pivots: list[SwingPoint],
+    timeframe: str,
+    max_candidates: int = 3,
+) -> list[dict]:
+    """Detect rounding tops (圆弧顶) / bottoms (圆弧底) with a vectorized sliding quadratic fit.
+
+    Gates: R^2 >= 0.72, max |residual| <= 2.2 * ATR, vertex u_v in [0.25, 0.75],
+    depth |y(u_v) - rim| >= max(2.2 * ATR, 4% of rim) with rim = left-rim fitted price (neckline),
+    the right wing must already curve back toward the neckline (>= max(25% depth, 1 ATR)),
+    a prior opposite trend must lead into the arc, and no later close may exceed the dome
+    (trough) extreme by 0.5 * ATR.
+    """
+    n = len(df)
+    min_l, max_l = ROUNDING_WINDOWS.get(timeframe, ROUNDING_DEFAULT_WINDOW)
+    if n < min_l + 5:
+        return []
+
+    highs = df["high"].to_numpy(dtype=np.float64)
+    lows = df["low"].to_numpy(dtype=np.float64)
+    closes = df["close"].to_numpy(dtype=np.float64)
+    df_open = df["open"].to_numpy(dtype=np.float64)
+    atr_arr = atr.to_numpy(dtype=np.float64)
+    atr_cum = np.concatenate([[0.0], np.cumsum(atr_arr)])
+    last_idx = n - 1
+    recency_limit = max(0, n - 90)
+    times: list | None = None
+    ts_arr: list | None = None
+
+    raw: list[dict] = []
+    for L in range(min_l, min(max_l, n - 5) + 1):
+        first_end = max(L - 1 + 5, recency_limit)
+        if first_end > last_idx:
+            continue
+        u = np.linspace(0.0, 1.0, L)
+        V = np.column_stack([u * u, u, np.ones(L)])
+        P = np.linalg.pinv(V)
+        ends = np.arange(first_end, n)
+        starts = ends - L + 1
+        Y = np.lib.stride_tricks.sliding_window_view(closes, L)[starts]
+        coef = Y @ P.T
+        resid = Y - coef @ V.T
+        ss_res = np.sum(resid * resid, axis=1)
+        y_mean = np.mean(Y, axis=1, keepdims=True)
+        ss_tot = np.sum((Y - y_mean) ** 2, axis=1)
+        r2 = 1.0 - ss_res / np.maximum(ss_tot, 1e-12)
+        win_atr = np.maximum((atr_cum[ends + 1] - atr_cum[starts]) / L, 1e-6)
+        max_res = np.max(np.abs(resid), axis=1)
+        a = coef[:, 0]
+        b = coef[:, 1]
+        c = coef[:, 2]
+        safe_a = np.where(np.abs(a) > 1e-12, a, np.nan)
+        u_v = -b / (2.0 * safe_a)
+        y_v = c - b * b / (4.0 * safe_a)
+        y0 = c
+        y1 = a + b + c
+        depth = np.abs(y_v - y0)
+        right_ret = np.abs(y_v - y1)
+        mask = (
+            (r2 >= ROUNDING_MIN_R2)
+            & (max_res <= ROUNDING_MAX_RESID_ATR * win_atr)
+            & (u_v >= ROUNDING_VERTEX_RANGE[0])
+            & (u_v <= ROUNDING_VERTEX_RANGE[1])
+            & (depth >= np.maximum(2.2 * win_atr, 0.04 * np.abs(y0)))
+            & (right_ret >= np.maximum(0.25 * depth, 1.0 * win_atr))
+        )
+        for k in np.flatnonzero(mask):
+            s = int(starts[k])
+            e = int(ends[k])
+            atr_w = float(win_atr[k])
+            is_top = bool(a[k] < 0)
+            neck = float(y0[k])
+            d_k = float(depth[k])
+
+            # U-shape (not V): a rounded arc spends a wide stretch near its extreme. Fraction of closes
+            # within 25% of the (deeper rim -> extreme close) range must be >= 0.40 (V ~ 0.25,
+            # parabola ~ 0.50), and the bars nearest the vertex must not spike beyond the fit.
+            seg_c = closes[s : e + 1]
+            yv_k = float(y_v[k])
+            if is_top:
+                ext_c = float(np.max(seg_c))
+                deep = ext_c - min(float(y0[k]), float(y1[k]))
+            else:
+                ext_c = float(np.min(seg_c))
+                deep = max(float(y0[k]), float(y1[k])) - ext_c
+            if deep <= 0:
+                continue
+            near_v = np.abs(seg_c - ext_c) <= 0.25 * deep
+            if float(np.mean(near_v)) < 0.40:
+                continue
+            uu_k = np.linspace(0.0, 1.0, L)
+            core = np.abs(uu_k - float(u_v[k])) <= 0.08
+            if np.any(core):
+                core_res = float(np.mean(resid[k][core]))
+                if (is_top and core_res > 0.6 * atr_w) or ((not is_top) and core_res < -0.6 * atr_w):
+                    continue
+
+            # Prior trend leading into the arc (rising into a top / falling into a bottom)
+            pre_len = max(10, L // 2)
+            pre_s = max(0, s - pre_len)
+            if s - pre_s < 5:
+                continue
+            if is_top:
+                o_idx = pre_s + int(np.argmin(lows[pre_s:s]))
+                if neck - float(lows[o_idx]) < max(1.0 * atr_w, 0.3 * d_k):
+                    continue
+                if float(np.max(highs[pre_s:s])) > float(y_v[k]):
+                    continue
+                ext_idx = s + int(np.argmax(highs[s : e + 1]))
+                ext_price = float(highs[ext_idx])
+                dome_close = float(np.max(closes[s : e + 1]))
+                if e < last_idx and np.any(closes[e + 1 :] > dome_close + 0.5 * atr_w):
+                    continue
+                measured = neck - (ext_price - neck)
+                if measured <= 0:
+                    continue
+            else:
+                o_idx = pre_s + int(np.argmax(highs[pre_s:s]))
+                if float(highs[o_idx]) - neck < max(1.0 * atr_w, 0.3 * d_k):
+                    continue
+                if float(np.min(lows[pre_s:s])) < float(y_v[k]):
+                    continue
+                ext_idx = s + int(np.argmin(lows[s : e + 1]))
+                ext_price = float(lows[ext_idx])
+                trough_close = float(np.min(closes[s : e + 1]))
+                if e < last_idx and np.any(closes[e + 1 :] < trough_close - 0.5 * atr_w):
+                    continue
+                measured = neck + (neck - ext_price)
+            # 2026-12-12 (#187) anti spike-top / surge-wall gates:
+            # (a) no single body or close-to-close jump > 2.2 * ATR inside the arc;
+            fit_k = seg_c - resid[k]
+            if np.any(np.abs(closes[s : e + 1] - df_open[s : e + 1]) > 2.2 * atr_w):
+                continue
+            if np.any(np.abs(np.diff(seg_c)) > 2.2 * atr_w):
+                continue
+            # (b) no quarter-length stretch may move far more than the fitted arc's steepest quarter
+            #     (a perfect symmetric parabola's outer quarter already covers 75% of the depth, so the
+            #     gate is relative to the fit: actual <= 1.2 * fitted + 0.5 * ATR);
+            q_len = max(2, L // 4)
+            act_q = float(np.max(np.abs(seg_c[q_len:] - seg_c[:-q_len])))
+            fit_q = float(np.max(np.abs(fit_k[q_len:] - fit_k[:-q_len])))
+            if act_q > 1.2 * fit_q + 0.5 * atr_w:
+                continue
+            # (c) both halves of the curve must hug the real closes (mean |residual| <= 1.0 * ATR)
+            half = L // 2
+            if float(np.mean(np.abs(resid[k][:half]))) > atr_w or float(np.mean(np.abs(resid[k][half:]))) > atr_w:
+                continue
+            # (d) completed (previous) arcs must have actually broken the neckline by >= 0.2 * ATR;
+            #     an unbroken arc is only kept while it is still forming at the right edge (ongoing).
+            post_c = closes[ext_idx + 1 :]
+            if is_top:
+                neck_broken = bool(np.any(post_c < neck - 0.2 * atr_w))
+            else:
+                neck_broken = bool(np.any(post_c > neck + 0.2 * atr_w))
+            status_hint = ""
+            if not neck_broken:
+                if e < last_idx - 2:
+                    continue
+                status_hint = "ongoing"
+            # Parabola must clearly beat the best V (continuous two-line hinge) fit: SSE_quad <= 0.8 * SSE_hinge
+            if not _beats_hinge_fit(seg_c, float(u_v[k]), ext_idx - s, float(ss_res[k]), 0.8):
+                continue
+            score = float(r2[k]) * min(d_k / atr_w, 10.0) * math.sqrt(L)
+            raw.append(
+                {
+                    "s": s,
+                    "e": e,
+                    "L": L,
+                    "a": float(a[k]),
+                    "b": float(b[k]),
+                    "c": float(c[k]),
+                    "u_v": float(u_v[k]),
+                    "r2": float(r2[k]),
+                    "is_top": is_top,
+                    "status_hint": status_hint,
+                    "neck": neck,
+                    "depth": d_k,
+                    "atr": atr_w,
+                    "o_idx": o_idx,
+                    "ext_idx": ext_idx,
+                    "ext_price": ext_price,
+                    "measured": measured,
+                    "score": score,
+                }
+            )
+
+    if not raw:
+        return []
+
+    # Non-maximum suppression: keep the best-scored, mutually non-overlapping arcs
+    raw.sort(key=lambda r: r["score"], reverse=True)
+    kept: list[dict] = []
+    for r in raw:
+        overlap = False
+        for q in kept:
+            inter = min(r["e"], q["e"]) - max(r["s"], q["s"]) + 1
+            if inter > 0.3 * min(r["L"], q["L"]):
+                overlap = True
+                break
+        if not overlap:
+            kept.append(r)
+        if len(kept) >= max_candidates:
+            break
+
+    times = [format_bar_time(ts, timeframe) for ts in df["timestamp"]]
+    ts_arr = [to_unix_ts(ts) for ts in df["timestamp"]]
+    out: list[dict] = []
+    for r in kept:
+        s, e, L = r["s"], r["e"], r["L"]
+        is_top = r["is_top"]
+        bias = "bearish" if is_top else "bullish"
+        neck = r["neck"]
+        k_pts = int(min(L, max(16, min(24, round(L / 4) + 10))))
+        idxs = sorted({int(round(x)) for x in np.linspace(s, e, k_pts)})
+        curve_points = []
+        for idx in idxs:
+            uu = (idx - s) / max(1, L - 1)
+            curve_points.append(
+                {
+                    "time": times[idx],
+                    "ts": ts_arr[idx],
+                    "price": round(float(r["a"] * uu * uu + r["b"] * uu + r["c"]), 4),
+                }
+            )
+        local_atr = r["atr"]
+        height = abs(r["ext_price"] - neck)
+        o_idx = r["o_idx"]
+        origin_price = float(lows[o_idx]) if is_top else float(highs[o_idx])
+        rim_kind = "low" if is_top else "high"
+        ext_kind = "high" if is_top else "low"
+        p_origin = SwingPoint(o_idx, times[o_idx], ts_arr[o_idx], origin_price, rim_kind, height / local_atr)
+        p_left = SwingPoint(
+            s, times[s], ts_arr[s], float(lows[s] if is_top else highs[s]), rim_kind, r["depth"] / local_atr
+        )
+        p_ext = SwingPoint(
+            r["ext_idx"], times[r["ext_idx"]], ts_arr[r["ext_idx"]], r["ext_price"], ext_kind, r["depth"] / local_atr
+        )
+        p_right = SwingPoint(
+            e, times[e], ts_arr[e], float(lows[e] if is_top else highs[e]), rim_kind, r["depth"] / local_atr
+        )
+        out.append(
+            {
+                "pattern_type": "rounding_top" if is_top else "rounding_bottom",
+                "geometry_kind": "rounding",
+                "label": "圆弧顶（看跌）" if is_top else "圆弧底（看涨）",
+                "bias": bias,
+                "start_ts": p_origin.ts,
+                "start_idx": s,
+                "end_idx": e,
+                "origin_price": round(origin_price, 4),
+                "origin_ts": p_origin.ts,
+                "origin_time": p_origin.time,
+                "points": [p.to_dict() for p in (p_origin, p_left, p_ext, p_right)],
+                "curve_points": curve_points,
+                "neckline_points": [
+                    {"time": times[s], "ts": ts_arr[s], "price": round(neck, 4)},
+                    {"time": times[last_idx], "ts": ts_arr[last_idx], "price": round(neck, 4)},
+                ],
+                "top_bottom_price": round(r["ext_price"], 4),
+                "neckline_price": round(neck, 4),
+                "measured_move_price": round(r["measured"], 4),
+                "fit_r2": round(r["r2"], 4),
+                "vertex_u": round(r["u_v"], 4),
+                "depth_atr": round(r["depth"] / local_atr, 3),
+                "priority": 2.2,
+                **({"status_hint": r["status_hint"]} if r.get("status_hint") else {}),
+            }
+        )
+    return out
+
+
 def detect_classic_patterns(
     df: pd.DataFrame,
     atr: pd.Series,
@@ -494,13 +1077,27 @@ def detect_classic_patterns(
     timeframe: str,
     max_patterns: int = 1,
 ) -> tuple[list[dict], list[dict]]:
-    """Detect M-top, W-bottom, Head & Shoulders Top/Bottom from ZigZag major pivots.
+    """Detect M-top, W-bottom, Triple Top/Bottom, Head & Shoulders Top/Bottom from ZigZag major pivots.
 
+    Also merges strict triangles / wedges / channels and rounding tops / bottoms, then runs the
+    same-timeframe lifecycle selector (<= 2 non-overlapping: at most 1 ongoing + 1 previous).
     Returns ``(key_levels, patterns_geometry)`` with Chinese labels.
+
+    2026-12-12 strict audit: height >= 2.0 * ATR for every reversal pattern, M/W tops (bottoms) must be
+    independent swings >= 6 bars apart (4 on 1w/1M), H&S head must clear both shoulders by
+    max(0.6 * ATR, 15% height) with balanced shoulders (time ratio 0.4..2.5), triple tops/bottoms
+    must be level within max(1.0 * ATR, 2%) and <= 35% of height.
     """
     n = len(df)
-    if n < 15 or len(pivots) < 3:
+    if n < 15:
         return [], []
+    min_height_mult = CLASSIC_MIN_HEIGHT_ATR
+    min_sep = 4 if timeframe in ("1w", "1M") else 6
+
+    def _balanced(i1: int, i3: int, i5: int) -> bool:
+        left = max(1, i3 - i1)
+        right = max(1, i5 - i3)
+        return 0.4 <= right / left <= 2.5 and min(left, right) >= max(3, min_sep // 2)
 
     highs = df["high"].to_numpy(dtype=np.float64)
     lows = df["low"].to_numpy(dtype=np.float64)
@@ -514,35 +1111,99 @@ def detect_classic_patterns(
     last_ts = ts_arr[-1]
     recency_limit = max(0, n - 90)
 
+    def _has_prior_trend_leg(
+        first_pivot_idx: int,
+        extreme_price: float,
+        neck_price: float,
+        height: float,
+        span: int,
+        local_atr: float,
+        bias: str,
+    ) -> tuple[bool, int, float]:
+        look_start = max(0, first_pivot_idx - max(80, 2 * max(1, span)))
+        if first_pivot_idx <= look_start or height <= 0:
+            return False, first_pivot_idx, extreme_price
+        if bias == "bearish":
+            seg_lows = lows[look_start:first_pivot_idx]
+            rel_idx = int(np.argmin(seg_lows))
+            prior_low_idx = look_start + rel_idx
+            prior_low = float(seg_lows[rel_idx])
+            if neck_price - prior_low < 0.95 * height:
+                return False, prior_low_idx, prior_low
+            if first_pivot_idx > prior_low_idx and np.any(
+                highs[prior_low_idx:first_pivot_idx] > extreme_price + 0.8 * local_atr
+            ):
+                return False, prior_low_idx, prior_low
+            return True, prior_low_idx, prior_low
+
+        seg_highs = highs[look_start:first_pivot_idx]
+        rel_idx = int(np.argmax(seg_highs))
+        prior_high_idx = look_start + rel_idx
+        prior_high = float(seg_highs[rel_idx])
+        if prior_high - neck_price < 0.95 * height:
+            return False, prior_high_idx, prior_high
+        if first_pivot_idx > prior_high_idx and np.any(
+            lows[prior_high_idx:first_pivot_idx] < extreme_price - 0.8 * local_atr
+        ):
+            return False, prior_high_idx, prior_high
+        return True, prior_high_idx, prior_high
+
+    def _origin_point(origin_idx: int, origin_price: float, bias: str, height: float, local_atr: float) -> SwingPoint:
+        return SwingPoint(
+            index=origin_idx,
+            time=times[origin_idx],
+            ts=ts_arr[origin_idx],
+            price=round(origin_price, 4),
+            kind="low" if bias == "bearish" else "high",
+            prominence_atr=height / local_atr,
+        )
+
     detected: list[dict] = []
 
-    # 1. Head & Shoulders Top / Bottom (5 consecutive pivots)
+    # 1. Head & Shoulders Top / Bottom & Triple Top / Bottom (5 consecutive pivots)
     for i in range(len(pivots) - 4):
         p1, p2, p3, p4, p5 = pivots[i : i + 5]
         if p5.index < recency_limit:
             continue
         local_atr = max(float(atr_arr[p5.index]), 1e-6)
+        span_5 = p5.index - p1.index
 
         if p1.kind == "high" and p2.kind == "low" and p3.kind == "high" and p4.kind == "low" and p5.kind == "high":
-            if p3.price > max(p1.price, p5.price) + 0.4 * local_atr and abs(p1.price - p5.price) <= 1.3 * local_atr:
+            hs_height = p3.price - 0.5 * (p2.price + p4.price)
+            if (
+                p3.price > max(p1.price, p5.price) + max(0.6 * local_atr, 0.15 * hs_height)
+                and abs(p1.price - p5.price) <= max(1.0 * local_atr, 0.35 * hs_height)
+                and abs(p4.price - p2.price) <= 0.5 * hs_height
+                and _balanced(p1.index, p3.index, p5.index)
+            ):
                 if p5.index < n - 1 and np.any(closes[p5.index + 1 :] > p3.price + 0.5 * local_atr):
                     continue
                 dx = max(1, p4.index - p2.index)
                 slope = (p4.price - p2.price) / dx
                 neck_at_head = p2.price + slope * (p3.index - p2.index)
                 height = p3.price - neck_at_head
-                if height >= 1.5 * local_atr:
+                ok_leg, orig_idx, orig_price = (
+                    _has_prior_trend_leg(p1.index, p3.price, neck_at_head, height, span_5, local_atr, "bearish")
+                    if height >= min_height_mult * local_atr
+                    else (False, p1.index, p3.price)
+                )
+                if ok_leg:
                     neck_proj = p2.price + slope * (last_idx - p2.index)
                     measured = neck_proj - height
                     if neck_proj > 0 and measured > 0:
+                        p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
                         detected.append(
                             {
                                 "pattern_type": "head_shoulders_top",
                                 "label": "头肩顶",
                                 "bias": "bearish",
-                                "start_ts": p1.ts,
+                                "start_ts": p0_orig.ts,
+                                "start_idx": p1.index,
                                 "end_idx": p5.index,
-                                "points": [p.to_dict() for p in (p1, p2, p3, p4, p5)],
+                                "origin_price": round(orig_price, 4),
+                                "origin_ts": p0_orig.ts,
+                                "origin_time": p0_orig.time,
+                                "points": [p.to_dict() for p in (p0_orig, p1, p2, p3, p4, p5)],
                                 "neckline_points": [
                                     {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                     {"time": p4.time, "ts": p4.ts, "price": round(p4.price, 4)},
@@ -554,27 +1215,88 @@ def detect_classic_patterns(
                                 "priority": 2,
                             }
                         )
+            else:
+                max_h = max(p1.price, p3.price, p5.price)
+                min_h = min(p1.price, p3.price, p5.price)
+                tri_height = max_h - min(p2.price, p4.price)
+                if (
+                    max_h - min_h <= max(1.0 * local_atr, 0.02 * max_h)
+                    and max_h - min_h <= 0.35 * tri_height
+                    and _balanced(p1.index, p3.index, p5.index)
+                ):
+                    if p5.index < n - 1 and np.any(closes[p5.index + 1 :] > max_h + 0.5 * local_atr):
+                        continue
+                    top_p = (p1.price + p3.price + p5.price) / 3.0
+                    neck_p = min(p2.price, p4.price)
+                    height = max_h - neck_p
+                    ok_leg, orig_idx, orig_price = (
+                        _has_prior_trend_leg(p1.index, max_h, neck_p, height, span_5, local_atr, "bearish")
+                        if height >= min_height_mult * local_atr
+                        else (False, p1.index, max_h)
+                    )
+                    if ok_leg:
+                        measured = neck_p - height
+                        if measured > 0:
+                            p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
+                            detected.append(
+                                {
+                                    "pattern_type": "triple_top",
+                                    "label": "三重顶",
+                                    "bias": "bearish",
+                                    "start_ts": p0_orig.ts,
+                                    "start_idx": p1.index,
+                                    "end_idx": p5.index,
+                                    "origin_price": round(orig_price, 4),
+                                    "origin_ts": p0_orig.ts,
+                                    "origin_time": p0_orig.time,
+                                    "points": [p.to_dict() for p in (p0_orig, p1, p2, p3, p4, p5)],
+                                    "neckline_points": [
+                                        {"time": p2.time, "ts": p2.ts, "price": round(neck_p, 4)},
+                                        {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
+                                    ],
+                                    "top_bottom_price": round(top_p, 4),
+                                    "neckline_price": round(neck_p, 4),
+                                    "measured_move_price": round(measured, 4),
+                                    "priority": 2.5,
+                                }
+                            )
 
         elif p1.kind == "low" and p2.kind == "high" and p3.kind == "low" and p4.kind == "high" and p5.kind == "low":
-            if p3.price < min(p1.price, p5.price) - 0.4 * local_atr and abs(p1.price - p5.price) <= 1.3 * local_atr:
+            hs_height = 0.5 * (p2.price + p4.price) - p3.price
+            if (
+                p3.price < min(p1.price, p5.price) - max(0.6 * local_atr, 0.15 * hs_height)
+                and abs(p1.price - p5.price) <= max(1.0 * local_atr, 0.35 * hs_height)
+                and abs(p4.price - p2.price) <= 0.5 * hs_height
+                and _balanced(p1.index, p3.index, p5.index)
+            ):
                 if p5.index < n - 1 and np.any(closes[p5.index + 1 :] < p3.price - 0.5 * local_atr):
                     continue
                 dx = max(1, p4.index - p2.index)
                 slope = (p4.price - p2.price) / dx
                 neck_at_head = p2.price + slope * (p3.index - p2.index)
                 height = neck_at_head - p3.price
-                if height >= 1.5 * local_atr:
+                ok_leg, orig_idx, orig_price = (
+                    _has_prior_trend_leg(p1.index, p3.price, neck_at_head, height, span_5, local_atr, "bullish")
+                    if height >= min_height_mult * local_atr
+                    else (False, p1.index, p3.price)
+                )
+                if ok_leg:
                     neck_proj = p2.price + slope * (last_idx - p2.index)
                     measured = neck_proj + height
                     if neck_proj > 0:
+                        p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
                         detected.append(
                             {
                                 "pattern_type": "head_shoulders_bottom",
                                 "label": "头肩底",
                                 "bias": "bullish",
-                                "start_ts": p1.ts,
+                                "start_ts": p0_orig.ts,
+                                "start_idx": p1.index,
                                 "end_idx": p5.index,
-                                "points": [p.to_dict() for p in (p1, p2, p3, p4, p5)],
+                                "origin_price": round(orig_price, 4),
+                                "origin_ts": p0_orig.ts,
+                                "origin_time": p0_orig.time,
+                                "points": [p.to_dict() for p in (p0_orig, p1, p2, p3, p4, p5)],
                                 "neckline_points": [
                                     {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                     {"time": p4.time, "ts": p4.ts, "price": round(p4.price, 4)},
@@ -584,6 +1306,50 @@ def detect_classic_patterns(
                                 "neckline_price": round(neck_proj, 4),
                                 "measured_move_price": round(measured, 4),
                                 "priority": 2,
+                            }
+                        )
+            else:
+                max_l = max(p1.price, p3.price, p5.price)
+                min_l = min(p1.price, p3.price, p5.price)
+                tri_height = max(p2.price, p4.price) - min_l
+                if (
+                    max_l - min_l <= max(1.0 * local_atr, 0.02 * max_l)
+                    and max_l - min_l <= 0.35 * tri_height
+                    and _balanced(p1.index, p3.index, p5.index)
+                ):
+                    if p5.index < n - 1 and np.any(closes[p5.index + 1 :] < min_l - 0.5 * local_atr):
+                        continue
+                    bot_p = (p1.price + p3.price + p5.price) / 3.0
+                    neck_p = max(p2.price, p4.price)
+                    height = neck_p - min_l
+                    ok_leg, orig_idx, orig_price = (
+                        _has_prior_trend_leg(p1.index, min_l, neck_p, height, span_5, local_atr, "bullish")
+                        if height >= min_height_mult * local_atr
+                        else (False, p1.index, min_l)
+                    )
+                    if ok_leg:
+                        measured = neck_p + height
+                        p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
+                        detected.append(
+                            {
+                                "pattern_type": "triple_bottom",
+                                "label": "三重底",
+                                "bias": "bullish",
+                                "start_ts": p0_orig.ts,
+                                "start_idx": p1.index,
+                                "end_idx": p5.index,
+                                "origin_price": round(orig_price, 4),
+                                "origin_ts": p0_orig.ts,
+                                "origin_time": p0_orig.time,
+                                "points": [p.to_dict() for p in (p0_orig, p1, p2, p3, p4, p5)],
+                                "neckline_points": [
+                                    {"time": p2.time, "ts": p2.ts, "price": round(neck_p, 4)},
+                                    {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
+                                ],
+                                "top_bottom_price": round(bot_p, 4),
+                                "neckline_price": round(neck_p, 4),
+                                "measured_move_price": round(measured, 4),
+                                "priority": 2.5,
                             }
                         )
 
@@ -596,24 +1362,37 @@ def detect_classic_patterns(
         pts_seq = (pivots[i - 1], p1, p2, p3) if i >= 1 else (p1, p2, p3)
 
         if p1.kind == "high" and p2.kind == "low" and p3.kind == "high":
-            if abs(p1.price - p3.price) <= max(1.2 * local_atr, 0.025 * p1.price):
+            if p3.index - p1.index >= min_sep and abs(p1.price - p3.price) <= max(
+                1.0 * local_atr, 0.015 * p1.price
+            ):
                 if np.any(closes[p3.index :] > p1.price + 0.5 * local_atr) or (
                     p3.index < n - 1 and np.any(closes[p3.index + 1 :] > max(p1.price, p3.price) + 0.5 * local_atr)
                 ):
                     continue
                 top_p = 0.5 * (p1.price + p3.price)
-                height = max(p1.price, p3.price) - p2.price
-                if height >= 1.2 * local_atr:
+                max_h = max(p1.price, p3.price)
+                height = max_h - p2.price
+                ok_leg, orig_idx, orig_price = (
+                    _has_prior_trend_leg(p1.index, max_h, p2.price, height, p3.index - p1.index, local_atr, "bearish")
+                    if height >= min_height_mult * local_atr
+                    else (False, p1.index, max_h)
+                )
+                if ok_leg:
                     measured = p2.price - height
                     if measured > 0:
+                        p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
                         detected.append(
                             {
                                 "pattern_type": "double_top",
                                 "label": "M顶",
                                 "bias": "bearish",
-                                "start_ts": pts_seq[0].ts,
+                                "start_ts": p0_orig.ts,
+                                "start_idx": p1.index,
                                 "end_idx": p3.index,
-                                "points": [p.to_dict() for p in pts_seq],
+                                "origin_price": round(orig_price, 4),
+                                "origin_ts": p0_orig.ts,
+                                "origin_time": p0_orig.time,
+                                "points": [p.to_dict() for p in (p0_orig, p1, p2, p3)],
                                 "neckline_points": [
                                     {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                     {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -626,23 +1405,36 @@ def detect_classic_patterns(
                         )
 
         elif p1.kind == "low" and p2.kind == "high" and p3.kind == "low":
-            if abs(p1.price - p3.price) <= max(1.2 * local_atr, 0.025 * p1.price):
+            if p3.index - p1.index >= min_sep and abs(p1.price - p3.price) <= max(
+                1.0 * local_atr, 0.015 * p1.price
+            ):
                 if np.any(closes[p3.index :] < p1.price - 0.5 * local_atr) or (
                     p3.index < n - 1 and np.any(closes[p3.index + 1 :] < min(p1.price, p3.price) - 0.5 * local_atr)
                 ):
                     continue
                 bot_p = 0.5 * (p1.price + p3.price)
-                height = p2.price - min(p1.price, p3.price)
-                if height >= 1.2 * local_atr:
+                min_l = min(p1.price, p3.price)
+                height = p2.price - min_l
+                ok_leg, orig_idx, orig_price = (
+                    _has_prior_trend_leg(p1.index, min_l, p2.price, height, p3.index - p1.index, local_atr, "bullish")
+                    if height >= min_height_mult * local_atr
+                    else (False, p1.index, min_l)
+                )
+                if ok_leg:
                     measured = p2.price + height
+                    p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
                     detected.append(
                         {
                             "pattern_type": "double_bottom",
                             "label": "W底",
                             "bias": "bullish",
-                            "start_ts": pts_seq[0].ts,
+                            "start_ts": p0_orig.ts,
+                            "start_idx": p1.index,
                             "end_idx": p3.index,
-                            "points": [p.to_dict() for p in pts_seq],
+                            "origin_price": round(orig_price, 4),
+                            "origin_ts": p0_orig.ts,
+                            "origin_time": p0_orig.time,
+                            "points": [p.to_dict() for p in (p0_orig, p1, p2, p3)],
                             "neckline_points": [
                                 {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                 {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -655,8 +1447,8 @@ def detect_classic_patterns(
                     )
 
     # 3. Live forming M-Top / W-Bottom on the 3rd leg (P0 -> P1 -> P2 -> P3_live)
-    p0, p1, p2 = pivots[-3], pivots[-2], pivots[-1]
-    if p2.index < n - 1:
+    p0, p1, p2 = (pivots[-3], pivots[-2], pivots[-1]) if len(pivots) >= 3 else (None, None, None)
+    if p2 is not None and p2.index < n - 1:
         if p0.kind == "low" and p1.kind == "high" and p2.kind == "low":
             rel_h2 = int(np.argmax(highs[p2.index + 1 :]))
             idx_h2 = p2.index + 1 + rel_h2
@@ -664,15 +1456,21 @@ def detect_classic_patterns(
             local_atr = max(float(atr_arr[idx_h2]), 1e-6)
             if (
                 idx_h2 >= n - 6
-                and abs(curr_high - p1.price) <= max(1.0 * local_atr, 0.025 * p1.price)
-                and (max(p1.price, curr_high) - p2.price) >= 1.2 * local_atr
+                and idx_h2 - p1.index >= min_sep
+                and abs(curr_high - p1.price) <= max(1.0 * local_atr, 0.02 * p1.price)
+                and (max(p1.price, curr_high) - p2.price) >= min_height_mult * local_atr
                 and latest_close <= p1.price + 0.5 * local_atr
                 and (idx_h2 == n - 1 or not np.any(closes[idx_h2 + 1 :] > max(p1.price, curr_high) + 0.5 * local_atr))
             ):
+                max_h = max(p1.price, curr_high)
+                height = max_h - p2.price
+                ok_leg, orig_idx, orig_price = _has_prior_trend_leg(
+                    p1.index, max_h, p2.price, height, idx_h2 - p1.index, local_atr, "bearish"
+                )
                 top_p = 0.5 * (p1.price + curr_high)
-                height = max(p1.price, curr_high) - p2.price
                 measured = p2.price - height
-                if measured > 0:
+                if ok_leg and measured > 0:
+                    p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
                     p3_live = SwingPoint(
                         index=idx_h2,
                         time=times[idx_h2],
@@ -686,9 +1484,13 @@ def detect_classic_patterns(
                             "pattern_type": "double_top",
                             "label": "M顶",
                             "bias": "bearish",
-                            "start_ts": p0.ts,
+                            "start_ts": p0_orig.ts,
+                            "start_idx": p1.index,
                             "end_idx": idx_h2,
-                            "points": [p.to_dict() for p in (p0, p1, p2, p3_live)],
+                            "origin_price": round(orig_price, 4),
+                            "origin_ts": p0_orig.ts,
+                            "origin_time": p0_orig.time,
+                            "points": [p.to_dict() for p in (p0_orig, p1, p2, p3_live)],
                             "neckline_points": [
                                 {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                 {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -706,68 +1508,276 @@ def detect_classic_patterns(
             local_atr = max(float(atr_arr[idx_l2]), 1e-6)
             if (
                 idx_l2 >= n - 6
-                and abs(curr_low - p1.price) <= max(1.0 * local_atr, 0.025 * p1.price)
-                and (p2.price - min(p1.price, curr_low)) >= 1.2 * local_atr
+                and idx_l2 - p1.index >= min_sep
+                and abs(curr_low - p1.price) <= max(1.0 * local_atr, 0.02 * p1.price)
+                and (p2.price - min(p1.price, curr_low)) >= min_height_mult * local_atr
                 and latest_close >= p1.price - 0.5 * local_atr
                 and (idx_l2 == n - 1 or not np.any(closes[idx_l2 + 1 :] < min(p1.price, curr_low) - 0.5 * local_atr))
             ):
-                bot_p = 0.5 * (p1.price + curr_low)
-                height = p2.price - min(p1.price, curr_low)
-                measured = p2.price + height
-                p3_live = SwingPoint(
-                    index=idx_l2,
-                    time=times[idx_l2],
-                    ts=ts_arr[idx_l2],
-                    price=curr_low,
-                    kind="low",
-                    prominence_atr=height / local_atr,
+                min_l = min(p1.price, curr_low)
+                height = p2.price - min_l
+                ok_leg, orig_idx, orig_price = _has_prior_trend_leg(
+                    p1.index, min_l, p2.price, height, idx_l2 - p1.index, local_atr, "bullish"
                 )
-                detected.append(
-                    {
-                        "pattern_type": "double_bottom",
-                        "label": "W底",
-                        "bias": "bullish",
-                        "start_ts": p0.ts,
-                        "end_idx": idx_l2,
-                        "points": [p.to_dict() for p in (p0, p1, p2, p3_live)],
-                        "neckline_points": [
-                            {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
-                            {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
-                        ],
-                        "top_bottom_price": round(bot_p, 4),
-                        "neckline_price": round(p2.price, 4),
-                        "measured_move_price": round(measured, 4),
-                        "priority": 3,
-                    }
-                )
+                if ok_leg:
+                    bot_p = 0.5 * (p1.price + curr_low)
+                    measured = p2.price + height
+                    p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
+                    p3_live = SwingPoint(
+                        index=idx_l2,
+                        time=times[idx_l2],
+                        ts=ts_arr[idx_l2],
+                        price=curr_low,
+                        kind="low",
+                        prominence_atr=height / local_atr,
+                    )
+                    detected.append(
+                        {
+                            "pattern_type": "double_bottom",
+                            "label": "W底",
+                            "bias": "bullish",
+                            "start_ts": p0_orig.ts,
+                            "start_idx": p1.index,
+                            "end_idx": idx_l2,
+                            "origin_price": round(orig_price, 4),
+                            "origin_ts": p0_orig.ts,
+                            "origin_time": p0_orig.time,
+                            "points": [p.to_dict() for p in (p0_orig, p1, p2, p3_live)],
+                            "neckline_points": [
+                                {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
+                                {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
+                            ],
+                            "top_bottom_price": round(bot_p, 4),
+                            "neckline_price": round(p2.price, 4),
+                            "measured_move_price": round(measured, 4),
+                            "priority": 3,
+                        }
+                    )
+
+    # 4. Live forming Triple Top / Triple Bottom (P0 -> H1 -> L1 -> H2 -> L2 -> H3_live or mirror)
+    if len(pivots) >= 5:
+        tp0, tp1, tp2, tp3, tp4 = pivots[-5], pivots[-4], pivots[-3], pivots[-2], pivots[-1]
+        if tp4.index < n - 1:
+            if tp0.kind == "low" and tp1.kind == "high" and tp2.kind == "low" and tp3.kind == "high" and tp4.kind == "low":
+                rel_h3 = int(np.argmax(highs[tp4.index + 1 :]))
+                idx_h3 = tp4.index + 1 + rel_h3
+                curr_high = float(highs[idx_h3])
+                local_atr = max(float(atr_arr[idx_h3]), 1e-6)
+                max_h = max(tp1.price, tp3.price, curr_high)
+                min_h = min(tp1.price, tp3.price, curr_high)
+                neck_p = min(tp2.price, tp4.price)
+                height = max_h - neck_p
+                if (
+                    idx_h3 >= n - 6
+                    and max_h - min_h <= max(1.0 * local_atr, 0.02 * max_h)
+                    and max_h - min_h <= 0.35 * height
+                    and _balanced(tp1.index, tp3.index, idx_h3)
+                    and height >= min_height_mult * local_atr
+                    and latest_close <= max_h + 0.5 * local_atr
+                    and (idx_h3 == n - 1 or not np.any(closes[idx_h3 + 1 :] > max_h + 0.5 * local_atr))
+                ):
+                    ok_leg, orig_idx, orig_price = _has_prior_trend_leg(
+                        tp1.index, max_h, neck_p, height, idx_h3 - tp1.index, local_atr, "bearish"
+                    )
+                    top_p = (tp1.price + tp3.price + curr_high) / 3.0
+                    measured = neck_p - height
+                    if ok_leg and measured > 0:
+                        p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
+                        p5_live = SwingPoint(
+                            index=idx_h3,
+                            time=times[idx_h3],
+                            ts=ts_arr[idx_h3],
+                            price=curr_high,
+                            kind="high",
+                            prominence_atr=height / local_atr,
+                        )
+                        detected.append(
+                            {
+                                "pattern_type": "triple_top",
+                                "label": "三重顶",
+                                "bias": "bearish",
+                                "start_ts": p0_orig.ts,
+                                "start_idx": tp1.index,
+                                "end_idx": idx_h3,
+                                "origin_price": round(orig_price, 4),
+                                "origin_ts": p0_orig.ts,
+                                "origin_time": p0_orig.time,
+                                "points": [p.to_dict() for p in (p0_orig, tp1, tp2, tp3, tp4, p5_live)],
+                                "neckline_points": [
+                                    {"time": tp2.time, "ts": tp2.ts, "price": round(neck_p, 4)},
+                                    {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
+                                ],
+                                "top_bottom_price": round(top_p, 4),
+                                "neckline_price": round(neck_p, 4),
+                                "measured_move_price": round(measured, 4),
+                                "priority": 3.5,
+                            }
+                        )
+            elif tp0.kind == "high" and tp1.kind == "low" and tp2.kind == "high" and tp3.kind == "low" and tp4.kind == "high":
+                rel_l3 = int(np.argmin(lows[tp4.index + 1 :]))
+                idx_l3 = tp4.index + 1 + rel_l3
+                curr_low = float(lows[idx_l3])
+                local_atr = max(float(atr_arr[idx_l3]), 1e-6)
+                max_l = max(tp1.price, tp3.price, curr_low)
+                min_l = min(tp1.price, tp3.price, curr_low)
+                neck_p = max(tp2.price, tp4.price)
+                height = neck_p - min_l
+                if (
+                    idx_l3 >= n - 6
+                    and max_l - min_l <= max(1.0 * local_atr, 0.02 * max_l)
+                    and max_l - min_l <= 0.35 * height
+                    and _balanced(tp1.index, tp3.index, idx_l3)
+                    and height >= min_height_mult * local_atr
+                    and latest_close >= min_l - 0.5 * local_atr
+                    and (idx_l3 == n - 1 or not np.any(closes[idx_l3 + 1 :] < min_l - 0.5 * local_atr))
+                ):
+                    ok_leg, orig_idx, orig_price = _has_prior_trend_leg(
+                        tp1.index, min_l, neck_p, height, idx_l3 - tp1.index, local_atr, "bullish"
+                    )
+                    if ok_leg:
+                        bot_p = (tp1.price + tp3.price + curr_low) / 3.0
+                        measured = neck_p + height
+                        p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
+                        p5_live = SwingPoint(
+                            index=idx_l3,
+                            time=times[idx_l3],
+                            ts=ts_arr[idx_l3],
+                            price=curr_low,
+                            kind="low",
+                            prominence_atr=height / local_atr,
+                        )
+                        detected.append(
+                            {
+                                "pattern_type": "triple_bottom",
+                                "label": "三重底",
+                                "bias": "bullish",
+                                "start_ts": p0_orig.ts,
+                                "start_idx": tp1.index,
+                                "end_idx": idx_l3,
+                                "origin_price": round(orig_price, 4),
+                                "origin_ts": p0_orig.ts,
+                                "origin_time": p0_orig.time,
+                                "points": [p.to_dict() for p in (p0_orig, tp1, tp2, tp3, tp4, p5_live)],
+                                "neckline_points": [
+                                    {"time": tp2.time, "ts": tp2.ts, "price": round(neck_p, 4)},
+                                    {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
+                                ],
+                                "top_bottom_price": round(bot_p, 4),
+                                "neckline_price": round(neck_p, 4),
+                                "measured_move_price": round(measured, 4),
+                                "priority": 3.5,
+                            }
+                        )
+
+    # 5. Merge strict triangles, wedges, parallel channels, and rounding tops / bottoms (same timeframe only)
+    detected.extend(detect_triangles_wedges_channels(df, atr, pivots, timeframe))
+    detected.extend(detect_rounding_top_bottom(df, atr, pivots, timeframe))
 
     if not detected:
         return [], []
 
-    detected.sort(key=lambda d: (d["end_idx"], d["priority"]), reverse=True)
-    selected: list[dict] = []
+    last_confirmed_pivot_idx = pivots[-1].index if pivots else last_idx
     for pat in detected:
-        if any(abs(pat["end_idx"] - s["end_idx"]) < 5 and pat["bias"] == s["bias"] for s in selected):
-            continue
-        selected.append(pat)
-        if len(selected) >= max_patterns:
-            break
+        if pat.get("status_hint") in ("previous", "ongoing"):
+            pat["status"] = pat.pop("status_hint")
+        else:
+            pat.pop("status_hint", None)
+            pat["status"] = "ongoing" if pat["end_idx"] >= last_confirmed_pivot_idx else "previous"
+
+    # Unified mutually exclusive lifecycle selector (<= 2: at most 1 ongoing + 1 previous)
+    max_keep = min(2, max(1, int(max_patterns))) if max_patterns != 1 else 2
+    ongoing_cands = sorted(
+        [c for c in detected if c["status"] == "ongoing"],
+        key=lambda d: (d["end_idx"], d["priority"], len(d["points"])),
+        reverse=True,
+    )
+    prev_cands = sorted(
+        [c for c in detected if c["status"] == "previous"],
+        key=lambda d: (d["end_idx"], d["priority"], len(d["points"])),
+        reverse=True,
+    )
+
+    selected: list[dict] = []
+    if ongoing_cands:
+        ongoing_pick = ongoing_cands[0]
+        selected.append(ongoing_pick)
+        if len(selected) < max_keep:
+            for cand in prev_cands:
+                if cand["end_idx"] <= ongoing_pick["start_idx"] + 2:
+                    selected.append(cand)
+                    break
+    elif prev_cands:
+        selected.append(prev_cands[0])
 
     key_levels: list[dict] = []
     patterns_out: list[dict] = []
 
     for idx, pat in enumerate(selected):
-        pat_clean = {k: v for k, v in pat.items() if k not in {"end_idx", "priority"}}
+        pat_clean = {k: v for k, v in pat.items() if k not in {"start_idx", "end_idx", "priority"}}
         pat_clean["id"] = f"{timeframe}_pattern_{idx}"
         pat_clean["end_ts"] = last_ts
         patterns_out.append(pat_clean)
 
         label_prefix = pat["label"]
+        # 2026-12-12 (#187 有始有终): top/bottom line starts at the first pattern top/bottom (skip the P0
+        # origin anchor), measured-move line starts at the neckline start; only pattern_origin uses origin_ts.
+        pts_all = pat.get("points", [])
+        has_origin = "origin_ts" in pat and len(pts_all) >= 2 and pts_all[0].get("ts") == pat["origin_ts"]
+        if has_origin:
+            tb_start_ts = int(pts_all[1]["ts"])
+        elif pts_all:
+            tb_start_ts = int(pts_all[0]["ts"])
+        else:
+            tb_start_ts = int(pat["start_ts"])
+        mm_start_ts = int(pat["neckline_points"][0]["ts"]) if pat.get("neckline_points") else tb_start_ts
+
+        if pat.get("geometry_kind") in {"channel", "wedge", "triangle"}:
+            key_levels.append(
+                {
+                    "id": f"{timeframe}_pat_upper_{idx}",
+                    "pattern_id": pat_clean["id"],
+                    "bias": pat["bias"],
+                    "timeframe": timeframe,
+                    "type": "pattern_upper",
+                    "kind": "line",
+                    "label": f"{label_prefix}上沿",
+                    "pattern_type": pat["pattern_type"],
+                    "pattern_label": label_prefix,
+                    "points": pat["upper_points"],
+                    "price_ref": pat["top_bottom_price"],
+                    "price_low": pat["top_bottom_price"],
+                    "price_high": pat["top_bottom_price"],
+                    "start_ts": pat["upper_points"][0]["ts"],
+                    "end_ts": pat["upper_points"][-1]["ts"],
+                }
+            )
+            key_levels.append(
+                {
+                    "id": f"{timeframe}_pat_lower_{idx}",
+                    "pattern_id": pat_clean["id"],
+                    "bias": pat["bias"],
+                    "timeframe": timeframe,
+                    "type": "pattern_lower",
+                    "kind": "line",
+                    "label": f"{label_prefix}下沿",
+                    "pattern_type": pat["pattern_type"],
+                    "pattern_label": label_prefix,
+                    "points": pat["lower_points"],
+                    "price_ref": pat["neckline_price"],
+                    "price_low": pat["neckline_price"],
+                    "price_high": pat["neckline_price"],
+                    "start_ts": pat["lower_points"][0]["ts"],
+                    "end_ts": pat["lower_points"][-1]["ts"],
+                }
+            )
+            continue
+
         tb_suffix = "顶线" if pat["bias"] == "bearish" else "底线"
-        p_start_ts = pat["start_ts"]
         key_levels.append(
             {
                 "id": f"{timeframe}_pat_tb_{idx}",
+                "pattern_id": pat_clean["id"],
+                "bias": pat["bias"],
                 "timeframe": timeframe,
                 "type": "pattern_top_bottom",
                 "kind": "line",
@@ -777,13 +1787,15 @@ def detect_classic_patterns(
                 "price_ref": pat["top_bottom_price"],
                 "price_low": pat["top_bottom_price"],
                 "price_high": pat["top_bottom_price"],
-                "start_ts": p_start_ts,
+                "start_ts": tb_start_ts,
                 "end_ts": last_ts,
             }
         )
         key_levels.append(
             {
                 "id": f"{timeframe}_pat_neck_{idx}",
+                "pattern_id": pat_clean["id"],
+                "bias": pat["bias"],
                 "timeframe": timeframe,
                 "type": "pattern_neckline",
                 "kind": "line",
@@ -801,6 +1813,8 @@ def detect_classic_patterns(
         key_levels.append(
             {
                 "id": f"{timeframe}_pat_mm_{idx}",
+                "pattern_id": pat_clean["id"],
+                "bias": pat["bias"],
                 "timeframe": timeframe,
                 "type": "pattern_measured_move",
                 "kind": "line",
@@ -810,11 +1824,34 @@ def detect_classic_patterns(
                 "price_ref": pat["measured_move_price"],
                 "price_low": pat["measured_move_price"],
                 "price_high": pat["measured_move_price"],
-                "start_ts": p_start_ts,
+                "start_ts": mm_start_ts,
                 "end_ts": last_ts,
             }
         )
+        if "origin_price" in pat:
+            origin_suffix = "起涨点（前1倍）" if pat["bias"] == "bearish" else "起跌点（前1倍）"
+            key_levels.append(
+                {
+                    "id": f"{timeframe}_pat_origin_{idx}",
+                    "pattern_id": pat_clean["id"],
+                    "bias": pat["bias"],
+                    "timeframe": timeframe,
+                    "type": "pattern_origin",
+                    "kind": "line",
+                    "label": f"{label_prefix}{origin_suffix}",
+                    "pattern_type": pat["pattern_type"],
+                    "pattern_label": label_prefix,
+                    "price_ref": pat["origin_price"],
+                    "price_low": pat["origin_price"],
+                    "price_high": pat["origin_price"],
+                    "start_ts": pat["origin_ts"],
+                    "end_ts": last_ts,
+                }
+            )
 
+    status_by_id = {p["id"]: p.get("status", "ongoing") for p in patterns_out}
+    for lv in key_levels:
+        lv["status"] = status_by_id.get(lv["pattern_id"], "ongoing")
     return key_levels, patterns_out
 
 

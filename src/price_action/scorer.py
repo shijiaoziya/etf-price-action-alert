@@ -52,14 +52,45 @@ INTERACTION_LABELS_CN = {
 }
 
 
+NON_SCORING_LEVEL_TYPES = {"climax_day", "pattern_origin"}
+
+# 2026-12-12 定案: 月线(1M)仅展示、权重恒为 0，任何 1M 关键位都不进入 total_score / near_levels。
+DISPLAY_ONLY_TIMEFRAMES = {"1M"}
+MIN_BARS_1M = 8
+HIGHER_TF_ALIGN_ORDER = ("1M", "1w")
+REVERSAL_PATTERN_TYPES = {
+    "double_top",
+    "double_bottom",
+    "triple_top",
+    "triple_bottom",
+    "head_shoulders_top",
+    "head_shoulders_bottom",
+}
+
+
+def resolve_weights(settings: dict[str, Any]) -> dict[str, int]:
+    """Read timeframe weights (``scoring.weights`` first, then ``analysis.weights``); force display-only TFs to 0."""
+    raw = (settings.get("scoring", {}) or {}).get("weights") or settings.get("analysis", {}).get("weights")
+    weights = {"1M": 0, "1w": 3, "1d": 2, "1h": 1}
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            try:
+                weights[str(k)] = int(v)
+            except (TypeError, ValueError):
+                continue
+    for tf in DISPLAY_ONLY_TIMEFRAMES:
+        weights[tf] = 0
+    return weights
+
+
 def _is_scored_level(lv: dict[str, Any]) -> bool:
-    """Return True if a key level participates in scoring; exclude fib, ma_level, and climax_day."""
+    """Return True if a key level participates in scoring; exclude fib, ma_level, climax_day, and pattern_origin."""
     lv_type = str(lv.get("type", ""))
     if lv_type.startswith("fib_"):
         return False
     if lv.get("category") == "ma_level" or lv_type.startswith("ma_"):
         return False
-    if lv_type == "climax_day":
+    if lv_type in NON_SCORING_LEVEL_TYPES:
         return False
     return True
 
@@ -105,8 +136,29 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
     df_win = full_df.tail(lookback).reset_index(drop=True)
     win_start_ts = to_unix_ts(df_win["timestamp"].iloc[0])
     win_end_ts = to_unix_ts(df_win["timestamp"].iloc[-1])
-    tf_cn_map = {"1w": "周", "1d": "日", "1h": "1H"}
+    tf_cn_map = {"1M": "月", "1w": "周", "1d": "日", "1h": "1H"}
     tf_cn = tf_cn_map.get(timeframe, timeframe)
+
+    # 1M with < 8 monthly bars: skip all structure detection but keep bars for monthly K-line rendering.
+    if timeframe == "1M" and len(df_win) < MIN_BARS_1M:
+        atr_short = compute_atr(df_win, period=atr_period)
+        return {
+            "timeframe": timeframe,
+            "bars": dataframe_to_bars(df_win, timeframe),
+            "atr_latest": round(float(atr_short.iloc[-1]), 4),
+            "latest_close": round(float(df_win["close"].iloc[-1]), 4),
+            "latest_time": format_bar_time(df_win["timestamp"].iloc[-1], timeframe),
+            "key_levels": [],
+            "climax_bars": [],
+            "patterns": [],
+            "fib_leg": None,
+            "zigzag": [],
+            "swings": {"highs": [], "lows": [], "pivots": []},
+            "structure_skipped": True,
+            "_df": df_win,
+            "_atr": atr_short,
+            "_ma_candidates": [],
+        }
 
     ma_candidates: list[dict[str, Any]] = []
     full_close = full_df["close"].astype(float)
@@ -156,6 +208,7 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
     )
     trendlines = detect_trendlines(df_win, atr, swing_highs, swing_lows, pivots=pivots, timeframe=timeframe, recent_k=max(recent_k, 8))
     pattern_levels, patterns = detect_classic_patterns(df_win, atr, pivots, timeframe=timeframe)
+    zones = _filter_zones_overlapping_patterns(zones, patterns)
 
     key_levels: list[dict[str, Any]] = []
     key_levels.extend(zones)
@@ -191,6 +244,41 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
         "_atr": atr,
         "_ma_candidates": ma_candidates,
     }
+
+
+def _filter_zones_overlapping_patterns(zones: list[dict[str, Any]], patterns: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop consolidation zones that overlap >= 50% (of the zone's duration) with a taller reversal pattern.
+
+    2026-12-12 (#179): prevents a big M-top / W-bottom / triple / H&S from being re-boxed as a platform.
+    """
+    big = []
+    for pat in patterns:
+        if pat.get("pattern_type") not in REVERSAL_PATTERN_TYPES:
+            continue
+        pts = [p for p in pat.get("points", []) if "ts" in p]
+        if len(pts) < 3:
+            continue
+        core = pts[1:]  # skip the P0 origin anchor
+        p_start = min(int(p["ts"]) for p in core)
+        p_end = max(int(p["ts"]) for p in core)
+        height = abs(float(pat.get("top_bottom_price", 0.0)) - float(pat.get("neckline_price", 0.0)))
+        big.append((p_start, p_end, height))
+    if not big:
+        return zones
+    kept: list[dict[str, Any]] = []
+    for z in zones:
+        z_s, z_e = int(z["start_ts"]), int(z["end_ts"])
+        z_len = max(1, z_e - z_s)
+        z_h = float(z["price_high"]) - float(z["price_low"])
+        drop = False
+        for p_s, p_e, p_h in big:
+            inter = max(0, min(z_e, p_e) - max(z_s, p_s))
+            if inter / z_len >= 0.5 and p_h > z_h:
+                drop = True
+                break
+        if not drop:
+            kept.append(z)
+    return kept
 
 
 def _classify_interaction(
@@ -257,9 +345,24 @@ def _classify_interaction(
 
 
 def _align_weekly_structures_to_1d(res_1w: dict[str, Any], df_1d: pd.DataFrame) -> None:
-    """Attach ``exact_1d_time`` and ``exact_1d_ts`` to 1w zigzag, trendlines, patterns, and fib_leg."""
+    """Backward-compatible wrapper: align 1w structures to exact 1d bars."""
+    _align_higher_tf_to_1d(res_1w, df_1d, "1w")
+
+
+def _align_higher_tf_to_1d(res_htf: dict[str, Any], df_1d: pd.DataFrame, timeframe: str) -> None:
+    """Attach ``exact_1d_time`` / ``exact_1d_ts`` to 1M / 1w structures.
+
+    Each higher-timeframe bar time is mapped to the daily bars of the SAME period
+    (1w: ``[W-6d, W]``; 1M: same calendar month) and snapped to the daily bar holding the
+    period extreme (``high`` / ``low``), or to the period's middle daily bar for ``mid``
+    (used by rounding ``curve_points`` so the arc stays evenly spaced on the 1d axis).
+    Covers zigzag, trendline, horizontal_sr, pattern_upper / pattern_lower / pattern_neckline,
+    patterns (points, curve_points, upper_points, lower_points, neckline_points) and fib_leg.
+    """
+    res_1w = res_htf
     if not res_1w:
         return
+    is_month = timeframe == "1M"
 
     if not df_1d.empty:
         d1 = df_1d.sort_values("timestamp").reset_index(drop=True)
@@ -268,7 +371,9 @@ def _align_weekly_structures_to_1d(res_1w: dict[str, Any], df_1d: pd.DataFrame) 
         d1_ts = [to_unix_ts(ts) for ts in d1["timestamp"]]
         d1_highs = d1["high"].to_numpy(dtype=np.float64)
         d1_lows = d1["low"].to_numpy(dtype=np.float64)
+        d1_periods = d1_dates.dt.to_period("M").to_numpy() if is_month else None
     else:
+        d1_periods = None
         d1_dates = pd.Series(dtype="datetime64[ns]")
         d1_strs = np.array([], dtype=object)
         d1_ts = []
@@ -280,10 +385,16 @@ def _align_weekly_structures_to_1d(res_1w: dict[str, Any], df_1d: pd.DataFrame) 
         if len(d1_dates) == 0:
             return weekly_time, to_unix_ts(w_dt), None
 
-        w_start = w_dt - pd.Timedelta(days=6)
-        mask = (d1_dates >= w_start) & (d1_dates <= w_dt)
-        idxs = np.flatnonzero(mask.to_numpy())
+        if is_month:
+            idxs = np.flatnonzero(d1_periods == w_dt.to_period("M"))
+        else:
+            w_start = w_dt - pd.Timedelta(days=6)
+            mask = (d1_dates >= w_start) & (d1_dates <= w_dt)
+            idxs = np.flatnonzero(mask.to_numpy())
         if len(idxs) > 0:
+            if kind == "mid":
+                best_idx = int(idxs[len(idxs) // 2])
+                return str(d1_strs[best_idx]), int(d1_ts[best_idx]), None
             if kind == "high":
                 best_idx = int(idxs[int(np.argmax(d1_highs[idxs]))])
                 best_price = float(d1_highs[best_idx])
@@ -317,6 +428,15 @@ def _align_weekly_structures_to_1d(res_1w: dict[str, Any], df_1d: pd.DataFrame) 
                 ex_time, ex_ts, _ = _resolve(str(pt["time"]), kind)
                 pt["exact_1d_time"] = ex_time
                 pt["exact_1d_ts"] = ex_ts
+        elif lv.get("type") in ("pattern_upper", "pattern_lower", "pattern_neckline"):
+            if lv.get("type") == "pattern_neckline":
+                kind = "low" if lv.get("bias") == "bearish" else "high"
+            else:
+                kind = "high" if lv.get("type") == "pattern_upper" else "low"
+            for pt in lv.get("points", []):
+                ex_time, ex_ts, _ = _resolve(str(pt["time"]), kind)
+                pt["exact_1d_time"] = ex_time
+                pt["exact_1d_ts"] = ex_ts
 
     for pat in res_1w.get("patterns", []):
         for pt in pat.get("points", []):
@@ -331,6 +451,18 @@ def _align_weekly_structures_to_1d(res_1w: dict[str, Any], df_1d: pd.DataFrame) 
             ex_time, ex_ts, _ = _resolve(str(npt["time"]), n_kind)
             npt["exact_1d_time"] = ex_time
             npt["exact_1d_ts"] = ex_ts
+        for upt in pat.get("upper_points", []):
+            ex_time, ex_ts, _ = _resolve(str(upt["time"]), "high")
+            upt["exact_1d_time"] = ex_time
+            upt["exact_1d_ts"] = ex_ts
+        for lpt in pat.get("lower_points", []):
+            ex_time, ex_ts, _ = _resolve(str(lpt["time"]), "low")
+            lpt["exact_1d_time"] = ex_time
+            lpt["exact_1d_ts"] = ex_ts
+        for cpt in pat.get("curve_points", []):
+            ex_time, ex_ts, _ = _resolve(str(cpt["time"]), "mid")
+            cpt["exact_1d_time"] = ex_time
+            cpt["exact_1d_ts"] = ex_ts
 
     fib_leg = res_1w.get("fib_leg")
     if isinstance(fib_leg, dict) and fib_leg.get("start_time") and fib_leg.get("end_time"):
@@ -432,12 +564,14 @@ def analyze_symbol(
     data_by_tf: dict[str, pd.DataFrame],
     settings: dict[str, Any],
 ) -> dict[str, Any]:
-    """Analyze all 3 timeframes (1w, 1d, 1h) for one ETF, score hits, and annotate interactions."""
+    """Analyze 1M (display-only, weight 0) + 1w / 1d / 1h for one ETF, score hits, and annotate interactions."""
     analysis_cfg = settings.get("analysis", {})
     prox_cfg = analysis_cfg.get("proximity", {})
     prox_vol_mult = float(prox_cfg.get("prox_vol_mult", 1.25))
-    weights = analysis_cfg.get("weights", {"1w": 3, "1d": 2, "1h": 1})
-    timeframes = analysis_cfg.get("timeframes", ["1w", "1d", "1h"])
+    weights = resolve_weights(settings)
+    timeframes = list(analysis_cfg.get("timeframes", ["1w", "1d", "1h"]))
+    # Display-only TFs (1M) are analyzed only when the caller actually supplies them.
+    timeframes = [tf for tf in timeframes if tf not in DISPLAY_ONLY_TIMEFRAMES or tf in data_by_tf]
     vp_bins = int(analysis_cfg.get("vp_bins", 144))
 
     tf_results: dict[str, dict[str, Any]] = {}
@@ -445,8 +579,9 @@ def analyze_symbol(
         df_tf = data_by_tf.get(tf, pd.DataFrame())
         tf_results[tf] = analyze_timeframe(df_tf, timeframe=tf, settings=settings)
 
-    if "1w" in tf_results:
-        _align_weekly_structures_to_1d(tf_results["1w"], data_by_tf.get("1d", pd.DataFrame()))
+    for htf in HIGHER_TF_ALIGN_ORDER:
+        if htf in tf_results:
+            _align_higher_tf_to_1d(tf_results[htf], data_by_tf.get("1d", pd.DataFrame()), htf)
     _apply_unified_weekly_vp(tf_results, data_by_tf, timeframes, vp_bins=vp_bins)
 
     # Reference price, ATR & realized 1d historical volatility (no fixed pct floor)
@@ -484,7 +619,7 @@ def analyze_symbol(
             for cand in ma_cands:
                 if abs(latest_close - float(cand["price_ref"])) <= prox:
                     res["key_levels"].append(cand)
-        w = int(weights.get(tf, 1))
+        w = 0 if tf in DISPLAY_ONLY_TIMEFRAMES else int(weights.get(tf, 1))
         hit_count = 0
 
         for lv in res["key_levels"]:
@@ -510,7 +645,8 @@ def analyze_symbol(
             lv["is_near_latest"] = is_near
             lv["interaction"] = interaction
             lv["interaction_label"] = INTERACTION_LABELS_CN.get(interaction, interaction)
-            scored = bool(is_near and _is_scored_level(lv))
+            # Weight-0 (display-only) timeframes never score and never enter near_levels.
+            scored = bool(is_near and _is_scored_level(lv) and w > 0)
             lv["counted_in_score"] = scored
 
             if scored:
@@ -537,9 +673,11 @@ def analyze_symbol(
                     best_inter_rank = rank_tuple
                     primary_interaction = interaction
 
-        scores_by_tf[tf] = hit_count
+        scores_by_tf[tf] = hit_count if w > 0 else 0
 
-    total_score = sum(int(weights.get(tf, 1)) * scores_by_tf.get(tf, 0) for tf in timeframes)
+    total_score = sum(
+        (0 if tf in DISPLAY_ONLY_TIMEFRAMES else int(weights.get(tf, 1))) * scores_by_tf.get(tf, 0) for tf in timeframes
+    )
     sorted_near = sorted(near_levels_summary, key=lambda x: (-int(weights.get(x["timeframe"], 1)), x["distance_pct"]))
     confluence_clusters = _build_confluence_clusters(sorted_near, atr_1d, latest_close, weights)
 
@@ -554,6 +692,7 @@ def analyze_symbol(
         "atr_1d": round(atr_1d, 4),
         "proximity_threshold": round(prox, 4),
         "scores": {
+            "1M": 0,
             "1w": scores_by_tf.get("1w", 0),
             "1d": scores_by_tf.get("1d", 0),
             "1h": scores_by_tf.get("1h", 0),
@@ -600,7 +739,7 @@ def _build_confluence_clusters(
         p_low = round(min(prices), 4)
         p_high = round(max(prices), 4)
         p_mid = round(float(np.mean(prices)), 4)
-        tf_counts = {"1w": 0, "1d": 0, "1h": 0}
+        tf_counts = {"1M": 0, "1w": 0, "1d": 0, "1h": 0}
         total_w = 0
         inter_set: list[str] = []
         best_inter = "approaching"
@@ -619,6 +758,8 @@ def _build_confluence_clusters(
                 best_inter = inter
 
         parts = []
+        if tf_counts.get("1M", 0) > 0:
+            parts.append(f"月×{tf_counts['1M']}")
         if tf_counts["1w"] > 0:
             parts.append(f"周×{tf_counts['1w']}")
         if tf_counts["1d"] > 0:

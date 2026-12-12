@@ -56,11 +56,11 @@
           const yBodyBot = Math.max(cb.yOpen, cb.yClose) * vRatio;
           const bodyH = Math.max(2 * vRatio, yBodyBot - yBodyTop);
 
-          ctx.fillStyle = cb.isFocused ? 'rgba(255, 213, 79, 0.45)' : 'rgba(255, 202, 40, 0.28)';
+          ctx.fillStyle = cb.isFocused ? 'rgba(253, 224, 71, 0.38)' : 'rgba(250, 204, 21, 0.22)';
           ctx.fillRect(cx - barW * 0.52, yBodyTop, barW * 1.04, bodyH);
 
-          ctx.strokeStyle = cb.isFocused ? '#ffe082' : '#ffca28';
-          ctx.lineWidth = (cb.isFocused ? 2.4 : 1.8) * hRatio;
+          ctx.strokeStyle = cb.isFocused ? '#fde047' : '#facc15';
+          ctx.lineWidth = (cb.isFocused ? 1.7 : 1.1) * hRatio;
           ctx.beginPath();
           ctx.moveTo(cx, yHigh);
           ctx.lineTo(cx, yBodyTop);

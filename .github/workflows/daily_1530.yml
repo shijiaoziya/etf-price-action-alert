@@ -16,7 +16,100 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build-and-deploy:
+  core-boards:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Restore core data/cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: multiboard-cache-${{ github.run_id }}
+          restore-keys: |
+            multiboard-cache-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run daily 3-board Price Action pipeline
+        run: |
+          python -m src.pipeline.run_daily --full
+
+      - name: Discover and save extra ETF universe
+        run: |
+          python -c "from src.data.universe import discover_extra_etfs, save_extra_etf_universe; etfs = discover_extra_etfs(); save_extra_etf_universe(etfs); print(f'EXTRA_UNIVERSE: {len(etfs)}')"
+
+      - name: Upload core-data artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-data
+          path: |
+            web/data
+            config/etf_extra_universe.json
+          retention-days: 1
+
+  extra-etfs:
+    needs: core-boards
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Restore shard cache
+        uses: actions/cache@v4
+        with:
+          path: data/cache
+          key: extra-shard-${{ matrix.shard }}-cache-${{ github.run_id }}
+          restore-keys: |
+            extra-shard-${{ matrix.shard }}-cache-
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Download core-data artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: core-data
+          path: .
+
+      - name: Run extra ETFs shard ${{ matrix.shard }}/4
+        run: |
+          python -m src.pipeline.run_daily --extra-only --shard ${{ matrix.shard }}/4
+
+      - name: Upload extra-shard-${{ matrix.shard }} artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: extra-shard-${{ matrix.shard }}
+          path: |
+            web/data/symbols_extra
+            web/data/history_1d
+            web/data/extra_shards
+          retention-days: 1
+
+  merge-and-deploy:
+    needs: [core-boards, extra-etfs]
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -31,23 +124,36 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Restore 1h incremental cache (all boards)
-        uses: actions/cache@v4
-        with:
-          path: data/cache/1h
-          key: multiboard-1h-cache-${{ github.run_id }}
-          restore-keys: |
-            multiboard-1h-cache-
-            etf-1h-cache-
-
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Run daily 3-board Price Action pipeline (ETF + Sector + Index)
+      - name: Download core-data artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: core-data
+          path: .
+
+      - name: Download extra-shard artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: extra-shard-*
+          merge-multiple: true
+          path: .
+
+      - name: Merge extra ETFs index
         run: |
-          python -m src.pipeline.run_daily --full
+          python -m src.pipeline.run_daily --merge-extra
+
+      - name: Verify web/ size is under 900 MB
+        run: |
+          SIZE_MB=$(du -sm web | awk '{print $1}')
+          echo "web/ total size: ${SIZE_MB} MB"
+          if [ "$SIZE_MB" -ge 900 ]; then
+            echo "ERROR: web/ size ${SIZE_MB} MB exceeds 900 MB limit"
+            exit 1
+          fi
 
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5

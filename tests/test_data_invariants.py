@@ -301,3 +301,91 @@ def test_sector_and_index_boards_valid() -> None:
             f"Board '{b_name}' is not sorted descending by total_score"
         )
 
+
+def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str, str]]) -> None:
+    """Verify latest_report < 250KB, compact_v1 bundles, 0-money/0-overlap extra index, and history_1d ordering."""
+    data_dir = ROOT_DIR / "web" / "data"
+
+    # 1. latest_report.json < 250 KB
+    report_path = data_dir / "latest_report.json"
+    assert report_path.exists(), f"Missing {report_path}"
+    report_size = report_path.stat().st_size
+    assert report_size < 250 * 1024, f"latest_report.json too large: {report_size} bytes (>= 250 KB)"
+
+    # 2. bundle_{etf,sector,index}.json compact_v1 validation
+    expected_counts = {"etf": 120, "sector": 52, "index": 21}
+    for b_name, exp_cnt in expected_counts.items():
+        bundle_path = data_dir / f"bundle_{b_name}.json"
+        assert bundle_path.exists(), f"Missing {bundle_path}"
+        with bundle_path.open("r", encoding="utf-8") as f:
+            bundle = json.load(f)
+        assert bundle.get("format") == "compact_v1", f"{bundle_path.name}: format != compact_v1"
+        assert bundle.get("board") == b_name
+        syms_map = bundle.get("symbols")
+        assert isinstance(syms_map, dict)
+        assert bundle.get("count") == len(syms_map) == exp_cnt
+        for sym_id, payload in syms_map.items():
+            tfs = payload.get("timeframes", {})
+            assert isinstance(tfs, dict) and len(tfs) >= 1, f"{b_name}:{sym_id} missing timeframes"
+            for tf_name, tf_obj in tfs.items():
+                bars = tf_obj.get("bars", [])
+                if bars:
+                    assert isinstance(bars[0], list) and len(bars[0]) >= 5, (
+                        f"{b_name}:{sym_id}[{tf_name}] bars not compact_v1 array tuples"
+                    )
+
+    # 3. etf_extra_index.json: 0 money-market funds and 0 overlap with 120 in-pool ETFs
+    extra_index_path = data_dir / "etf_extra_index.json"
+    assert extra_index_path.exists(), f"Missing {extra_index_path}"
+    with extra_index_path.open("r", encoding="utf-8") as f:
+        extra_idx = json.load(f)
+    extra_items = extra_idx.get("items", [])
+    assert extra_idx.get("count") == len(extra_items)
+    assert len(extra_items) > 0, "etf_extra_index.json should contain out-of-pool ETFs"
+
+    in_pool_syms = {item["symbol"] for item in universe}
+    money_keywords = ("货币", "现金", "添益", "日利", "快线", "保证金", "理财")
+    money_hits: list[str] = []
+    overlap_hits: list[str] = []
+    for it in extra_items:
+        sym = str(it.get("symbol", ""))
+        name = str(it.get("name", ""))
+        assert it.get("in_pool") is False, f"Extra ETF {sym} must have in_pool=False"
+        if sym in in_pool_syms:
+            overlap_hits.append(sym)
+        if sym.startswith("511") or any(kw in name for kw in money_keywords):
+            money_hits.append(f"{sym}:{name}")
+    assert not overlap_hits, f"etf_extra_index overlaps with 120 universe: {overlap_hits}"
+    assert not money_hits, f"etf_extra_index contains money-market ETFs: {money_hits}"
+
+    # 4. history_1d/*.json: strictly older than main symbol's first 1d bar and zero timestamp overlap
+    history_dir = data_dir / "history_1d"
+    symbols_dir = data_dir / "symbols"
+    symbols_extra_dir = data_dir / "symbols_extra"
+    assert history_dir.exists(), f"Missing {history_dir}"
+    hist_files = sorted(history_dir.glob("*.json"))
+    assert len(hist_files) > 0, "Expected non-empty history_1d/*.json"
+
+    for h_path in hist_files:
+        with h_path.open("r", encoding="utf-8") as f:
+            hist_bars = json.load(f)
+        assert isinstance(hist_bars, list) and len(hist_bars) > 0, f"Empty history file {h_path.name}"
+        hist_dates = [str(row[0]) for row in hist_bars]
+        assert all(a < b for a, b in zip(hist_dates, hist_dates[1:])), (
+            f"{h_path.name}: history_1d dates not strictly increasing"
+        )
+
+        main_path = symbols_dir / h_path.name
+        if not main_path.exists():
+            main_path = symbols_extra_dir / h_path.name
+        if main_path.exists():
+            with main_path.open("r", encoding="utf-8") as f:
+                main_data = json.load(f)
+            d1_bars = main_data.get("timeframes", {}).get("1d", {}).get("bars", [])
+            assert len(d1_bars) > 0, f"{main_path.name}: missing 1d bars"
+            first_main_date = str(d1_bars[0][0] if isinstance(d1_bars[0], list) else d1_bars[0]["time"])
+            assert hist_dates[-1] < first_main_date, (
+                f"{h_path.name}: history_1d last={hist_dates[-1]} >= main first={first_main_date}"
+            )
+
+

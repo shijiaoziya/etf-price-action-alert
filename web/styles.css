@@ -448,6 +448,40 @@ html, body {
   font-weight: 600;
 }
 
+.sort-row {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 3px;
+  padding-top: 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.sort-btn {
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--bg-root);
+  color: var(--text-secondary);
+  padding: 3px 2px;
+  border-radius: 4px;
+  font-size: 11px;
+  line-height: 1.25;
+  white-space: nowrap;
+  text-align: center;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.sort-btn:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.sort-btn.active {
+  background: var(--accent-soft);
+  border-color: rgba(41, 98, 255, 0.45);
+  color: #dce7ff;
+  font-weight: 600;
+}
+
 .etf-list {
   flex: 1;
   overflow-y: auto;
@@ -492,10 +526,39 @@ html, body {
   white-space: nowrap;
 }
 
+.etf-code-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
 .etf-code {
   font-size: 11px;
   color: var(--text-muted);
   font-family: Consolas, monospace;
+}
+
+.etf-factor-badge {
+  font-size: 10px;
+  line-height: 1.35;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(41, 98, 255, 0.14);
+  color: #9ec0ff;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.extra-badge {
+  font-size: 9.5px;
+  line-height: 1.3;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(148, 163, 184, 0.1);
+  border: 1px solid rgba(148, 163, 184, 0.22);
+  color: #8c95a6;
+  white-space: nowrap;
 }
 
 .etf-price,

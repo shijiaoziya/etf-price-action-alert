@@ -1,9 +1,25 @@
-"""Visual clarity & 1H ZigZag pixel-alignment audit (v7) on temporary port 18766."""
+"""Independent visual & interaction audit (v9) — static server on web/, Playwright Chromium 1600x1000.
+
+2026-12-12 v9 (claude-visual-auditor, board #184): rewritten to audit against the pure static
+deployment (python -m http.server on web/), covering:
+  - 月|周|日|1H switching + ArrowLeft/ArrowRight cycling
+  - single-step "大周期" overlay (1h->1d, 1d->1w, 1w->1M, 1M disabled)
+  - 4-key sort (关键度/涨幅/动量/反转) + asc/desc flip monotonicity
+  - bundle preload: 10 ETF switches avg < 50 ms with 0 symbols/*.json requests;
+    page.reload() hits IndexedDB with 0 bundle_etf.json / 0 cached symbols/*.json requests
+  - extra-pool ETF search (empty search = 120 in-pool only; in_pool strictly before 库外)
+  - 1d full-history lazy load (history_1d/<id>.json, seamless bar growth)
+  - 1H ZigZag vertex pixel alignment max_dx <= 0.5 px
+  - pattern line hover -> focusedPatternIds non-empty
+  - console/page/http/request-failure error counts == 0
+  - 5 structure screenshots for manual (read_file) visual review
+"""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -14,11 +30,13 @@ from typing import Any
 from playwright.sync_api import Page, sync_playwright
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+WEB_DIR = ROOT_DIR / "web"
+DATA_DIR = WEB_DIR / "data"
 SCREENSHOT_DIR = Path(
     r"C:\Users\Lenovo\.gemini\antigravity\brain\2be4550c-20cc-4a2b-9eb4-a0d11b1782f0\scratch"
 )
 HOST = "127.0.0.1"
-PORT = 18766
+PORT = 18767
 BASE_URL = f"http://{HOST}:{PORT}"
 
 AUDIT_INIT_SCRIPT = """
@@ -46,6 +64,7 @@ AUDIT_INIT_SCRIPT = """
                     const origSetData = s.setData.bind(s);
                     s.setData = function(bars) {
                       window.__auditBars = Array.isArray(bars) ? bars : [];
+                      window.__auditSetDataCount = (window.__auditSetDataCount || 0) + 1;
                       return origSetData(bars);
                     };
                   }
@@ -74,462 +93,420 @@ AUDIT_INIT_SCRIPT = """
 })();
 """
 
+JS_TWO_RAF = "() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(true))))"
 
-def wait_for_server(url: str, timeout_sec: float = 25.0) -> dict[str, Any]:
+JS_IDB_STATE = """
+() => new Promise((res) => {
+  try {
+    const rq = indexedDB.open('pa_alert_cache_v1');
+    rq.onsuccess = () => {
+      const db = rq.result;
+      try {
+        const tx = db.transaction(['symbols', 'meta'], 'readonly');
+        const c = tx.objectStore('symbols').count();
+        const k = tx.objectStore('meta').getAllKeys();
+        tx.oncomplete = () => { res({ symbols: c.result, metaKeys: k.result }); db.close(); };
+        tx.onerror = () => { res({ err: 'tx' }); db.close(); };
+      } catch (e) { res({ err: String(e) }); db.close(); }
+    };
+    rq.onerror = () => res({ err: 'open' });
+  } catch (e) { res({ err: String(e) }); }
+})
+"""
+
+# ---------------------------------------------------------------------------------------------
+# Offline reference data (cross-source: DOM order is checked against the JSON on disk)
+# ---------------------------------------------------------------------------------------------
+
+
+def load_json(p: Path) -> Any:
+    return json.loads(p.read_text(encoding="utf-8"))
+
+
+def sort_value(item: dict[str, Any], key: str) -> float | None:
+    """Mirror of app.js getSortScore (cross-checked against report JSON, not the DOM)."""
+    if key == "score":
+        v = item.get("total_score")
+    elif key == "change_pct":
+        v = item.get("change_pct")
+    elif key == "momentum":
+        v = item.get("momentum_score", item.get("momentum", (item.get("factors") or {}).get("momentum_score")))
+    else:
+        v = item.get("reversal_score", item.get("reversal", (item.get("factors") or {}).get("reversal_score")))
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if f == f else None
+
+
+def hay(item: dict[str, Any]) -> str:
+    return (
+        f"{item.get('symbol') or ''} {item.get('code') or ''} {item.get('id') or ''} "
+        f"{item.get('name') or ''} {item.get('sub_category') or ''}"
+    ).lower()
+
+
+def pick_search_keyword(pool: list[dict], extras: list[dict]) -> tuple[str, list[str], list[str]]:
+    """Pick a keyword hitting >=1 in-pool and >=1 extra ETF (prefer >=2 in-pool hits)."""
+    tokens: list[str] = []
+    for ex in extras:
+        sub = str(ex.get("sub_category") or "")
+        if sub:
+            tokens.append(sub)
+        name = str(ex.get("name") or "").replace("ETF", "")
+        for i in range(len(name) - 1):
+            tokens.append(name[i : i + 2])
+    best: tuple[int, str, list[str], list[str]] | None = None
+    for tok in dict.fromkeys(tokens):
+        t = tok.lower().strip()
+        if len(t) < 2 or t.isdigit():
+            continue
+        pin = [str(it["id"]) for it in pool if t in hay(it)]
+        pex = [str(it["id"]) for it in extras if t in hay(it)]
+        if pin and pex:
+            score = (0 if len(pin) >= 2 else 10) + len(pin) + len(pex)
+            if best is None or score < best[0]:
+                best = (score, tok, pin, pex)
+    if best is None:
+        raise RuntimeError("no keyword hits both in-pool and extra ETFs")
+    return best[1], best[2], best[3]
+
+
+def check_pattern_line_starts() -> dict[str, Any]:
+    """tb line must start at the first top/bottom (points[1] if a P0 origin exists), mm at neckline start."""
+    checked, bad = 0, []
+    for sub in ("symbols", "symbols_extra"):
+        for f in sorted((DATA_DIR / sub).glob("*.json")):
+            j = load_json(f)
+            for tf, td in (j.get("timeframes") or {}).items():
+                pats = {p.get("id"): p for p in td.get("patterns") or []}
+                for lv in td.get("key_levels") or []:
+                    pat = pats.get(lv.get("pattern_id"))
+                    if not pat:
+                        continue
+                    if lv.get("type") == "pattern_top_bottom":
+                        pts = pat.get("points") or []
+                        exp = (pts[1] if "origin_price" in pat and len(pts) > 1 else pts[0])["ts"] if pts else None
+                    elif lv.get("type") == "pattern_measured_move":
+                        nk = pat.get("neckline_points") or []
+                        exp = nk[0]["ts"] if nk else None
+                    else:
+                        continue
+                    checked += 1
+                    if lv.get("start_ts") != exp:
+                        bad.append(f"{sub}/{f.stem} {tf} {lv.get('id')} start={lv.get('start_ts')} expected={exp}")
+    return {"checked": checked, "bad_count": len(bad), "bad": bad}
+
+
+# ---------------------------------------------------------------------------------------------
+# UI helpers
+# ---------------------------------------------------------------------------------------------
+
+
+def wait_for_server(url: str, timeout_sec: float = 20.0) -> None:
     deadline = time.time() + timeout_sec
-    last_err: Exception | None = None
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    last: Exception | None = None
     while time.time() < deadline:
         try:
-            with opener.open(f"{url}/api/status", timeout=2.0) as resp:
+            with opener.open(f"{url}/index.html", timeout=2.0) as resp:
                 if resp.status == 200:
-                    return json.loads(resp.read().decode("utf-8"))
+                    return
         except Exception as exc:  # noqa: BLE001
-            last_err = exc
+            last = exc
             time.sleep(0.3)
-    raise RuntimeError(f"Server did not become ready within {timeout_sec}s: {last_err}")
+    raise RuntimeError(f"static server not ready: {last}")
+
+
+def two_raf(page: Page) -> None:
+    page.evaluate(JS_TWO_RAF)
+
+
+def active_tf(page: Page) -> str | None:
+    return page.locator("#tfSwitcher .tf-btn.active").get_attribute("data-tf")
 
 
 def switch_board(page: Page, board: str) -> None:
-    tab = page.locator(f'#boardTabs .board-tab[data-board="{board}"]')
-    tab.wait_for(state="visible", timeout=5000)
-    tab.click()
+    if page.locator("#boardTabs .board-tab.active").get_attribute("data-board") == board:
+        return
+    page.locator(f'#boardTabs .board-tab[data-board="{board}"]').click()
     page.wait_for_function(
-        f"document.querySelector('#boardTabs .board-tab.active')?.dataset.board === '{board}'",
-        timeout=5000,
+        f"document.querySelector('#boardTabs .board-tab.active')?.dataset.board === '{board}'", timeout=5000
     )
-    page.locator("#chartLoading").wait_for(state="hidden", timeout=8000)
-    page.wait_for_timeout(450)
+    page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+    page.wait_for_timeout(400)
 
 
-def select_symbol_in_ui(page: Page, symbol: str) -> float:
-    search = page.locator("#searchInput")
-    search.fill("")
-    search.fill(symbol)
+def clear_search(page: Page) -> None:
+    s = page.locator("#searchInput")
+    s.fill("")
+    page.wait_for_timeout(120)
+
+
+def select_symbol(page: Page, symbol: str, use_search: bool = True) -> None:
+    if use_search:
+        page.locator("#searchInput").fill(symbol)
     item = page.locator(f'.etf-item[data-symbol="{symbol}"]').first
-    item.wait_for(state="visible", timeout=5000)
-    t0 = time.perf_counter()
+    item.wait_for(state="visible", timeout=8000)
     item.click()
     page.wait_for_function(
-        f"document.querySelector('.etf-item.active')?.dataset.symbol === '{symbol}'",
-        timeout=5000,
+        f"document.querySelector('.etf-item.active')?.dataset.symbol === '{symbol}'", timeout=8000
     )
-    page.locator("#chartLoading").wait_for(state="hidden", timeout=8000)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    page.wait_for_timeout(550)
-    search.fill("")
-    page.wait_for_timeout(150)
-    return elapsed_ms
+    page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+    page.wait_for_timeout(450)
+    if use_search:
+        clear_search(page)
+    page.evaluate("() => document.activeElement && document.activeElement.blur()")
 
 
 def switch_timeframe(page: Page, tf: str) -> None:
-    btn = page.locator(f'#tfSwitcher .tf-btn[data-tf="{tf}"]')
-    btn.click()
+    page.locator(f'#tfSwitcher .tf-btn[data-tf="{tf}"]').click()
     page.wait_for_function(
-        f"document.querySelector('#tfSwitcher .tf-btn.active')?.dataset.tf === '{tf}'",
-        timeout=5000,
+        f"document.querySelector('#tfSwitcher .tf-btn.active')?.dataset.tf === '{tf}'", timeout=5000
     )
-    page.wait_for_timeout(550)
+    page.wait_for_timeout(450)
+
+
+def set_viewport(page: Page, bars: str) -> None:
+    # 视口范围按钮位于「图层 ▾」下拉菜单内：先展开，点击后 Esc 收起
+    if page.locator("#layersMenu").get_attribute("class").find("hidden") >= 0:
+        page.locator("#layersBtn").click()
+        page.wait_for_timeout(150)
+    page.locator(f'#viewportSwitcher .seg-btn[data-bars="{bars}"]').click()
+    page.wait_for_timeout(400)
+    page.keyboard.press("Escape")
+    page.wait_for_timeout(150)
+
+
+def park_mouse(page: Page) -> None:
+    page.mouse.move(5, 995)
+    page.wait_for_timeout(150)
 
 
 def take_shot(page: Page, filename: str) -> str:
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
-    out_path = SCREENSHOT_DIR / filename
-    page.screenshot(path=str(out_path), full_page=False)
-    return str(out_path)
+    out = SCREENSHOT_DIR / filename
+    page.screenshot(path=str(out), full_page=False)
+    return str(out)
 
 
-def check_forbidden_dom_and_sidebar(page: Page) -> list[str]:
-    """Check visible DOM & left sidebar for forbidden legacy/debug/interaction tags."""
-    data = page.evaluate(
+def overlay_state(page: Page) -> dict[str, Any]:
+    return page.evaluate(
         """() => {
-            const innerText = document.body.innerText || '';
-            const textContent = document.body.textContent || '';
-            const sidebarItems = Array.from(document.querySelectorAll('.etf-item')).map(el => ({
-                symbol: el.dataset.symbol || '',
-                text: (el.innerText || '').trim(),
-                html: el.innerHTML || '',
-            }));
-            return { innerText, textContent, sidebarItems };
+            const btn = document.getElementById('higherTfBtn');
+            const chips = Array.from(document.querySelectorAll('#tfOverlayBar .layer-chip'))
+                .filter(c => c.classList.contains('active')).map(c => c.dataset.overlay).sort();
+            const prim = window.__auditTpPrim;
+            const zz = prim ? Array.from(new Set((prim._zigzags || []).map(z => z.tf))).sort() : null;
+            const pats = prim ? Array.from(new Set((prim._patterns || []).map(p => p.timeframe))).sort() : null;
+            const lvs = prim ? Array.from(new Set((prim._keyLevels || []).map(l => l.timeframe).filter(Boolean))).sort() : null;
+            return {
+                tf: document.querySelector('#tfSwitcher .tf-btn.active')?.dataset.tf,
+                btnDisabled: btn ? btn.disabled : null,
+                btnActive: btn ? btn.classList.contains('active-higher') : null,
+                activeChips: chips,
+                zigzagTfs: zz,
+                patternTfs: pats,
+                levelTfs: lvs,
+            };
         }"""
     )
-    patterns = [
-        ("EMA", r"\bEMA\b"),
-        ("ATR(14)", r"ATR\s*\(\s*14\s*\)"),
-        ("近价容差", r"近价容差"),
-        ("W:/D:/H:", r"(?:^|\s)[WDH]:"),
-        ("N触", r"\d+\s*触"),
-        ("Nbar", r"\d+\s*bar\b"),
-        ("顶底", r"顶底"),
-        ("假突破", r"假突破"),
-        ("突破回踩", r"突破回踩"),
-    ]
-    findings: list[str] = []
-    for label, pat in patterns:
-        for scope_name, text in (("innerText", data["innerText"]), ("textContent", data["textContent"])):
-            m = re.search(pat, text, flags=re.IGNORECASE)
-            if m:
-                start = max(0, m.start() - 20)
-                end = min(len(text), m.end() + 20)
-                snippet = text[start:end].replace("\n", " ").strip()
-                findings.append(f"[{scope_name}] matched {label}: ...{snippet}...")
 
-    # Verify minimal left sidebar rows: only name, code, price, pct
-    for item in data["sidebarItems"][:20]:
-        lines = [ln.strip() for ln in item["text"].splitlines() if ln.strip()]
-        if len(lines) > 4:
-            findings.append(f"Sidebar item {item['symbol']} has too many text lines ({len(lines)}): {lines}")
-        for bad in ("假突破", "突破回踩", "EMA", "ATR", "W:", "D:", "H:", "评分", "共振"):
-            if bad in item["text"]:
-                findings.append(f"Sidebar item {item['symbol']} contains forbidden token '{bad}': {item['text']}")
-    return findings
+
+def list_dom_items(page: Page) -> list[dict[str, Any]]:
+    return page.evaluate(
+        """() => Array.from(document.querySelectorAll('#etfList .etf-item')).map(el => ({
+            id: el.dataset.symbol,
+            extra: Boolean(el.querySelector('.extra-badge')),
+        }))"""
+    )
 
 
 def verify_1h_zigzag_alignment(page: Page) -> dict[str, Any]:
-    """Check 1h/1d/1w ZigZag visible vertices in 1h view against real 1h candle x & high/low."""
+    """1h view: every visible ZigZag vertex must sit on a real 1h candle x (<=0.5px) and its high/low."""
     return page.evaluate(
         """() => {
             const chart = window.__auditChart;
             const tpPrim = window.__auditTpPrim;
             const container = document.getElementById('chartContainer');
             if (!chart || !tpPrim || !tpPrim._renderData || !container) {
-                return {
-                    ok: false,
-                    reason: 'missing chart, __auditTpPrim, _renderData, or chartContainer',
-                    hasChart: Boolean(chart),
-                    hasTpPrim: Boolean(tpPrim),
-                    hasRenderData: Boolean(tpPrim && tpPrim._renderData),
-                };
+                return { ok: false, reason: 'missing chart/__auditTpPrim/_renderData' };
             }
             const tsApi = chart.timeScale();
             const chartWidth = container.getBoundingClientRect().width;
-            const bars = Array.isArray(tpPrim._bars) && tpPrim._bars.length > 0
-                ? tpPrim._bars
-                : (window.__auditBars || []);
+            const bars = Array.isArray(tpPrim._bars) && tpPrim._bars.length > 0 ? tpPrim._bars : (window.__auditBars || []);
             const zigzags = tpPrim._renderData.zigzags || [];
-
             const candleCoords = [];
             for (const b of bars) {
                 const cx = tsApi.timeToCoordinate(b.time);
                 if (cx !== null && cx !== undefined && Number.isFinite(cx)) {
-                    candleCoords.push({
-                        time: b.time,
-                        x: cx,
-                        high: Number(b.high),
-                        low: Number(b.low),
-                    });
+                    candleCoords.push({ time: b.time, x: cx, high: Number(b.high), low: Number(b.low) });
                 }
             }
-
             const firstBarTs = (bars.length > 0 && typeof bars[0].time === 'number') ? bars[0].time : null;
-
-            let maxDx = 0;
-            let maxPriceErrPct = 0;
-            let vertexCount = 0;
-            let preRangeAnchors = 0;
-            const tfsPresent = [];
+            let maxDx = 0, maxPriceErrPct = 0, vertexCount = 0, preRangeAnchors = 0;
             const byTf = {};
             const badVertices = [];
-
             for (const zz of zigzags) {
                 const tf = zz.tf || 'unknown';
-                if (!tfsPresent.includes(tf)) tfsPresent.push(tf);
-                const tfStats = { visibleVertices: 0, preRangeAnchors: 0, maxDx: 0, maxPriceErrPct: 0 };
+                const st = byTf[tf] || (byTf[tf] = { visibleVertices: 0, maxDx: 0, maxPriceErrPct: 0 });
                 for (const pt of (zz.pts || [])) {
                     if (pt.x === null || pt.x === undefined || !Number.isFinite(pt.x)) continue;
                     if (pt.x < 0 || pt.x > chartWidth) continue;
                     if (firstBarTs !== null && pt.ts !== null && pt.ts !== undefined && pt.ts < firstBarTs) {
-                        preRangeAnchors += 1;
-                        tfStats.preRangeAnchors += 1;
-                        continue;
+                        preRangeAnchors += 1; continue;
                     }
-
-                    let bestCandle = null;
-                    let minDx = Infinity;
+                    let best = null, minDx = Infinity;
                     for (const c of candleCoords) {
                         const dx = Math.abs(pt.x - c.x);
-                        if (dx < minDx) {
-                            minDx = dx;
-                            bestCandle = c;
-                        }
+                        if (dx < minDx) { minDx = dx; best = c; }
                     }
-
-                    vertexCount += 1;
-                    tfStats.visibleVertices += 1;
-
-                    if (!bestCandle) {
-                        badVertices.push({ tf, pt, reason: 'no candleCoords' });
-                        continue;
-                    }
-
-                    const refPrice = pt.type === 'high' ? bestCandle.high : bestCandle.low;
+                    vertexCount += 1; st.visibleVertices += 1;
+                    if (!best) { badVertices.push({ tf, reason: 'no candle' }); continue; }
+                    const ref = pt.type === 'high' ? best.high : best.low;
                     const denom = Math.abs(pt.price) > 0 ? Math.abs(pt.price) : 1;
-                    const priceErrPct = (Math.abs(refPrice - pt.price) / denom) * 100;
-
-                    if (minDx > maxDx) maxDx = minDx;
-                    if (priceErrPct > maxPriceErrPct) maxPriceErrPct = priceErrPct;
-                    if (minDx > tfStats.maxDx) tfStats.maxDx = minDx;
-                    if (priceErrPct > tfStats.maxPriceErrPct) tfStats.maxPriceErrPct = priceErrPct;
-
-                    if (minDx > 0.5 || priceErrPct > 0.5) {
-                        badVertices.push({
-                            tf,
-                            type: pt.type,
-                            ptX: pt.x,
-                            ptPrice: pt.price,
-                            ptTime: pt.time,
-                            candleX: bestCandle.x,
-                            candleTime: bestCandle.time,
-                            candleHigh: bestCandle.high,
-                            candleLow: bestCandle.low,
-                            dx: minDx,
-                            priceErrPct,
-                        });
+                    const errPct = Math.abs(ref - pt.price) / denom * 100;
+                    maxDx = Math.max(maxDx, minDx); maxPriceErrPct = Math.max(maxPriceErrPct, errPct);
+                    st.maxDx = Math.max(st.maxDx, minDx); st.maxPriceErrPct = Math.max(st.maxPriceErrPct, errPct);
+                    if (minDx > 0.5 || errPct > 0.5) {
+                        badVertices.push({ tf, type: pt.type, ptX: pt.x, ptPrice: pt.price, candleTime: best.time,
+                                           candleHigh: best.high, candleLow: best.low, dx: minDx, errPct });
                     }
                 }
-                byTf[tf] = tfStats;
             }
-
             return {
                 ok: vertexCount > 0 && candleCoords.length > 0 && badVertices.length === 0,
-                chartWidth,
-                barsCount: bars.length,
-                candleCoordsCount: candleCoords.length,
-                tfsPresent,
-                vertexCount,
-                preRangeAnchors,
-                max_dx: Number(maxDx.toFixed(6)),
-                max_price_err_pct: Number(maxPriceErrPct.toFixed(6)),
-                by_tf: byTf,
-                bad_vertices: badVertices.slice(0, 10),
+                barsCount: bars.length, vertexCount, preRangeAnchors,
+                max_dx: Number(maxDx.toFixed(6)), max_price_err_pct: Number(maxPriceErrPct.toFixed(6)),
+                by_tf: byTf, bad_vertices: badVertices.slice(0, 8),
             };
         }"""
     )
 
 
-def verify_zigzag_pixel_alignment(page: Page) -> dict[str, Any]:
-    """Check 1d rendered ZigZag vertices x vs timeScale.timeToCoordinate(bar.time) < 0.5px."""
-    return page.evaluate(
-        """() => {
-            const chart = window.__auditChart;
-            const reg = window.PAHitRegistry;
-            if (!chart || !reg || !reg._sources) {
-                return { ok: false, reason: 'missing chart or PAHitRegistry._sources' };
+JS_PATTERN_HIT_CANDIDATES = """
+() => {
+    const el = document.getElementById('chartContainer');
+    const reg = window.PAHitRegistry;
+    if (!el || !reg || !reg._sources) return [];
+    const rect = el.getBoundingClientRect();
+    const W = rect.width - 90, H = rect.height - 40;
+    const entries = [];
+    for (const [src, list] of reg._sources.entries()) for (const e of (list || [])) entries.push([src, e]);
+    const catOf = (lv) => {
+        const id = String(lv.id || '');
+        const m = /_pat_(tb|neck|mm|origin|upper|lower)_\\d+$/.exec(id);
+        if (m) return m[1];
+        if (/_pattern_\\d+$/.test(id) || lv.pattern_id) return 'body';
+        const t = String(lv.type || '');
+        if (t.startsWith('pattern_')) return t.replace('pattern_', '');
+        return null;
+    };
+    const pointsOf = (e) => {
+        const out = [];
+        if (e.kind === 'segment') {
+            for (const f of [0.5, 0.35, 0.65, 0.2, 0.8]) out.push([e.x1 + (e.x2 - e.x1) * f, e.y1 + (e.y2 - e.y1) * f]);
+        } else if (e.kind === 'hline') {
+            const x1 = Math.max(e.x1 || 0, 60), x2 = Math.min(e.x2 || W, W);
+            for (const f of [0.5, 0.3, 0.7, 0.15, 0.85]) out.push([x1 + (x2 - x1) * f, e.y]);
+        } else if (e.kind === 'polyline' && Array.isArray(e.pts)) {
+            for (let i = 0; i < e.pts.length - 1; i++) {
+                const a = e.pts[i], b = e.pts[i + 1];
+                out.push([(a.x + b.x) / 2, (a.y + b.y) / 2]);
             }
-            const tsApi = chart.timeScale();
-            const tpEntries = reg._sources.get('tp') || [];
-            const legs1d = tpEntries.filter(e => e && e.level && e.level.kind === 'zigzag_leg' && e.level.timeframe === '1d');
-            const legs1w = tpEntries.filter(e => e && e.level && e.level.kind === 'zigzag_leg' && e.level.timeframe === '1w');
-
-            let maxErrPx = 0;
-            let checkedVertices = 0;
-            const badVertices = [];
-
-            for (const seg of legs1d) {
-                const lv = seg.level;
-                const pairs = [
-                    { x: seg.x1, t: lv.startTime, ts: lv.startTs },
-                    { x: seg.x2, t: lv.endTime, ts: lv.endTs },
-                ];
-                for (const p of pairs) {
-                    const coordX = tsApi.timeToCoordinate(p.t !== undefined ? p.t : p.ts);
-                    if (coordX === null || coordX === undefined || !Number.isFinite(coordX)) continue;
-                    const err = Math.abs(p.x - coordX);
-                    checkedVertices += 1;
-                    if (err > maxErrPx) maxErrPx = err;
-                    if (err >= 0.5) {
-                        badVertices.push({ time: p.t, x: p.x, coordX, err });
-                    }
-                }
+        }
+        return out;
+    };
+    const byCat = {};
+    for (const [src, e] of entries) {
+        if (!e || !e.level) continue;
+        const cat = catOf(e.level);
+        if (!cat || byCat[cat]) continue;
+        for (const [x, y] of pointsOf(e)) {
+            if (!(x > 60 && x < W && y > 30 && y < H)) continue;
+            const hits = reg.hitTest(x, y, 8) || [];
+            if (hits.some(h => h.level && h.level.id === e.level.id)) {
+                byCat[cat] = { cat, src, id: e.level.id, pattern_id: e.level.pattern_id || null,
+                               pageX: rect.left + x, pageY: rect.top + y };
+                break;
             }
+        }
+    }
+    return Object.values(byCat);
+}
+"""
 
-            return {
-                ok: checkedVertices > 0 && badVertices.length === 0,
-                legs1dCount: legs1d.length,
-                legs1wCount: legs1w.length,
-                checkedVertices,
-                maxErrPx,
-                badVertices: badVertices.slice(0, 5),
-            };
-        }"""
-    )
-
-
-def verify_default_layers_and_higher_tf(page: Page) -> dict[str, Any]:
-    """Check only zigzag is overlaid across 1w+1d by default, other 1w structures off, fib/MA off, vol on."""
-    return page.evaluate(
-        """() => {
-            const reg = window.PAHitRegistry;
-            const tpEntries = (reg && reg._sources && reg._sources.get('tp')) || [];
-            const zoneEntries = (reg && reg._sources && reg._sources.get('zones')) || [];
-            const higherBtn = document.getElementById('higherTfBtn');
-            const fibChip = document.querySelector('#layersBar .layer-chip[data-layer="fib"]');
-            const maCheck = document.querySelector('#indicatorMenu input[data-ind="ma"]');
-            const volCheck = document.querySelector('#indicatorMenu input[data-ind="vol"]');
-
-            const weeklyNonZigzag = tpEntries.filter(
-                e => e && e.level && e.level.timeframe === '1w' && e.level.kind !== 'zigzag_leg'
-            ).length + zoneEntries.filter(
-                e => e && e.level && e.level.timeframe === '1w'
-            ).length;
-
-            const defaultFibs = tpEntries.filter(
-                e => e && e.level && String(e.level.type || '').startsWith('fib')
-            ).length;
-
-            const legs1d = tpEntries.filter(e => e && e.level && e.level.kind === 'zigzag_leg' && e.level.timeframe === '1d').length;
-            const legs1w = tpEntries.filter(e => e && e.level && e.level.kind === 'zigzag_leg' && e.level.timeframe === '1w').length;
-
-            return {
-                higherBtnActive: higherBtn ? higherBtn.classList.contains('active-higher') : null,
-                fibChipActive: fibChip ? fibChip.classList.contains('active') : null,
-                maChecked: maCheck ? maCheck.checked : null,
-                volChecked: volCheck ? volCheck.checked : null,
-                legs1d,
-                legs1w,
-                weeklyNonZigzag,
-                defaultFibs,
-            };
-        }"""
-    )
+JS_FOCUSED_PATTERN_IDS = """
+() => {
+    // Replicates trendline_pattern.js updateAllViews() focusedPatternIds derivation on live primitive state.
+    const prim = window.__auditTpPrim;
+    if (!prim) return { err: 'no prim' };
+    const focusedIds = prim._opts && prim._opts.focusedIds;
+    const out = new Set();
+    const extract = (id, explicit) => {
+        if (explicit) return explicit;
+        const m = /^(.+)_pat_(?:tb|neck|mm|origin|upper|lower)_(\\d+)$/.exec(String(id || ''));
+        return m ? `${m[1]}_pattern_${m[2]}` : null;
+    };
+    if (focusedIds && focusedIds.size > 0) {
+        const patIds = new Set((prim._patterns || []).map(p => p && p.id).filter(Boolean));
+        const lvById = new Map();
+        for (const lv of (prim._keyLevels || [])) if (lv && lv.id) lvById.set(lv.id, lv);
+        for (const fid of focusedIds) {
+            if (patIds.has(fid)) out.add(fid);
+            const lv = lvById.get(fid);
+            const k = extract(fid, lv && lv.pattern_id);
+            if (k) out.add(k);
+        }
+    }
+    const rd = prim._renderData || {};
+    const focusedRendered = [...(rd.patterns || []), ...(rd.geoPatterns || []), ...(rd.roundingPatterns || []), ...(rd.hLines || [])]
+        .filter(p => p && p.isFocused).length;
+    return { focusedIds: focusedIds ? Array.from(focusedIds) : [], focusedPatternIds: Array.from(out), focusedRendered };
+}
+"""
 
 
-def find_visible_zigzag_leg_midpoint(page: Page) -> dict[str, Any] | None:
-    """Find a visible 1d zigzag_leg midpoint inside chartContainer away from edges."""
-    return page.evaluate(
-        """() => {
-            const el = document.getElementById('chartContainer');
-            const reg = window.PAHitRegistry;
-            if (!el || !reg || !reg._sources) return null;
-            const rect = el.getBoundingClientRect();
-            const tpEntries = reg._sources.get('tp') || [];
-            const candidates = [];
-            for (const e of tpEntries) {
-                if (!e || !e.level || e.level.kind !== 'zigzag_leg' || e.kind !== 'segment') continue;
-                const mx = (e.x1 + e.x2) / 2;
-                const my = (e.y1 + e.y2) / 2;
-                const len = Math.hypot(e.x2 - e.x1, e.y2 - e.y1);
-                if (len < 30) continue;
-                if (mx > 80 && mx < rect.width - 140 && my > 50 && my < rect.height - 180) {
-                    const hits = reg.hitTestCluster(mx, my, 8, 7);
-                    if (hits.length > 0 && hits[0].level && hits[0].level.kind === 'zigzag_leg') {
-                        candidates.push({
-                            id: e.level.id,
-                            tf: e.level.timeframe,
-                            len,
-                            localX: mx,
-                            localY: my,
-                            pageX: rect.left + mx,
-                            pageY: rect.top + my,
-                        });
-                    }
-                }
-            }
-            candidates.sort((a, b) => b.len - a.len);
-            return candidates[0] || null;
-        }"""
-    )
+def hover_pattern_lines(page: Page) -> list[dict[str, Any]]:
+    results = []
+    park_mouse(page)
+    two_raf(page)
+    cands = page.evaluate(JS_PATTERN_HIT_CANDIDATES)
+    for c in cands:
+        page.mouse.move(c["pageX"], c["pageY"])
+        page.wait_for_timeout(120)
+        two_raf(page)
+        page.wait_for_timeout(60)
+        st = page.evaluate(JS_FOCUSED_PATTERN_IDS)
+        results.append({**c, **st, "ok": bool(st.get("focusedPatternIds"))})
+        park_mouse(page)
+        two_raf(page)
+    return results
 
 
-def inspect_vp_and_leg_fib(page: Page) -> dict[str, Any]:
-    return page.evaluate(
-        """() => {
-            const reg = window.PAHitRegistry;
-            const tpEntries = (reg && reg._sources && reg._sources.get('tp')) || [];
-            const vpEntries = (reg && reg._sources && reg._sources.get('vp')) || [];
-            const legFibs = tpEntries
-                .filter(e => e && e.level && String(e.level.id || '').startsWith('leg_fib_'))
-                .map(e => ({ id: e.level.id, label: e.level.label, price: e.level.price_ref }));
-            const vpInfo = vpEntries.map(e => ({
-                id: e.level && e.level.id,
-                label: e.level && e.level.label,
-                price: e.level && e.level.price_ref,
-                kind: e.kind,
-            }));
-            return { legFibs, vpInfo };
-        }"""
-    )
-
-
-def inspect_climax_zones_patterns(page: Page) -> dict[str, Any]:
-    return page.evaluate(
-        """() => {
-            const el = document.getElementById('chartContainer');
-            const rect = el ? el.getBoundingClientRect() : { width: 1400, height: 900 };
-            const reg = window.PAHitRegistry;
-            const tpEntries = (reg && reg._sources && reg._sources.get('tp')) || [];
-            const zoneEntries = (reg && reg._sources && reg._sources.get('zones')) || [];
-            const climaxEntries = (reg && reg._sources && reg._sources.get('climax')) || [];
-
-            const labels = [];
-            for (const e of [...tpEntries, ...zoneEntries, ...climaxEntries]) {
-                if (e && e.level && e.level.label) labels.push(e.level.label);
-            }
-            const uniqueLabels = Array.from(new Set(labels));
-
-            const climaxOut = climaxEntries.map(e => ({
-                x1: e.x1, y1: e.y1, x2: e.x2, y2: e.y2,
-                top: Math.min(e.y1, e.y2),
-                bottom: Math.max(e.y1, e.y2),
-                heightRatio: Math.abs(e.y2 - e.y1) / rect.height,
-                bottomRatio: Math.max(e.y1, e.y2) / rect.height,
-            }));
-
-            const zonesOut = zoneEntries.map(e => ({
-                label: e.level && e.level.label,
-                widthRatio: Math.abs(e.x2 - e.x1) / rect.width,
-                heightRatio: Math.abs(e.y2 - e.y1) / rect.height,
-            }));
-
-            const patternLabels = uniqueLabels.filter(
-                l => l.includes('顶') || l.includes('底') || l.includes('颈线') || l.includes('目标')
-            );
-
-            return {
-                chartWidth: rect.width,
-                chartHeight: rect.height,
-                uniqueLabels,
-                patternLabels,
-                climaxCount: climaxOut.length,
-                climaxMaxBottomRatio: climaxOut.reduce((m, c) => Math.max(m, c.bottomRatio), 0),
-                zonesCount: zonesOut.length,
-                zones: zonesOut,
-            };
-        }"""
-    )
-
-
-def find_blank_point(page: Page) -> dict[str, float]:
-    return page.evaluate(
-        """() => {
-            const el = document.getElementById('chartContainer');
-            const rect = el.getBoundingClientRect();
-            const reg = window.PAHitRegistry;
-            for (let y = 30; y < rect.height - 200; y += 16) {
-                for (let x = 50; x < rect.width - 140; x += 60) {
-                    const hits = reg ? reg.hitTestCluster(x, y, 14, 10) : [];
-                    if (!hits || hits.length === 0) {
-                        return { pageX: rect.left + x, pageY: rect.top + y };
-                    }
-                }
-            }
-            return { pageX: rect.left + 40, pageY: rect.top + 40 };
-        }"""
-    )
+# ---------------------------------------------------------------------------------------------
+# Main audit
+# ---------------------------------------------------------------------------------------------
 
 
 def run_audit() -> dict[str, Any]:
+    report = load_json(DATA_DIR / "latest_report.json")
+    pool_etf: list[dict] = report["boards"]["etf"]
+    pool_by_id = {str(it["id"]): it for it in pool_etf}
+    extra_raw = load_json(DATA_DIR / "etf_extra_index.json")
+    extras: list[dict] = extra_raw if isinstance(extra_raw, list) else extra_raw.get("items", [])
+    extra_by_id = {str(it["id"]): it for it in extras}
+
     env = os.environ.copy()
     env["PYTHONUTF8"] = "1"
-    env["NO_PROXY"] = "127.0.0.1,localhost"
-    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        env.pop(k, None)
-
     proc = subprocess.Popen(
-        [sys.executable, "-m", "src.pipeline.server", "--host", HOST, "--port", str(PORT)],
+        [sys.executable, "-m", "http.server", str(PORT), "--bind", HOST, "--directory", str(WEB_DIR)],
         cwd=str(ROOT_DIR),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
         env=env,
     )
 
@@ -537,94 +514,344 @@ def run_audit() -> dict[str, Any]:
     page_errors: list[str] = []
     request_failures: list[str] = []
     http_errors: list[str] = []
-    screenshots: list[dict[str, str]] = []
+    net: list[str] = []
     failures: list[str] = []
     metrics: dict[str, Any] = {}
+    screenshots: list[dict[str, str]] = []
+
+    def fail(tag: str, msg: Any) -> None:
+        failures.append(f"[{tag}] {msg}")
+
+    def net_since(idx: int, pattern: str) -> list[str]:
+        rx = re.compile(pattern)
+        return [u for u in net[idx:] if rx.search(u)]
+
+    # ---------- 0. Data invariant: pattern lines "有始有终" (2026-12-12 #186/#190) ----------
+    ls = check_pattern_line_starts()
+    metrics["pattern_line_starts"] = {k: v for k, v in ls.items() if k != "bad"}
+    if ls["bad"]:
+        fail("LineStart", ls["bad"][:5])
 
     try:
-        status_meta = wait_for_server(BASE_URL, timeout_sec=25.0)
-        assert status_meta.get("status") == "ok", f"Unexpected /api/status: {status_meta}"
-
+        wait_for_server(BASE_URL)
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True, args=["--no-proxy-server"])
             context = browser.new_context(viewport={"width": 1600, "height": 1000})
             page = context.new_page()
             page.add_init_script(AUDIT_INIT_SCRIPT)
+            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+            page.on("pageerror", lambda e: page_errors.append(str(e)))
+            page.on("requestfailed", lambda r: request_failures.append(f"{r.method} {r.url}: {r.failure}"))
+            page.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+            page.on("request", lambda r: net.append(r.url))
 
-            page.on(
-                "console",
-                lambda msg: console_errors.append(msg.text) if msg.type == "error" else None,
-            )
-            page.on("pageerror", lambda err: page_errors.append(str(err)))
-            page.on(
-                "requestfailed",
-                lambda req: request_failures.append(f"{req.method} {req.url}: {req.failure}"),
-            )
-            page.on(
-                "response",
-                lambda resp: http_errors.append(f"{resp.status} {resp.url}")
-                if resp.status >= 400
-                else None,
-            )
+            t_load0 = time.perf_counter()
+            page.goto(BASE_URL + "/", wait_until="load", timeout=30000)
+            page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            metrics["first_paint_list_s"] = round(time.perf_counter() - t_load0, 3)
 
-            page.goto(BASE_URL, wait_until="networkidle", timeout=20000)
-            page.locator(".etf-item").first.wait_for(state="visible", timeout=10000)
-            page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
-            page.wait_for_timeout(700)
+            # Wait for bundle_etf preload -> IndexedDB, and extra index meta
+            idb: dict[str, Any] = {}
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                idb = page.evaluate(JS_IDB_STATE)
+                keys = idb.get("metaKeys") or []
+                if (idb.get("symbols") or 0) >= len(pool_etf) and "board_loaded_etf" in keys and "etf_extra_index" in keys:
+                    break
+                page.wait_for_timeout(500)
+            metrics["bundle_preload_s"] = round(time.perf_counter() - t_load0, 3)
+            metrics["idb_after_preload"] = idb
+            if "board_loaded_etf" not in (idb.get("metaKeys") or []):
+                fail("Cache", f"bundle_etf not persisted to IndexedDB: {idb}")
+            metrics["bundle_etf_requests_first_load"] = len(net_since(0, r"/data/bundle_etf\.json"))
+            page.wait_for_timeout(1500)  # let in-memory warm finish
 
-            targets = [
-                {"board": "etf", "symbol": "159851", "shot": "audit_v7_1h_159851.png", "desc": "ETF 159851 1H 视图"},
-                {"board": "etf", "symbol": "588000", "shot": None, "desc": "ETF 588000 1H 视图"},
-                {"board": "sector", "symbol": "sec_sz399438", "shot": None, "desc": "行业板块 sec_sz399438 1H 视图"},
-                {"board": "index", "symbol": "idx_usGSPC", "shot": "audit_v7_1h_usGSPC.png", "desc": "主要指数 idx_usGSPC 1H 视图"},
-            ]
+            # ---------- 1. Timeframe switching ----------
+            first_sym = page.locator(".etf-item.active").get_attribute("data-symbol")
+            sym_file = load_json(DATA_DIR / "symbols" / f"{first_sym}.json")
+            tf_bars: dict[str, Any] = {}
+            for tf in ["1M", "1w", "1d", "1h"]:
+                switch_timeframe(page, tf)
+                n = page.evaluate("() => (window.__auditBars || []).length")
+                exp = len((sym_file["timeframes"].get(tf) or {}).get("bars") or [])
+                tf_bars[tf] = {"rendered": n, "expected": exp}
+                if active_tf(page) != tf or n <= 0 or n != exp:
+                    fail("TF switch", f"{first_sym} {tf}: rendered={n} expected={exp} active={active_tf(page)}")
+            metrics["tf_switch"] = {"symbol": first_sym, "bars": tf_bars}
 
-            current_board = "etf"
-            per_symbol: dict[str, Any] = {}
-
-            for tgt in targets:
-                board = tgt["board"]
-                sym = tgt["symbol"]
-                if board != current_board:
-                    switch_board(page, board)
-                    current_board = board
-                select_symbol_in_ui(page, sym)
-                switch_timeframe(page, "1h")
-                page.wait_for_timeout(300)
-
-                res = verify_1h_zigzag_alignment(page)
-                per_symbol[sym] = res
-                if not res.get("ok"):
-                    failures.append(f"[1H ZigZag Align] {sym} failed: {res}")
-
-                if tgt["shot"]:
-                    screenshots.append({
-                        "file": take_shot(page, tgt["shot"]),
-                        "desc": tgt["desc"],
-                    })
-
-            metrics["per_symbol_1h"] = per_symbol
-
-            # Check 1d / 1w switching and keyboard shortcuts without errors
-            switch_board(page, "etf")
-            select_symbol_in_ui(page, "588000")
+            # ---------- 2. Keyboard ArrowLeft/ArrowRight cycling ----------
             switch_timeframe(page, "1d")
-            switch_timeframe(page, "1w")
+            page.evaluate("() => document.activeElement && document.activeElement.blur()")
+            seq_right, seq_left = [], []
+            for _ in range(4):
+                page.keyboard.press("ArrowRight")
+                page.wait_for_timeout(250)
+                seq_right.append(active_tf(page))
+            for _ in range(4):
+                page.keyboard.press("ArrowLeft")
+                page.wait_for_timeout(250)
+                seq_left.append(active_tf(page))
+            metrics["keyboard"] = {"right_from_1d": seq_right, "left_from_1d": seq_left}
+            if seq_right != ["1h", "1M", "1w", "1d"] or seq_left != ["1w", "1M", "1h", "1d"]:
+                fail("Keyboard", metrics["keyboard"])
 
-            # Keyboard shortcuts: ArrowLeft/ArrowRight (timeframe), Ctrl+ArrowLeft/ArrowRight (board)
-            page.keyboard.press("ArrowLeft")
-            page.wait_for_timeout(350)
-            page.keyboard.press("ArrowRight")
-            page.wait_for_timeout(350)
-            page.keyboard.press("Control+ArrowRight")
-            page.wait_for_timeout(450)
-            page.keyboard.press("Control+ArrowLeft")
-            page.wait_for_timeout(450)
+            # ---------- 3. Single-step 大周期 ----------
+            hi: dict[str, Any] = {}
+            switch_timeframe(page, "1h")
+            st0 = overlay_state(page)
+            if st0["btnActive"]:
+                page.locator("#higherTfBtn").click()
+                two_raf(page)
+            page.locator("#higherTfBtn").click()
+            page.wait_for_timeout(200)
+            two_raf(page)
+            expect = {"1h": ["1d", "1h"], "1d": ["1d", "1w"], "1w": ["1M", "1w"], "1M": ["1M"]}
+            for tf in ["1h", "1d", "1w", "1M"]:
+                if tf != "1h":
+                    switch_timeframe(page, tf)
+                    two_raf(page)
+                st = overlay_state(page)
+                hi[tf] = st
+                allowed = set(expect[tf])
+                if st["activeChips"] != expect[tf]:
+                    fail("HigherTF", f"{tf}: active overlay chips {st['activeChips']} != {expect[tf]}")
+                if tf == "1M":
+                    if not st["btnDisabled"]:
+                        fail("HigherTF", "1M: 大周期 button not disabled")
+                else:
+                    if not st["btnActive"]:
+                        fail("HigherTF", f"{tf}: 大周期 button not active")
+                    if sorted(st["zigzagTfs"] or []) != expect[tf]:
+                        fail("HigherTF", f"{tf}: zigzag tfs {st['zigzagTfs']} != {expect[tf]}")
+                for k in ("patternTfs", "levelTfs"):
+                    extra_tfs = set(st[k] or []) - allowed
+                    if extra_tfs:
+                        fail("HigherTF", f"{tf}: {k} contain non-allowed {sorted(extra_tfs)}")
+            switch_timeframe(page, "1d")
+            page.locator("#higherTfBtn").click()  # turn off
+            two_raf(page)
+            hi["off_1d"] = overlay_state(page)
+            if hi["off_1d"]["btnActive"] or hi["off_1d"]["activeChips"] != ["1d"]:
+                fail("HigherTF", f"turn-off failed: {hi['off_1d']}")
+            metrics["higher_tf"] = hi
 
-            metrics["keyboard_check"] = {
-                "active_board": page.locator("#boardTabs .board-tab.active").get_attribute("data-board"),
-                "active_tf": page.locator("#tfSwitcher .tf-btn.active").get_attribute("data-tf"),
+            # ---------- 4. Sorting (4 keys x 2 directions) ----------
+            clear_search(page)
+            sort_res: dict[str, Any] = {}
+            for key in ["score", "change_pct", "momentum", "reversal"]:
+                for click_no in (1, 2):
+                    page.locator(f'#sortBar .sort-btn[data-sort="{key}"]').click()
+                    page.wait_for_timeout(150)
+                    txt = page.locator(f'#sortBar .sort-btn[data-sort="{key}"]').inner_text()
+                    direction = "asc" if "↑" in txt else "desc"
+                    ids = [d["id"] for d in list_dom_items(page)]
+                    vals = [sort_value(pool_by_id[i], key) if i in pool_by_id else None for i in ids]
+                    nn = [v for v in vals if v is not None]
+                    first_null = next((ix for ix, v in enumerate(vals) if v is None), len(vals))
+                    nulls_tail = all(v is None for v in vals[first_null:])
+                    if direction == "desc":
+                        mono = all(nn[i] >= nn[i + 1] for i in range(len(nn) - 1))
+                    else:
+                        mono = all(nn[i] <= nn[i + 1] for i in range(len(nn) - 1))
+                    ok = mono and nulls_tail and len(ids) == len(pool_etf) and set(ids) == set(pool_by_id)
+                    sort_res[f"{key}#{click_no}"] = {
+                        "dir": direction, "n": len(ids), "nulls": len(vals) - len(nn), "monotone": mono,
+                        "head": nn[:3], "tail": nn[-3:],
+                    }
+                    if not ok:
+                        fail("Sort", f"{key} click{click_no} dir={direction} mono={mono} nulls_tail={nulls_tail} n={len(ids)}")
+                prev = sort_res.get(f"{key}#1", {}).get("dir")
+                if prev == sort_res[f"{key}#2"]["dir"]:
+                    fail("Sort", f"{key}: second click did not flip direction")
+            # restore default: 关键度 desc
+            page.locator('#sortBar .sort-btn[data-sort="score"]').click()
+            page.wait_for_timeout(100)
+            if "↑" in page.locator('#sortBar .sort-btn[data-sort="score"]').inner_text():
+                page.locator('#sortBar .sort-btn[data-sort="score"]').click()
+            metrics["sort"] = sort_res
+
+            # ---------- 5. Cached switching speed (10 ETFs, 0 symbols/*.json) ----------
+            switch_timeframe(page, "1d")
+            cur = page.locator(".etf-item.active").get_attribute("data-symbol")
+            dom_ids = [d["id"] for d in list_dom_items(page)]
+            ten = [i for i in dom_ids if i != cur][:10]
+            mark = len(net)
+            timings = []
+            for sym in ten:
+                code = str(pool_by_id[sym].get("code") or sym)
+                r = page.evaluate(
+                    """async ([sym, code]) => {
+                        const el = document.querySelector(`.etf-item[data-symbol="${sym}"]`);
+                        el.scrollIntoView({ block: 'nearest' });
+                        await new Promise(r => requestAnimationFrame(() => r()));
+                        const n0 = window.__auditSetDataCount || 0;
+                        const t0 = performance.now();
+                        el.click();
+                        let ok = false;
+                        for (let i = 0; i < 200; i++) {
+                            await new Promise(r => requestAnimationFrame(() => r()));
+                            if (document.getElementById('hdrCode').textContent === code && (window.__auditSetDataCount || 0) > n0) { ok = true; break; }
+                        }
+                        return { ms: performance.now() - t0, ok, bars: (window.__auditBars || []).length };
+                    }""",
+                    [sym, code],
+                )
+                timings.append({"symbol": sym, **r})
+                page.wait_for_timeout(120)
+            sym_reqs = net_since(mark, r"/data/symbols/[^/]+\.json")
+            avg_ms = sum(t["ms"] for t in timings) / max(1, len(timings))
+            metrics["cache_switch"] = {
+                "avg_ms": round(avg_ms, 2),
+                "max_ms": round(max(t["ms"] for t in timings), 2),
+                "symbols_requests": len(sym_reqs),
+                "all_rendered": all(t["ok"] for t in timings),
+                "timings": [(t["symbol"], round(t["ms"], 1)) for t in timings],
             }
+            if avg_ms >= 50 or sym_reqs or not all(t["ok"] for t in timings):
+                fail("CacheSwitch", metrics["cache_switch"])
+
+            # ---------- 6. Extra-pool ETF search ----------
+            clear_search(page)
+            empty = list_dom_items(page)
+            metrics["search_empty"] = {"n": len(empty), "extra": sum(1 for d in empty if d["extra"])}
+            if len(empty) != 120 or any(d["extra"] for d in empty):
+                fail("Search", f"empty search should list 120 in-pool only: {metrics['search_empty']}")
+            kw, exp_in, exp_ex = pick_search_keyword(pool_etf, extras)
+            page.locator("#searchInput").fill(kw)
+            page.wait_for_timeout(300)
+            items = list_dom_items(page)
+            flags = [d["extra"] for d in items]
+            first_extra = flags.index(True) if True in flags else len(flags)
+            order_ok = all(flags[first_extra:]) and not any(flags[:first_extra])
+            dom_in = [d["id"] for d in items if not d["extra"]]
+            dom_ex = [d["id"] for d in items if d["extra"]]
+            badge_consistent = all((d["id"] in extra_by_id) == d["extra"] for d in items)
+            metrics["search_kw"] = {
+                "keyword": kw, "in_pool": dom_in, "extra": dom_ex, "order_ok": order_ok,
+                "expected_in": sorted(exp_in), "expected_extra": sorted(exp_ex), "badge_consistent": badge_consistent,
+            }
+            if not order_ok or sorted(dom_in) != sorted(exp_in) or sorted(dom_ex) != sorted(exp_ex) or not badge_consistent:
+                fail("Search", metrics["search_kw"])
+            if dom_ex:
+                ex_id = dom_ex[0]
+                mark = len(net)
+                page.locator(f'.etf-item[data-symbol="{ex_id}"]').click()
+                page.wait_for_function(
+                    f"document.getElementById('hdrCode').textContent === '{extra_by_id[ex_id].get('code') or ex_id}'",
+                    timeout=10000,
+                )
+                page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+                page.wait_for_timeout(700)
+                nbars = page.evaluate("() => (window.__auditBars || []).length")
+                ex_reqs = net_since(mark, rf"/data/symbols_extra/{ex_id}\.json")
+                metrics["search_extra_click"] = {"id": ex_id, "name": extra_by_id[ex_id].get("name"), "bars": nbars,
+                                                 "symbols_extra_requests": len(ex_reqs)}
+                if nbars <= 0 or not ex_reqs:
+                    fail("Search", f"extra ETF render failed: {metrics['search_extra_click']}")
+                park_mouse(page)
+                screenshots.append({"file": take_shot(page, "audit_v9_extra_search.png"),
+                                    "desc": f"搜索'{kw}' 库内+库外，选中库外 {ex_id}"})
+            clear_search(page)
+
+            # ---------- 7. 1d full-history lazy load ----------
+            switch_board(page, "index")
+            select_symbol(page, "idx_sh000001")
+            switch_timeframe(page, "1d")
+            set_viewport(page, "150")
+            n0 = page.evaluate("() => (window.__auditBars || []).length")
+            main_1d = load_json(DATA_DIR / "symbols" / "idx_sh000001.json")["timeframes"]["1d"]
+            hist = load_json(DATA_DIR / "history_1d" / "idx_sh000001.json")
+            hist_bars = hist if isinstance(hist, list) else hist.get("bars", [])
+            exp_total = len(main_1d["bars"]) + len(hist_bars)
+            mark = len(net)
+            set_viewport(page, "all")
+            try:
+                page.wait_for_function(f"(window.__auditBars || []).length > {n0}", timeout=15000)
+            except Exception:  # noqa: BLE001
+                pass
+            page.wait_for_timeout(500)
+            hres = page.evaluate(
+                """() => {
+                    const b = window.__auditBars || [];
+                    const key = (t) => typeof t === 'string' ? t : (typeof t === 'number' ? t : JSON.stringify(t));
+                    let asc = true;
+                    for (let i = 1; i < b.length; i++) if (!(key(b[i].time) > key(b[i - 1].time))) { asc = false; break; }
+                    return { n: b.length, first: b.length ? b[0].time : null, last: b.length ? b[b.length - 1].time : null, asc };
+                }"""
+            )
+            h_reqs = net_since(mark, r"/data/history_1d/idx_sh000001\.json")
+            metrics["history_lazy"] = {"before": n0, "after": hres["n"], "expected_total": exp_total,
+                                       "strict_asc": hres["asc"], "first": hres["first"], "last": hres["last"],
+                                       "history_requests": len(h_reqs), "has_older_1d": main_1d.get("has_older_1d")}
+            if not h_reqs or hres["n"] != exp_total or not hres["asc"] or hres["n"] <= n0:
+                fail("History", metrics["history_lazy"])
+            set_viewport(page, "150")
+            switch_board(page, "etf")
+
+            # ---------- 8. 1H ZigZag alignment ----------
+            align: dict[str, Any] = {}
+            for sym in ["159206", "159851", "588000", "159131"]:
+                select_symbol(page, sym)
+                switch_timeframe(page, "1h")
+                two_raf(page)
+                r = verify_1h_zigzag_alignment(page)
+                align[sym] = {k: r.get(k) for k in ("ok", "vertexCount", "max_dx", "max_price_err_pct", "by_tf", "bad_vertices", "reason")}
+                if not r.get("ok") or (r.get("max_dx") or 0) > 0.5:
+                    fail("1H Align", f"{sym}: {align[sym]}")
+            metrics["zigzag_1h"] = align
+            metrics["zigzag_1h_max_dx"] = max((a.get("max_dx") or 0) for a in align.values())
+
+            # ---------- 9. Structure screenshots + hover linkage ----------
+            shots = [
+                ("159309", "1M", "audit_v9_monthly.png", "159309 油气ETF汇添富 1M 月线"),
+                ("159131", "1d", "audit_v9_mw_origin.png", "159131 港股通信息技术ETF华宝 1d W底+起涨点"),
+                # 2026-12-12 #193: 159151/159206 结构已按审查意见被拒绝，换为新导出的代表标的
+                ("159323", "1d", "audit_v9_diag.png", "159323 港股通汽车ETF华夏 1d 下降楔形"),
+                ("159623", "1w", "audit_v9_rounding.png", "159623 成渝经济圈ETF博时 1w 圆弧顶"),
+                ("159866", "1h", "audit_v9_rounding_1h.png", "159866 日经ETF工银 1h 圆弧顶"),
+            ]
+            hover_all: dict[str, Any] = {}
+            for sym, tf, fname, desc in shots:
+                select_symbol(page, sym)
+                switch_timeframe(page, tf)
+                park_mouse(page)
+                two_raf(page)
+                page.wait_for_timeout(500)
+                screenshots.append({"file": take_shot(page, fname), "desc": desc})
+                hv = hover_pattern_lines(page)
+                hover_all[f"{sym}@{tf}"] = [
+                    {"cat": h["cat"], "id": h["id"], "ok": h["ok"], "focusedPatternIds": h.get("focusedPatternIds"),
+                     "focusedRendered": h.get("focusedRendered")}
+                    for h in hv
+                ]
+                for h in hv:
+                    if not h["ok"]:
+                        fail("Hover", f"{sym}@{tf} {h['cat']} {h['id']}: focusedPatternIds empty ({h.get('focusedIds')})")
+                if not hv:
+                    fail("Hover", f"{sym}@{tf}: no hoverable pattern line found")
+            metrics["hover_linkage"] = hover_all
+
+            # ---------- 10. Reload -> IndexedDB hit ----------
+            mark = len(net)
+            page.reload(wait_until="load", timeout=30000)
+            page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            page.wait_for_timeout(3500)
+            for sym in ["159309", "159131", "512170"]:
+                select_symbol(page, sym)
+            reload_reqs = [u.split("?")[0].replace(BASE_URL, "") for u in net[mark:]]
+            bundle_reqs = net_since(mark, r"/data/bundle_etf\.json")
+            sym_reqs = net_since(mark, r"/data/symbols/[^/]+\.json")
+            extra_idx_reqs = net_since(mark, r"/data/etf_extra_index\.json")
+            metrics["reload_idb"] = {
+                "bundle_etf_requests": len(bundle_reqs),
+                "symbols_requests": len(sym_reqs),
+                "etf_extra_index_requests": len(extra_idx_reqs),
+                "data_requests": sorted({u for u in reload_reqs if u.startswith("/data/")}),
+            }
+            if bundle_reqs or sym_reqs:
+                fail("ReloadIDB", metrics["reload_idb"])
 
             browser.close()
     finally:
@@ -635,16 +862,16 @@ def run_audit() -> dict[str, Any]:
             proc.kill()
 
     if console_errors:
-        failures.append(f"[Check 10] console_errors={len(console_errors)}: {console_errors}")
+        fail("Errors", f"console_errors={len(console_errors)}: {console_errors[:5]}")
     if page_errors:
-        failures.append(f"[Check 10] page_errors={len(page_errors)}: {page_errors}")
+        fail("Errors", f"page_errors={len(page_errors)}: {page_errors[:5]}")
     if request_failures:
-        failures.append(f"[Check 10] request_failures={len(request_failures)}: {request_failures}")
+        fail("Errors", f"request_failures={len(request_failures)}: {request_failures[:5]}")
     if http_errors:
-        failures.append(f"[Check 10] http_errors={len(http_errors)}: {http_errors}")
+        fail("Errors", f"http_errors={len(http_errors)}: {http_errors[:5]}")
 
     return {
-        "passed": len(failures) == 0,
+        "passed": not failures,
         "console_errors": len(console_errors),
         "page_errors": len(page_errors),
         "request_failures": len(request_failures),
@@ -656,6 +883,6 @@ def run_audit() -> dict[str, Any]:
 
 
 if __name__ == "__main__":
-    report = run_audit()
-    print(json.dumps(report, ensure_ascii=False, indent=2))
-    sys.exit(0 if report["passed"] else 1)
+    result = run_audit()
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    sys.exit(0 if result["passed"] else 1)

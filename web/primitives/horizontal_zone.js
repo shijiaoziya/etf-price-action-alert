@@ -11,12 +11,23 @@
   const PATTERN_TITLE_MAP = {
     double_top: 'M顶',
     m_top: 'M顶',
+    triple_top: '三重顶',
     double_bottom: 'W底',
     w_bottom: 'W底',
+    triple_bottom: '三重底',
     head_and_shoulders_top: '头肩顶',
     head_shoulders_top: '头肩顶',
     head_and_shoulders_bottom: '头肩底',
     head_shoulders_bottom: '头肩底',
+    ascending_channel: '上升通道（看涨延续）',
+    descending_channel: '下降通道（看跌延续）',
+    rising_wedge: '上升楔形（看跌）',
+    falling_wedge: '下降楔形（看涨）',
+    ascending_triangle: '上升三角（看涨）',
+    descending_triangle: '下降三角（看跌）',
+    symmetrical_triangle: '对称三角',
+    rounding_top: '圆弧顶（看跌）',
+    rounding_bottom: '圆弧底（看涨）',
   };
 
   function normalizePatternLabel(text) {
@@ -366,9 +377,10 @@
     },
 
     tfLineWidth(tf) {
-      if (tf === '1w') return 2.6;
-      if (tf === '1d') return 1.5;
-      return 1.0;
+      if (tf === '1M') return 1.75;
+      if (tf === '1w') return 1.45;
+      if (tf === '1d') return 0.95;
+      return 0.75;
     },
 
     computeAlpha(itemId, isNear, focusedSet) {
@@ -434,23 +446,28 @@
 
           if (isGap) {
             if (item.direction === 'down') {
-              fillRgb = '0, 188, 212';
-              strokeStyle = 'rgba(0, 212, 235, 0.90)';
+              fillRgb = '251, 191, 36';
+              strokeStyle = 'rgba(251, 191, 36, 0.85)';
             } else {
-              fillRgb = '255, 179, 0';
-              strokeStyle = 'rgba(255, 193, 7, 0.92)';
+              fillRgb = '56, 189, 248';
+              strokeStyle = 'rgba(56, 189, 248, 0.82)';
             }
           } else {
-            fillRgb = '124, 77, 255';
-            strokeStyle = item.tf === '1w' ? 'rgba(195, 155, 255, 0.95)' : 'rgba(149, 117, 255, 0.80)';
+            fillRgb = item.tf === '1M' ? '216, 180, 254' : item.tf === '1w' ? '196, 181, 253' : '167, 139, 250';
+            strokeStyle =
+              item.tf === '1M'
+                ? 'rgba(216, 180, 254, 0.88)'
+                : item.tf === '1w'
+                  ? 'rgba(196, 181, 253, 0.85)'
+                  : 'rgba(167, 139, 250, 0.72)';
           }
 
-          const fillAlpha = item.isFocused ? 0.14 : item.isNear ? 0.08 : 0.02;
+          const fillAlpha = item.isFocused ? 0.14 : item.isNear ? 0.06 : 0.02;
           ctx.fillStyle = `rgba(${fillRgb}, ${fillAlpha})`;
           ctx.fillRect(x1, yTop, boxW, boxH);
 
           ctx.globalAlpha = item.alpha;
-          const borderW = item.isFocused ? Math.max(2.8, item.lineWidth + 1.0) : item.lineWidth;
+          const borderW = item.isFocused ? Math.max(1.8, item.lineWidth + 0.7) : item.lineWidth;
           ctx.strokeStyle = strokeStyle;
           ctx.lineWidth = borderW * vRatio;
           ctx.setLineDash([]);
@@ -463,7 +480,7 @@
           ctx.setLineDash([]);
 
           ctx.fillStyle = strokeStyle;
-          ctx.fillRect(x1, yTop, (item.tf === '1w' ? 3.2 : 1.8) * hRatio, boxH);
+          ctx.fillRect(x1, yTop, (item.tf === '1M' ? 2.6 : item.tf === '1w' ? 2.2 : 1.4) * hRatio, boxH);
 
           ctx.restore();
         }

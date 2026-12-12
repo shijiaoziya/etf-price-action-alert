@@ -9,6 +9,10 @@ import numpy as np
 import pandas as pd
 
 
+# 2026-12-12: monthly (1M) is display-only; fewer than 8 monthly bars -> no swing structure at all.
+MIN_BARS_1M = 8
+
+
 @dataclass(frozen=True)
 class SwingPoint:
     """Represents a detected swing high or swing low."""
@@ -45,7 +49,7 @@ def to_unix_ts(ts: object) -> int:
 def format_bar_time(ts: object, timeframe: str) -> str | int:
     """Format bar timestamp for frontend consumption.
 
-    - ``1d`` / ``1w`` -> ``"YYYY-MM-DD"`` string
+    - ``1M`` / ``1w`` / ``1d`` -> ``"YYYY-MM-DD"`` string (1M = last actual trading day of the month)
     - ``1h`` -> integer Unix seconds aligned with Asia/Shanghai (UTC+8)
     """
     if timeframe == "1h":
@@ -106,7 +110,7 @@ def find_minor_swings(
 ) -> tuple[list[SwingPoint], list[SwingPoint]]:
     """Detect minor swing highs and swing lows with window ``[i-order, i+order]``."""
     n = len(df)
-    if n < 2 * order + 1:
+    if n < 2 * order + 1 or (timeframe == "1M" and n < MIN_BARS_1M):
         return [], []
 
     if atr is None:
@@ -170,7 +174,7 @@ def find_zigzag_pivots(
 ) -> list[SwingPoint]:
     """Detect strictly alternating major ZigZag pivots using ATR-adaptive reversal threshold."""
     n = len(df)
-    if n < 5:
+    if n < 5 or (timeframe == "1M" and n < MIN_BARS_1M):
         return []
 
     if atr is None:

@@ -18,6 +18,7 @@
           <span class="symbol-price" id="hdrPrice">--</span>
         </div>
         <div class="tf-switcher" id="tfSwitcher">
+          <button class="tf-btn" data-tf="1M">月</button>
           <button class="tf-btn" data-tf="1w">周</button>
           <button class="tf-btn active" data-tf="1d">日</button>
           <button class="tf-btn" data-tf="1h">1H</button>
@@ -40,6 +41,7 @@
 
             <div class="menu-group-title">多周期叠加</div>
             <div class="menu-chips" id="tfOverlayBar">
+              <button class="layer-chip" data-overlay="1M">月线</button>
               <button class="layer-chip" data-overlay="1w">周线</button>
               <button class="layer-chip active" data-overlay="1d">日线</button>
               <button class="layer-chip" data-overlay="1h">1H</button>
@@ -107,6 +109,12 @@
             <button class="pill" data-cat="宽基策略">宽基策略</button>
             <button class="pill" data-cat="跨境">跨境</button>
             <button class="pill" data-cat="商品">商品</button>
+          </div>
+          <div class="sort-row" id="sortBar">
+            <button class="sort-btn active" data-sort="score">关键度 ↓</button>
+            <button class="sort-btn" data-sort="change_pct">涨幅</button>
+            <button class="sort-btn" data-sort="momentum">动量</button>
+            <button class="sort-btn" data-sort="reversal">反转</button>
           </div>
         </div>
 

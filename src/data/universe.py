@@ -20,9 +20,22 @@ logger = logging.getLogger(__name__)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_UNIVERSE_PATH = ROOT_DIR / "config" / "etf_universe.json"
+DEFAULT_EXTRA_UNIVERSE_PATH = ROOT_DIR / "config" / "etf_extra_universe.json"
 
 EASTMONEY_FUNDCODE_URL = "https://fund.eastmoney.com/js/fundcode_search.js"
 TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
+
+MONEY_ETF_KEYWORDS = (
+    "货币",
+    "添益",
+    "日利",
+    "快线",
+    "保证金",
+    "现金",
+    "理财",
+    "华宝添益",
+    "银华日利",
+)
 
 EXCLUDE_NAME_KEYWORDS = (
     "联接",
@@ -393,7 +406,29 @@ def classify_etf(name: str, ftype: str) -> tuple[str, str]:
     if not has_sector and any(k in name for k in BROAD_KEYWORDS):
         return "宽基策略", sub
 
-    # 4. Industry / Sector / Theme ETFs
+    # 4. Bond / Convertible-bond ETFs
+    if "债券" in ftype or "固收" in ftype or any(
+        k in name
+        for k in (
+            "可转债",
+            "国债",
+            "政金债",
+            "短债",
+            "短融",
+            "信用债",
+            "公司债",
+            "城投",
+            "地方债",
+            "地债",
+            "基准做市",
+            "同业存单",
+            "科创债",
+            "债ETF",
+        )
+    ):
+        return "债券", sub
+
+    # 5. Industry / Sector / Theme ETFs
     return "行业", sub
 
 
@@ -414,6 +449,127 @@ def save_universe(etfs: list[dict[str, str]], path: Path | str = DEFAULT_UNIVERS
     with p.open("w", encoding="utf-8") as f:
         json.dump(etfs, f, ensure_ascii=False, indent=2)
     return p
+
+
+def load_extra_etf_universe(path: Path | str = DEFAULT_EXTRA_UNIVERSE_PATH) -> list[dict[str, Any]]:
+    """Load extra (out-of-pool) ETF universe from JSON file."""
+    p = Path(path)
+    with p.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, list):
+        raise ValueError(f"Expected list in {p}, got {type(data).__name__}")
+    return data
+
+
+def save_extra_etf_universe(
+    etfs: list[dict[str, Any]],
+    path: Path | str = DEFAULT_EXTRA_UNIVERSE_PATH,
+) -> Path:
+    """Save extra (out-of-pool) ETF universe to UTF-8 JSON file."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with p.open("w", encoding="utf-8") as f:
+        json.dump(etfs, f, ensure_ascii=False, indent=2)
+    return p
+
+
+def discover_extra_etfs(
+    in_pool_path: Path | str = DEFAULT_UNIVERSE_PATH,
+    timeout: int = 20,
+    batch_size: int = 60,
+) -> list[dict[str, Any]]:
+    """Discover all tradable SH/SZ ETFs outside the core 120 pool (excluding money-market ETFs)."""
+    sess = _make_session()
+    resp = sess.get(EASTMONEY_FUNDCODE_URL, timeout=timeout)
+    resp.raise_for_status()
+    m = re.search(r"var\s+r\s*=\s*(\[.*\]);", resp.text, re.S)
+    if not m:
+        raise RuntimeError("Failed to parse fundcode_search.js payload")
+    raw = json.loads(m.group(1))
+
+    in_pool_syms: set[str] = set()
+    in_pool_p = Path(in_pool_path)
+    if in_pool_p.exists():
+        in_pool_syms = {str(e["symbol"]).strip() for e in load_universe(in_pool_p)}
+
+    candidates: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in raw:
+        if len(row) < 4:
+            continue
+        code = str(row[0]).strip()
+        name = str(row[2]).strip()
+        ftype = str(row[3]).strip()
+        if len(code) != 6 or not code.isdigit() or not code.startswith(("51", "56", "58", "15")):
+            continue
+        if "ETF" not in name.upper() and "ETF" not in ftype.upper():
+            continue
+        if "联接" in name or "联接" in ftype:
+            continue
+        if any(k in name for k in MONEY_ETF_KEYWORDS) or "货币" in ftype:
+            continue
+        if code in in_pool_syms or code in seen:
+            continue
+        seen.add(code)
+        ex = "sz" if code.startswith("15") else "sh"
+        candidates.append(
+            {
+                "symbol": code,
+                "exchange": ex,
+                "eastmoney_name": name,
+                "ftype": ftype,
+            }
+        )
+
+    by_full = {f"{c['exchange']}{c['symbol']}": c for c in candidates}
+    keys = list(by_full.keys())
+    extra_etfs: list[dict[str, Any]] = []
+
+    for i in range(0, len(keys), batch_size):
+        batch = keys[i : i + batch_size]
+        q_resp = sess.get(TENCENT_QUOTE_URL + ",".join(batch), timeout=timeout)
+        q_resp.raise_for_status()
+        for line in q_resp.text.strip().splitlines():
+            if "=" not in line:
+                continue
+            left, right = line.split("=", 1)
+            full = left.replace("v_", "").strip()
+            item = by_full.get(full)
+            if item is None:
+                continue
+            parts = right.strip('" ;').split("~")
+            if len(parts) <= 37:
+                continue
+            tname = parts[1].strip()
+            try:
+                price = float(parts[3] or 0.0)
+            except ValueError:
+                price = 0.0
+            if not tname or price <= 0.0:
+                continue
+            # Re-check money-market keywords against live Tencent name
+            if any(k in tname for k in MONEY_ETF_KEYWORDS):
+                continue
+
+            cat, sub = classify_etf(tname, item["ftype"])
+            code = item["symbol"]
+            extra_etfs.append(
+                {
+                    "id": code,
+                    "symbol": code,
+                    "code": code,
+                    "board": "etf_extra",
+                    "name": tname,
+                    "exchange": item["exchange"],
+                    "category": cat,
+                    "sub_category": sub,
+                    "in_pool": False,
+                }
+            )
+        time.sleep(0.03)
+
+    extra_etfs.sort(key=lambda r: r["symbol"])
+    return extra_etfs
 
 
 def _corr_stats(corr_mat: pd.DataFrame, symbols: list[str]) -> dict[str, Any]:

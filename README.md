@@ -7,8 +7,11 @@
 ## 1. 云端在线访问（推荐，免开机每日 15:30 自动更新）
 
 - **在线看板网址**：<https://shijiaoziya.github.io/etf-price-action-alert/>
-- **自动更新机制**：GitHub Actions 每个交易日（周一至周五）北京时间 **15:30** 自动拉取最新行情、执行三周期价格行为学计算，并发布至 GitHub Pages。
-- **手动立即更新**：如需盘中或非 15:30 立即重算，打开仓库的 **Actions → Daily 15:30 ETF Price Action Radar → Run workflow**，等待约 1~2 分钟完成部署后刷新网页即可。
+- **三阶段自动更新机制**：GitHub Actions 每个交易日（周一至周五）北京时间 **15:30** 分三阶段自动执行并发布至 GitHub Pages：
+  1. `core-boards`：拉取并计算核心三榜（120 只 ETF + 52 个行业板块 + 21 个指数），生成核心数据与全市场库外非货币 ETF 列表；
+  2. `extra-etfs`（4 路矩阵分片并行）：并发拉取并分析全市场库外非货币 ETF，输出 `symbols_extra/` 与 5 年前日线分块 `history_1d/`；
+  3. `merge-and-deploy`：合并分片生成 `etf_extra_index.json`，校验 `web/` 总大小 `< 900 MB` 后部署至 GitHub Pages。
+- **手动立即更新**：如需盘中或非 15:30 立即重算，打开仓库的 **Actions → Daily 15:30 Multi-Board Price Action Radar → Run workflow**，等待部署完成后刷新网页即可。
 
 ---
 
@@ -45,7 +48,15 @@ start_viewer.bat
   E:\Python\python.exe -m src.pipeline.run_daily --full --ai
   ```
 
-> 每次跑批均**直接覆盖** `web/data/latest_report.json`（含 `boards.etf` / `boards.sector` / `boards.index`）与 `web/data/symbols/<id>.json`，不保留历史快照。
+> 每次跑批均**直接覆盖** `web/data/latest_report.json`（含 `boards.etf` / `boards.sector` / `boards.index`）、各板块紧凑打包文件（`web/data/bundle_etf.json`、`web/data/bundle_sector.json`、`web/data/bundle_index.json`）与 `web/data/symbols/<id>.json`，不保留历史快照。
+
+---
+
+## 4. 多因子排序与极速本地缓存
+
+- **多因子横截面打分（动量 / 反转）**：基于各板块全量日线历史计算严格因果的 8 个子因子，并在板块内做横截面标准化与 `[0, 100]` 校准，生成 **动量评分**（`momentum_score`：波动率调整收益、趋势平滑度、近 250 日新高接近度、均线/量能趋势确认）与 **反转评分**（`reversal_score`：短期超卖、均线/布林偏离、RSI14 与下影线企稳、20 日回撤衰竭），支持前端按 **关键度 / 涨幅 / 动量 / 反转** 一键排序。
+- **板块紧凑打包与 IndexedDB 本地缓存**：流水线同步导出 `compact_v1` 格式的板块打包文件 `web/data/bundle_<board>.json`（K 线数组压缩 + 共享 `shared_vp` 筹码分布去重），前端切换板块时自动预热并持久化至浏览器 **IndexedDB**，实现标间切换毫秒级秒开；若打包未就绪则自动降级按需拉取 `web/data/symbols/<id>.json`。
+- **全市场库外 ETF 检索与日线历史分块懒加载**：支持在 ETF 榜搜索框检索全市场非货币库外 ETF（`etf_extra_index.json` + `symbols_extra/<id>.json`，搜索结果严格保持库内 ETF 置顶）；日线主包仅保留近 5 年（1250 根）K 线，更早历史按需从 `web/data/history_1d/<id>.json` 无缝懒加载并持久化至 IndexedDB。
 
 ---
 

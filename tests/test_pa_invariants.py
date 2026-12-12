@@ -8,12 +8,15 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.data.cleaner import load_ohlcv
+from src.data.cleaner import load_ohlcv, resample_monthly, validate_ohlcv
+from src.price_action.factors import compute_raw_factors, score_board_factors
 from src.price_action.lines_patterns import (
     detect_classic_patterns,
     detect_fib_and_leg_poc,
     detect_horizontal_sr,
+    detect_rounding_top_bottom,
     detect_trendlines,
+    detect_triangles_wedges_channels,
 )
 from src.price_action.scorer import (
     _classify_interaction,
@@ -113,8 +116,9 @@ def test_synthetic_consolidation_zone_bounds() -> None:
     assert len(zones) >= 1
     z = zones[0]
     assert z["kind"] == "band"
-    assert z["price_low"] == pytest.approx(10.0, abs=0.12)
-    assert z["price_high"] == pytest.approx(10.5, abs=0.12)
+    assert z["price_low"] == pytest.approx(10.0, abs=0.15)
+    assert z["price_high"] == pytest.approx(10.36, abs=0.15)
+    assert z["price_high"] - z["price_low"] <= 2.0 * float(atr.mean()) + 0.05
     plat_start_ts = int(pd.Timestamp(df["timestamp"].iloc[15]).tz_localize("Asia/Shanghai").timestamp())
     plat_end_ts = int(pd.Timestamp(df["timestamp"].iloc[34]).tz_localize("Asia/Shanghai").timestamp())
     assert z["start_ts"] >= plat_start_ts - 86400 * 3
@@ -222,9 +226,10 @@ def test_synthetic_horizontal_sr_and_trendline_projection() -> None:
 
 
 def test_synthetic_m_top_and_measured_move() -> None:
-    """M-top (double top) must emit top_bottom, neckline, and 1x measured move target."""
-    # Construct clean M-top: 10.0 -> 12.0 (p1 at 10) -> 10.5 (p2 at 20) -> 12.0 (p3 at 30) -> 10.2 (end at 40)
-    seg1 = np.linspace(10.0, 12.0, 11)
+    """M-top (double top) must emit top_bottom, neckline, 1x measured move, and pattern_origin."""
+    # Construct clean M-top with >= 1x prior uptrend leg:
+    # 8.0 -> 12.0 (p1 at 10) -> 10.5 (p2 at 20) -> 12.0 (p3 at 30) -> 10.2 (end at 40)
+    seg1 = np.linspace(8.0, 12.0, 11)
     seg2 = np.linspace(12.0, 10.5, 11)[1:]
     seg3 = np.linspace(10.5, 12.0, 11)[1:]
     seg4 = np.linspace(12.0, 10.2, 11)[1:]
@@ -246,7 +251,13 @@ def test_synthetic_m_top_and_measured_move() -> None:
     assert p["neckline_price"] == pytest.approx(10.47, abs=0.10)
     expected_mm = p["neckline_price"] - (p["top_bottom_price"] - p["neckline_price"])
     assert p["measured_move_price"] == pytest.approx(expected_mm, abs=1e-3)
-    assert {lv["type"] for lv in levels} >= {"pattern_top_bottom", "pattern_neckline", "pattern_measured_move"}
+    assert p["origin_price"] <= p["neckline_price"] - 0.95 * (p["top_bottom_price"] - p["neckline_price"]) + 1e-4
+    assert {lv["type"] for lv in levels} >= {
+        "pattern_top_bottom",
+        "pattern_neckline",
+        "pattern_measured_move",
+        "pattern_origin",
+    }
 
 
 def test_synthetic_fibonacci_and_leg_poc() -> None:
@@ -372,10 +383,13 @@ def test_real_etf_three_timeframe_analysis_and_weights(symbol: str) -> None:
 
         # Verify simplification caps across all timeframes
         kls = tf_obj.get("key_levels", [])
-        assert sum(1 for lv in kls if lv["type"] == "consolidation_zone") <= 2
+        assert sum(1 for lv in kls if lv["type"] == "consolidation_zone") <= 10
         assert sum(1 for lv in kls if lv["type"] == "trendline") <= 2
         assert sum(1 for lv in kls if lv["type"] == "horizontal_sr") <= 5
-        assert len(tf_obj.get("patterns", [])) <= 1
+        pats = tf_obj.get("patterns", [])
+        assert len(pats) <= 2
+        assert sum(1 for p in pats if p.get("status") == "ongoing") <= 1
+        assert sum(1 for p in pats if p.get("status") == "previous") <= 1
 
 
 def test_trendline_rejects_body_penetration() -> None:
@@ -413,7 +427,7 @@ def test_trendline_rejects_body_penetration() -> None:
 
 
 def test_full_history_export_518880_json() -> None:
-    """Verify exported web/data/symbols/518880.json contains full 2020+ history and new schema fields."""
+    """Verify exported web/data/symbols/518880.json + history_1d/518880.json preserve full 2020+ history."""
     import json
 
     sym_path = ROOT_DIR / "web" / "data" / "symbols" / "518880.json"
@@ -427,10 +441,19 @@ def test_full_history_export_518880_json() -> None:
     assert isinstance(data.get("confluence_clusters"), list)
 
     d1 = data["timeframes"]["1d"]
-    assert len(d1["bars"]) > 1000, f"Expected full 2020+ 1d history, got {len(d1['bars'])} bars"
-    assert d1["bars"][0]["time"] <= "2020-01-10"
+    assert len(d1["bars"]) == 1250, f"Expected 1250 recent 1d bars, got {len(d1['bars'])}"
+    assert d1.get("has_older_1d") is True
+    assert d1.get("total_1d_bars", 0) > 1250
     assert d1.get("calc_window_start_time") is not None
     assert isinstance(d1.get("calc_window_start_ts"), int)
+
+    hist_path = ROOT_DIR / "web" / "data" / "history_1d" / "518880.json"
+    assert hist_path.exists(), f"Missing {hist_path}"
+    with hist_path.open("r", encoding="utf-8") as f:
+        hist_bars = json.load(f)
+    assert len(hist_bars) + len(d1["bars"]) == d1["total_1d_bars"]
+    assert hist_bars[0][0] <= "2020-01-10"
+    assert hist_bars[-1][0] < d1["bars"][0]["time"]
 
     zz = d1.get("zigzag", [])
     assert len(zz) >= 4
@@ -683,10 +706,12 @@ def test_structure_simplification_caps_synthetic() -> None:
     )
     for tf_obj in res["timeframes"].values():
         kls = tf_obj["key_levels"]
-        assert sum(1 for lv in kls if lv["type"] == "consolidation_zone") <= 2
+        assert sum(1 for lv in kls if lv["type"] == "consolidation_zone") <= 10
         assert sum(1 for lv in kls if lv["type"] == "trendline") <= 2
         assert sum(1 for lv in kls if lv["type"] == "horizontal_sr") <= 5
-        assert len(tf_obj["patterns"]) <= 1
+        assert len(tf_obj["patterns"]) <= 2
+        assert sum(1 for p in tf_obj["patterns"] if p.get("status") == "ongoing") <= 1
+        assert sum(1 for p in tf_obj["patterns"] if p.get("status") == "previous") <= 1
 
 
 @pytest.mark.parametrize("symbol", ["588000", "518880", "159915", "513030", "512400"])
@@ -777,18 +802,26 @@ def test_588000_20260710_timely_m_top() -> None:
     settings = load_settings()
     res = analyze_timeframe(df_trunc, "1d", settings)
     patterns = res["patterns"]
-    assert len(patterns) == 1
-    pat = patterns[0]
-    assert pat["label"] == "M顶"
-    assert len(pat["points"]) == 4
+    assert 1 <= len(patterns) <= 2
+    assert sum(1 for p in patterns if p.get("status") == "ongoing") <= 1
+    assert sum(1 for p in patterns if p.get("status") == "previous") <= 1
+    m_tops = [p for p in patterns if p["label"] == "M顶"]
+    assert len(m_tops) == 1
+    pat = m_tops[0]
+    assert pat.get("status") == "ongoing"
+    assert len(pat["points"]) >= 4
     assert pat["neckline_price"] == pytest.approx(1.411, abs=1e-3)
 
-    pat_levels = [lv for lv in res["key_levels"] if str(lv.get("type", "")).startswith("pattern_")]
+    pat_levels = [
+        lv
+        for lv in res["key_levels"]
+        if str(lv.get("type", "")).startswith("pattern_") and lv.get("pattern_id") == pat["id"]
+    ]
     labels = {lv["label"] for lv in pat_levels}
     assert {"M顶顶线", "M顶颈线", "M顶1倍目标"} <= labels
     assert all("顶底" not in lv["label"] for lv in pat_levels)
 
-    # Append 1 bullish breakout bar with close=1.73 -> M-top must be automatically invalidated
+    # Append 1 bullish breakout bar with close=1.73 -> ongoing M-top must be automatically invalidated
     last_row = df_trunc.iloc[-1].copy()
     last_row["timestamp"] = pd.Timestamp("2026-07-13")
     last_row["open"] = 1.66
@@ -798,8 +831,11 @@ def test_588000_20260710_timely_m_top() -> None:
     df_breakout = pd.concat([df_trunc, pd.DataFrame([last_row])], ignore_index=True)
 
     res_after = analyze_timeframe(df_breakout, "1d", settings)
-    assert res_after["patterns"] == []
-    assert not any(str(lv.get("type", "")).startswith("pattern_") for lv in res_after["key_levels"])
+    assert not any(p.get("label") == "M顶" for p in res_after["patterns"])
+    assert not any(
+        str(lv.get("type", "")).startswith("pattern_") and lv.get("pattern_label") == "M顶"
+        for lv in res_after["key_levels"]
+    )
 
 
 def test_proximity_volatility_normalized() -> None:
@@ -926,6 +962,311 @@ def test_horizontal_sr_hold_fakeout_and_rejects_sliced() -> None:
 
     sliced_multi = [lv for lv in hsr_sliced if lv["subtype"] == "multi_touch_sr" and abs(lv["price_ref"] - 10.0) <= 0.25]
     assert sliced_multi == [], f"Sliced horizontal band near 10.0 should have been rejected, got {sliced_multi}"
+
+
+def _build_piecewise_df(
+    waypoints: list[tuple[int, float]],
+    timeframe: str = "1d",
+    spread: float = 0.03,
+) -> pd.DataFrame:
+    """Build smooth OHLCV DataFrame linearly interpolated through (bar_index, price) waypoints."""
+    total_bars = waypoints[-1][0] + 1
+    closes = np.zeros(total_bars, dtype=np.float64)
+    for (i0, p0), (i1, p1) in zip(waypoints, waypoints[1:]):
+        closes[i0 : i1 + 1] = np.linspace(p0, p1, i1 - i0 + 1)
+    opens = closes - 0.01
+    highs = closes + spread
+    lows = closes - spread
+    vols = np.full(total_bars, 1_000_000.0)
+    return _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe=timeframe)
+
+
+def test_monthly_resample_and_display_only_zero_score() -> None:
+    """1M must resample accurately from 1d, skip structure if < 8 bars, and never contribute to total_score."""
+    import copy
+
+    # 1. Resample accuracy across 3 full months + 1 partial month
+    dates = pd.bdate_range("2025-01-02", "2025-04-15")
+    n = len(dates)
+    closes = 10.0 + 0.02 * np.arange(n)
+    df_1d = pd.DataFrame(
+        {
+            "timestamp": dates,
+            "symbol": "TEST1M",
+            "open": closes - 0.05,
+            "high": closes + 0.10,
+            "low": closes - 0.10,
+            "close": closes,
+            "volume": np.full(n, 1000.0),
+        }
+    )
+    df_1m = resample_monthly(df_1d)
+    validate_ohlcv(df_1m, "TEST1M", "1M")
+    assert len(df_1m) == 4
+    jan_1d = df_1d[df_1d["timestamp"].dt.month == 1]
+    assert df_1m.iloc[0]["open"] == pytest.approx(float(jan_1d.iloc[0]["open"]), abs=1e-6)
+    assert df_1m.iloc[0]["high"] == pytest.approx(float(jan_1d["high"].max()), abs=1e-6)
+    assert df_1m.iloc[0]["low"] == pytest.approx(float(jan_1d["low"].min()), abs=1e-6)
+    assert df_1m.iloc[0]["close"] == pytest.approx(float(jan_1d.iloc[-1]["close"]), abs=1e-6)
+    assert df_1m.iloc[0]["volume"] == pytest.approx(float(jan_1d["volume"].sum()), abs=1e-6)
+    assert pd.Timestamp(df_1m.iloc[0]["timestamp"]).normalize() == pd.Timestamp(jan_1d.iloc[-1]["timestamp"]).normalize()
+
+    # 2. < 8 monthly bars: graceful structure skip
+    settings = load_settings()
+    res_short = analyze_timeframe(df_1m, "1M", settings)
+    assert res_short.get("structure_skipped") is True
+    assert len(res_short["bars"]) == 4
+    assert res_short["key_levels"] == []
+    assert res_short["patterns"] == []
+    assert res_short["zigzag"] == []
+
+    # 3. >= 8 monthly bars in analyze_symbol: 1M scores["1M"] == 0, excluded from near_levels & total_score
+    df_real_1d = load_ohlcv("588000", "1d", cache_dir=CACHE_DIR)
+    df_real_1w = load_ohlcv("588000", "1w", cache_dir=CACHE_DIR)
+    df_real_1h = load_ohlcv("588000", "1h", cache_dir=CACHE_DIR)
+    assert df_real_1d is not None and df_real_1w is not None and df_real_1h is not None
+    df_real_1m = resample_monthly(df_real_1d)
+    assert len(df_real_1m) >= 8
+
+    s_with_1m = copy.deepcopy(settings)
+    s_with_1m["analysis"]["timeframes"] = ["1M", "1w", "1d", "1h"]
+    s_no_1m = copy.deepcopy(settings)
+    s_no_1m["analysis"]["timeframes"] = ["1w", "1d", "1h"]
+
+    res_with = analyze_symbol(
+        {"symbol": "588000", "name": "588000", "exchange": "sh", "category": "测试"},
+        {"1M": df_real_1m, "1w": df_real_1w, "1d": df_real_1d, "1h": df_real_1h},
+        s_with_1m,
+    )
+    res_without = analyze_symbol(
+        {"symbol": "588000", "name": "588000", "exchange": "sh", "category": "测试"},
+        {"1w": df_real_1w, "1d": df_real_1d, "1h": df_real_1h},
+        s_no_1m,
+    )
+    assert res_with["scores"]["1M"] == 0
+    assert res_with["total_score"] == res_without["total_score"]
+    assert res_with["total_score"] == 3 * res_with["scores"]["1w"] + 2 * res_with["scores"]["1d"] + res_with["scores"]["1h"]
+    assert not any(nl.get("timeframe") == "1M" for nl in res_with["near_levels"])
+    for lv in res_with["timeframes"]["1M"]["key_levels"]:
+        assert lv["counted_in_score"] is False
+
+
+def test_consolidation_zone_amplitude_cap_and_multi_platform() -> None:
+    """Large-amplitude M-tops/crashes must not become zones; >=3 same-price disjoint narrow platforms must all be kept."""
+    # 1. Negative case: large-amplitude M-top / crash-surge (> 3.0 ATR swings)
+    df_wild = _build_piecewise_df(
+        [(0, 8.0), (15, 13.0), (28, 9.5), (42, 13.0), (55, 9.0), (65, 12.5)],
+        spread=0.10,
+    )
+    atr_wild = compute_atr(df_wild)
+    sh_w, sl_w = find_minor_swings(df_wild, "1d", order=2, atr=atr_wild)
+    assert detect_consolidation_zones(df_wild, atr_wild, sh_w, sl_w, timeframe="1d") == []
+
+    # 2. Positive case: 3 time-disjoint narrow platforms at ~10.0 within 250 bars
+    plat = np.array([10.04, 10.12, 10.20, 10.10, 10.02, 10.14, 10.22, 10.10] * 2)  # 16 bars, height ~0.20
+    c_parts = [
+        np.linspace(8.2, 10.0, 20),
+        plat,  # 20..35
+        np.linspace(10.3, 12.0, 15),
+        np.linspace(12.0, 10.0, 15),
+        plat,  # 66..81
+        np.linspace(9.8, 8.2, 15),
+        np.linspace(8.2, 10.0, 15),
+        plat,  # 112..127
+        np.linspace(10.3, 12.5, 25),
+    ]
+    closes = np.concatenate(c_parts)
+    df_multi = _make_ohlcv_df(closes - 0.02, closes + 0.04, closes - 0.04, closes, np.full(len(closes), 1e6))
+    atr_m = compute_atr(df_multi)
+    sh_m, sl_m = find_minor_swings(df_multi, "1d", order=2, atr=atr_m)
+    zones = detect_consolidation_zones(df_multi, atr_m, sh_m, sl_m, timeframe="1d")
+
+    assert 3 <= len(zones) <= 10, f"Expected >= 3 disjoint platforms, got {len(zones)}"
+    zones_sorted = sorted(zones, key=lambda z: z["start_ts"])
+    for a, b in zip(zones_sorted, zones_sorted[1:]):
+        assert a["end_ts"] <= b["start_ts"], f"Overlapping zones returned: {a} vs {b}"
+    for z in zones_sorted:
+        assert z["price_low"] == pytest.approx(10.0, abs=0.25)
+        assert z["price_high"] - z["price_low"] <= 2.0 * float(atr_m.mean()) + 0.15
+
+
+def test_synthetic_rounding_top_and_bottom() -> None:
+    """Smooth parabolas with prior trends must emit rounding_top/bottom; V-shapes and pure slopes must be rejected."""
+    # 1. Rounding Top: prior uptrend 8.0 -> 10.0 (20 bars), then dome 10.0 -> 12.0 -> 10.0 (30 bars)
+    u = np.linspace(0.0, 1.0, 30)
+    dome = 10.0 + 2.0 * (1.0 - (2.0 * u - 1.0) ** 2)
+    c_top = np.concatenate([np.linspace(8.0, 9.95, 20), dome])
+    df_top = _make_ohlcv_df(c_top - 0.02, c_top + 0.04, c_top - 0.04, c_top, np.full(len(c_top), 1e6))
+    atr_top = compute_atr(df_top)
+    piv_top = find_zigzag_pivots(df_top, "1d", atr=atr_top, atr_mult=1.5, min_bars=3)
+    res_top = detect_rounding_top_bottom(df_top, atr_top, piv_top, timeframe="1d")
+    assert any(p["pattern_type"] == "rounding_top" for p in res_top), f"Expected rounding_top, got {res_top}"
+
+    # 2. Rounding Bottom: prior downtrend 12.0 -> 10.0 (20 bars), then bowl 10.0 -> 8.0 -> 10.0 (30 bars)
+    bowl = 10.0 - 2.0 * (1.0 - (2.0 * u - 1.0) ** 2)
+    c_bot = np.concatenate([np.linspace(12.0, 10.05, 20), bowl])
+    df_bot = _make_ohlcv_df(c_bot - 0.02, c_bot + 0.04, c_bot - 0.04, c_bot, np.full(len(c_bot), 1e6))
+    atr_bot = compute_atr(df_bot)
+    piv_bot = find_zigzag_pivots(df_bot, "1d", atr=atr_bot, atr_mult=1.5, min_bars=3)
+    res_bot = detect_rounding_top_bottom(df_bot, atr_bot, piv_bot, timeframe="1d")
+    assert any(p["pattern_type"] == "rounding_bottom" for p in res_bot), f"Expected rounding_bottom, got {res_bot}"
+
+    # 3. Negative: sharp V-reversal must be rejected
+    c_vee = np.concatenate([np.linspace(12.0, 10.05, 20), np.linspace(10.0, 8.0, 15), np.linspace(8.1, 10.0, 15)])
+    df_vee = _make_ohlcv_df(c_vee - 0.02, c_vee + 0.04, c_vee - 0.04, c_vee, np.full(len(c_vee), 1e6))
+    atr_vee = compute_atr(df_vee)
+    piv_vee = find_zigzag_pivots(df_vee, "1d", atr=atr_vee, atr_mult=1.5, min_bars=3)
+    assert detect_rounding_top_bottom(df_vee, atr_vee, piv_vee, timeframe="1d") == []
+
+    # 4. Negative: pure monotonic ramp must be rejected
+    c_ramp = np.linspace(8.0, 14.0, 55)
+    df_ramp = _make_ohlcv_df(c_ramp - 0.02, c_ramp + 0.04, c_ramp - 0.04, c_ramp, np.full(len(c_ramp), 1e6))
+    atr_ramp = compute_atr(df_ramp)
+    piv_ramp = find_zigzag_pivots(df_ramp, "1d", atr=atr_ramp, atr_mult=1.5, min_bars=3)
+    assert detect_rounding_top_bottom(df_ramp, atr_ramp, piv_ramp, timeframe="1d") == []
+
+
+def test_slant_structures_and_triple_top_bottom() -> None:
+    """All 7 slant structures + triple_top/bottom must be mutually-exclusively detected with 1x prior trend gate."""
+    slant_cases: dict[str, list[tuple[int, float]]] = {
+        "ascending_channel": [(0, 8.0), (10, 11.0), (18, 9.6), (26, 11.8), (34, 10.4), (42, 12.6), (50, 11.2)],
+        "descending_channel": [(0, 14.0), (10, 11.0), (18, 12.4), (26, 10.2), (34, 11.6), (42, 9.4), (50, 10.8)],
+        "rising_wedge": [(0, 8.0), (10, 10.8), (18, 9.4), (26, 11.2), (34, 10.3), (42, 11.6), (50, 11.2)],
+        "falling_wedge": [(0, 14.0), (10, 10.2), (18, 11.6), (26, 9.8), (34, 10.7), (42, 9.4), (50, 9.8)],
+        "ascending_triangle": [(0, 8.0), (10, 11.5), (18, 9.5), (26, 11.5), (34, 10.3), (42, 11.5), (50, 11.1)],
+        "descending_triangle": [(0, 14.0), (10, 10.0), (18, 12.0), (26, 10.0), (34, 11.2), (42, 10.0), (50, 10.4)],
+        "symmetrical_triangle": [(0, 8.0), (10, 12.0), (18, 9.5), (26, 11.4), (34, 10.1), (42, 10.8), (50, 10.6)],
+    }
+    for expected_type, waypoints in slant_cases.items():
+        df_s = _build_piecewise_df(waypoints, timeframe="1d", spread=0.03)
+        atr_s = compute_atr(df_s)
+        piv_s = find_zigzag_pivots(df_s, "1d", atr=atr_s, atr_mult=1.5, min_bars=3)
+        cands = detect_triangles_wedges_channels(df_s, atr_s, piv_s, timeframe="1d")
+        types_found = {c["pattern_type"] for c in cands}
+        assert types_found == {expected_type}, f"{expected_type}: expected {{{expected_type}}}, got {types_found}"
+
+    # Triple Top WITH 1x prior uptrend -> detected + emits pattern_origin
+    df_tt_ok = _build_piecewise_df(
+        [(0, 8.0), (12, 12.0), (20, 10.5), (28, 12.0), (36, 10.5), (44, 12.0), (50, 10.6)],
+        timeframe="1d",
+    )
+    atr_tt = compute_atr(df_tt_ok)
+    piv_tt = find_zigzag_pivots(df_tt_ok, "1d", atr=atr_tt, atr_mult=1.5, min_bars=3)
+    lv_tt, pat_tt = detect_classic_patterns(df_tt_ok, atr_tt, piv_tt, timeframe="1d")
+    assert any(p["pattern_type"] == "triple_top" for p in pat_tt), f"Expected triple_top, got {pat_tt}"
+    assert any(lv["type"] == "pattern_origin" for lv in lv_tt)
+
+    # Triple Top WITHOUT 1x prior uptrend -> rejected by 1x prior trend gate
+    df_tt_no = _build_piecewise_df(
+        [(0, 10.2), (12, 12.0), (20, 10.5), (28, 12.0), (36, 10.5), (44, 12.0), (50, 10.6)],
+        timeframe="1d",
+    )
+    atr_tt_no = compute_atr(df_tt_no)
+    piv_tt_no = find_zigzag_pivots(df_tt_no, "1d", atr=atr_tt_no, atr_mult=1.5, min_bars=3)
+    _, pat_tt_no = detect_classic_patterns(df_tt_no, atr_tt_no, piv_tt_no, timeframe="1d")
+    assert not any(p["pattern_type"] == "triple_top" for p in pat_tt_no)
+
+    # Triple Bottom WITH 1x prior downtrend -> detected + emits pattern_origin
+    df_tb_ok = _build_piecewise_df(
+        [(0, 14.0), (12, 10.0), (20, 11.5), (28, 10.0), (36, 11.5), (44, 10.0), (50, 11.4)],
+        timeframe="1d",
+    )
+    atr_tb = compute_atr(df_tb_ok)
+    piv_tb = find_zigzag_pivots(df_tb_ok, "1d", atr=atr_tb, atr_mult=1.5, min_bars=3)
+    lv_tb, pat_tb = detect_classic_patterns(df_tb_ok, atr_tb, piv_tb, timeframe="1d")
+    assert any(p["pattern_type"] == "triple_bottom" for p in pat_tb), f"Expected triple_bottom, got {pat_tb}"
+    assert any(lv["type"] == "pattern_origin" for lv in lv_tb)
+
+
+def test_exported_symbols_pattern_lifecycle_and_tf_independence() -> None:
+    """Every web/data/symbols/*.json must obey <=2 non-overlapping patterns (<=1 ongoing + <=1 previous) per TF."""
+    import json
+
+    symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
+    sym_files = sorted(symbols_dir.glob("*.json"))
+    assert len(sym_files) == 193, f"Expected 193 exported symbol JSONs, got {len(sym_files)}"
+
+    def _pat_ts_range(p: dict) -> tuple[int, int]:
+        ts_vals: list[int] = []
+        pts = p.get("points") or []
+        if pts and "origin_ts" in p and pts[0].get("ts") == p["origin_ts"]:
+            pts = pts[1:]
+        for pt in pts:
+            if isinstance(pt, dict) and isinstance(pt.get("ts"), int):
+                ts_vals.append(pt["ts"])
+        for key in ("curve_points", "upper_points", "lower_points"):
+            for pt in p.get(key) or []:
+                if isinstance(pt, dict) and isinstance(pt.get("ts"), int):
+                    ts_vals.append(pt["ts"])
+        if ts_vals:
+            return min(ts_vals), max(ts_vals)
+        return int(p.get("start_ts", 0)), int(p.get("end_ts", 0))
+
+    multi_tf_active = 0
+    for fpath in sym_files:
+        with fpath.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        tfs_with_pats = 0
+        for tf_name, tf_obj in data.get("timeframes", {}).items():
+            pats = tf_obj.get("patterns", [])
+            assert len(pats) <= 2, f"{fpath.name} [{tf_name}]: {len(pats)} patterns (> 2)"
+            ongoing = [p for p in pats if p.get("status") == "ongoing"]
+            previous = [p for p in pats if p.get("status") == "previous"]
+            assert len(ongoing) <= 1, f"{fpath.name} [{tf_name}]: >1 ongoing patterns"
+            assert len(previous) <= 1, f"{fpath.name} [{tf_name}]: >1 previous patterns"
+            assert len(ongoing) + len(previous) == len(pats), f"{fpath.name} [{tf_name}]: unexpected pattern status"
+            if pats:
+                tfs_with_pats += 1
+            if ongoing and previous:
+                prev_s, prev_e = _pat_ts_range(previous[0])
+                ong_s, ong_e = _pat_ts_range(ongoing[0])
+                assert prev_e <= ong_s + 2 * 86400 * 31 or prev_s < ong_s, (
+                    f"{fpath.name} [{tf_name}]: previous {prev_s}..{prev_e} overlaps ongoing {ong_s}..{ong_e}"
+                )
+        if tfs_with_pats >= 2:
+            multi_tf_active += 1
+    assert multi_tf_active >= 1, "Expected at least one symbol with patterns across multiple timeframes independently"
+
+
+def test_factors_causal_truncation_volume_zero_and_bounds() -> None:
+    """factors.py must be strictly causal, handle volume=0 cleanly, and keep scores in [0, 100]."""
+    df_1d = load_ohlcv("588000", "1d", cache_dir=CACHE_DIR)
+    assert df_1d is not None and len(df_1d) > 150
+
+    cutoff = 120
+    df_a = df_1d.iloc[:cutoff].copy()
+    df_b = df_1d.iloc[: cutoff + 30].copy()
+    df_b.iloc[cutoff:, df_b.columns.get_loc("close")] *= 2.5
+    df_b.iloc[cutoff:, df_b.columns.get_loc("high")] *= 2.5
+
+    f_a = compute_raw_factors(df_a)
+    f_b = compute_raw_factors(df_b.iloc[:cutoff])
+    assert f_a == f_b
+
+    # volume=0 compatibility
+    df_novol = df_a.copy()
+    df_novol["volume"] = 0.0
+    f_novol = compute_raw_factors(df_novol)
+    assert f_novol["has_volume"] is False
+    for val in f_novol["raw"].values():
+        assert np.isfinite(val)
+
+    # Cross-sectional [0, 100] bounds including short/missing edge cases
+    items = []
+    for i, sym in enumerate(["588000", "518880", "159915", "513030", "512400"]):
+        d = load_ohlcv(sym, "1d", cache_dir=CACHE_DIR)
+        assert d is not None
+        items.append({"symbol": sym, "_raw_factors": compute_raw_factors(d.tail(250))})
+    items.append({"symbol": "EMPTY", "_raw_factors": compute_raw_factors(pd.DataFrame())})
+    items.append({"symbol": "MISSING"})
+
+    score_board_factors(items)
+    for it in items:
+        ms = it["momentum_score"]
+        rs = it["reversal_score"]
+        assert np.isfinite(ms) and 0.0 <= ms <= 100.0
+        assert np.isfinite(rs) and 0.0 <= rs <= 100.0
+
 
 
 
