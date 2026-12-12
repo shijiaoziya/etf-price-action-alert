@@ -1,0 +1,285 @@
+"""Daily Price Action pipeline: fetch/load OHLCV -> 3-TF analysis -> rank -> export web/data JSONs."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from src.data.cleaner import load_ohlcv
+from src.data.fetcher import fetch_all
+from src.data.universe import DEFAULT_UNIVERSE_PATH, load_universe
+from src.price_action.ai_reviewer import review_top_symbols
+from src.price_action.scorer import analyze_symbol, load_settings, rank_universe
+from src.price_action.swings import format_bar_time
+
+logger = logging.getLogger(__name__)
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+DEFAULT_SETTINGS_PATH = ROOT_DIR / "config" / "settings.json"
+
+
+def _atomic_write_json(path: Path, payload: Any) -> None:
+    """Write JSON atomically (UTF-8, ensure_ascii=False) to overwrite target safely."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_suffix(path.suffix + ".tmp")
+    with tmp_path.open("w", encoding="utf-8") as f:
+        json.dump(payload, f, ensure_ascii=False, separators=(",", ":"))
+    os.replace(tmp_path, path)
+
+
+def _compute_change_pct(df_1d: Any) -> float:
+    """Compute latest 1d percentage change from last two closes."""
+    if df_1d is None or df_1d.empty or len(df_1d) < 2:
+        return 0.0
+    prev_close = float(df_1d["close"].iloc[-2])
+    last_close = float(df_1d["close"].iloc[-1])
+    if prev_close <= 0:
+        return 0.0
+    return round((last_close - prev_close) / prev_close * 100.0, 2)
+
+
+def _dataframe_to_full_bars(df: Any, timeframe: str) -> list[dict[str, Any]]:
+    """Convert full-history OHLCV DataFrame to compact JSON bar dicts (4-dec price, int volume)."""
+    if df is None or df.empty:
+        return []
+    bars: list[dict[str, Any]] = []
+    for row in df.itertuples(index=False):
+        bars.append(
+            {
+                "time": format_bar_time(row.timestamp, timeframe),
+                "open": round(float(row.open), 4),
+                "high": round(float(row.high), 4),
+                "low": round(float(row.low), 4),
+                "close": round(float(row.close), 4),
+                "volume": int(round(float(row.volume))),
+            }
+        )
+    return bars
+
+
+def _analyze_one_etf(
+    etf: dict[str, str],
+    cache_dir: Path,
+    timeframes: list[str],
+    settings: dict[str, Any],
+) -> dict[str, Any] | None:
+    """Load cached OHLCV for one ETF, run 250-bar Price Action analysis, and export full-history bars."""
+    symbol = etf["symbol"]
+    data_by_tf: dict[str, Any] = {}
+    for tf in timeframes:
+        df = load_ohlcv(symbol, tf, cache_dir=cache_dir)
+        if df is None:
+            logger.warning("Missing cached %s data for %s (%s)", tf, symbol, etf.get("name", ""))
+            return None
+        data_by_tf[tf] = df.sort_values("timestamp").reset_index(drop=True)
+
+    result = analyze_symbol(etf, data_by_tf, settings)
+    result["change_pct"] = _compute_change_pct(data_by_tf.get("1d"))
+
+    # Replace 250-bar window bars with full 2020+ history for frontend display,
+    # while recording the 250-bar calculation window start timestamp.
+    lookback = int(settings.get("analysis", {}).get("lookback_bars", 250))
+    tf_map = result.get("timeframes", {})
+    for tf in timeframes:
+        df_full = data_by_tf.get(tf)
+        tf_res = tf_map.get(tf)
+        if df_full is None or df_full.empty or tf_res is None:
+            continue
+        tf_res["bars"] = _dataframe_to_full_bars(df_full, tf)
+        win_start_ts = df_full["timestamp"].iloc[max(0, len(df_full) - lookback)]
+        tf_res["calc_window_start_time"] = format_bar_time(win_start_ts, tf)
+        tf_res["calc_window_start_ts"] = int(format_bar_time(win_start_ts, "1h"))
+
+    return result
+
+
+def run_pipeline(
+    skip_fetch: bool = False,
+    enable_ai: bool = False,
+    symbols: list[str] | None = None,
+    settings_path: Path | str | None = None,
+    universe_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Execute the end-to-end daily Price Action pipeline and overwrite web/data JSONs."""
+    t0 = time.perf_counter()
+    settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
+    if enable_ai:
+        settings.setdefault("ai_review", {})["enabled"] = True
+
+    ds_cfg = settings.get("data_source", {})
+    cache_dir = ROOT_DIR / ds_cfg.get("cache", {}).get("dir", "data/cache")
+    timeframes = list(settings.get("analysis", {}).get("timeframes", ["1w", "1d", "1h"]))
+
+    out_cfg = settings.get("output", {})
+    latest_report_path = ROOT_DIR / out_cfg.get("latest_report_path", "web/data/latest_report.json")
+    symbols_dir = ROOT_DIR / out_cfg.get("symbols_dir", "web/data/symbols")
+
+    uni_path = Path(universe_path) if universe_path else DEFAULT_UNIVERSE_PATH
+    etfs = load_universe(uni_path)
+    if symbols:
+        sym_set = set(symbols)
+        etfs = [e for e in etfs if e["symbol"] in sym_set]
+
+    fetch_stats = {"mode": "skip_fetch" if skip_fetch else "full", "ok": len(etfs), "failed": 0}
+    if not skip_fetch:
+        logger.info("Fetching latest OHLCV data for %d ETFs...", len(etfs))
+        fetch_results = fetch_all(universe_path=uni_path, symbols=symbols)
+        ok_cnt = sum(1 for r in fetch_results if r.get("ok"))
+        fail_list = [r for r in fetch_results if not r.get("ok")]
+        fetch_stats["ok"] = ok_cnt
+        fetch_stats["failed"] = len(fail_list)
+        logger.info("Fetch finished: %d/%d succeeded, %d failed", ok_cnt, len(fetch_results), len(fail_list))
+        for r in fail_list:
+            logger.warning("Fetch failed %s (%s): %s", r["symbol"], r.get("name", ""), r.get("error"))
+
+    logger.info("Running 3-timeframe Price Action analysis for %d ETFs...", len(etfs))
+    analyzed: list[dict[str, Any]] = []
+    max_workers = min(8, max(1, int(ds_cfg.get("concurrency", 6))))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = {
+            pool.submit(_analyze_one_etf, etf, cache_dir, timeframes, settings): etf
+            for etf in etfs
+        }
+        for fut in as_completed(futs):
+            res = fut.result()
+            if res is not None:
+                analyzed.append(res)
+
+    ranked = rank_universe(analyzed)
+    ranked = review_top_symbols(ranked, settings)
+
+    generated_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    trading_dates = [str(r["latest_date"]) for r in ranked if r.get("latest_date")]
+    trading_date = max(trading_dates) if trading_dates else None
+
+    report_items: list[dict[str, Any]] = []
+    symbols_dir.mkdir(parents=True, exist_ok=True)
+    active_symbols: set[str] = set()
+
+    for item in ranked:
+        sym = item["symbol"]
+        active_symbols.add(sym)
+        ai_note = item.get("ai_review")
+        item["ai_note"] = ai_note
+        item["generated_at"] = generated_at
+
+        # Write per-symbol detail JSON (overwrite only, no history)
+        _atomic_write_json(symbols_dir / f"{sym}.json", item)
+
+        # Build lightweight summary entry for latest_report.json
+        report_items.append(
+            {
+                "rank": item["rank"],
+                "symbol": sym,
+                "name": item["name"],
+                "exchange": item["exchange"],
+                "category": item["category"],
+                "sub_category": item["sub_category"],
+                "latest_close": item["latest_close"],
+                "change_pct": item["change_pct"],
+                "latest_date": item["latest_date"],
+                "atr_1d": item["atr_1d"],
+                "proximity_threshold": item["proximity_threshold"],
+                "scores": item["scores"],
+                "total_score": item["total_score"],
+                "near_levels_count": item["near_levels_count"],
+                "min_distance_pct": item["min_distance_pct"],
+                "primary_interaction": item["primary_interaction"],
+                "primary_interaction_label": item["primary_interaction_label"],
+                "near_levels": item["near_levels"],
+                "ai_note": ai_note,
+            }
+        )
+
+    # Remove stale symbol JSONs if running full universe (no historical leftovers)
+    if not symbols:
+        for old_file in symbols_dir.glob("*.json"):
+            if old_file.stem not in active_symbols:
+                old_file.unlink(missing_ok=True)
+
+    report_payload = {
+        "generated_at": generated_at,
+        "trading_date": trading_date,
+        "universe_count": len(report_items),
+        "fetch_mode": fetch_stats["mode"],
+        "fetch_stats": fetch_stats,
+        "ai_review_enabled": bool(settings.get("ai_review", {}).get("enabled", False)),
+        "weights": settings.get("analysis", {}).get("weights", {"1w": 3, "1d": 2, "1h": 1}),
+        "items": report_items,
+    }
+    _atomic_write_json(latest_report_path, report_payload)
+
+    elapsed = round(time.perf_counter() - t0, 2)
+    logger.info(
+        "Pipeline completed in %.2fs: %d ETFs exported (trading_date=%s)",
+        elapsed,
+        len(report_items),
+        trading_date,
+    )
+    return {
+        "generated_at": generated_at,
+        "trading_date": trading_date,
+        "universe_count": len(report_items),
+        "elapsed_seconds": elapsed,
+        "fetch_stats": fetch_stats,
+        "top5": report_items[:5],
+    }
+
+
+def _configure_stdio_utf8() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:  # noqa: BLE001
+                pass
+
+
+def main() -> int:
+    _configure_stdio_utf8()
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    )
+    parser = argparse.ArgumentParser(description="Run daily A-Share ETF Price Action pipeline")
+    mode_group = parser.add_mutually_exclusive_group()
+    mode_group.add_argument("--full", action="store_true", help="Fetch latest data from network then analyze (default)")
+    mode_group.add_argument("--skip-fetch", action="store_true", help="Skip network fetch and analyze local data/cache")
+    parser.add_argument("--ai", action="store_true", help="Force enable AI review for Top-N symbols (rate-limited)")
+    parser.add_argument("--symbols", nargs="+", help="Optional subset of ETF symbols to process")
+    args = parser.parse_args()
+
+    summary = run_pipeline(
+        skip_fetch=bool(args.skip_fetch),
+        enable_ai=bool(args.ai),
+        symbols=args.symbols,
+    )
+
+    print(
+        f"PIPELINE_DONE: count={summary['universe_count']} | "
+        f"trading_date={summary['trading_date']} | "
+        f"elapsed={summary['elapsed_seconds']:.2f}s | "
+        f"mode={summary['fetch_stats']['mode']}"
+    )
+    print("TOP-5 RANKING:")
+    for row in summary["top5"]:
+        sc = row["scores"]
+        print(
+            f"  #{row['rank']:>2} {row['symbol']} {row['name']} | "
+            f"close={row['latest_close']:.4f} ({row['change_pct']:+.2f}%) | "
+            f"score={row['total_score']} (1w={sc['1w']},1d={sc['1d']},1h={sc['1h']}) | "
+            f"{row['primary_interaction_label']}"
+        )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,842 @@
+[
+  {
+    "symbol": "512480",
+    "name": "半导体ETF国联安",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "半导体"
+  },
+  {
+    "symbol": "159995",
+    "name": "芯片ETF华夏",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "半导体"
+  },
+  {
+    "symbol": "588200",
+    "name": "科创芯片ETF嘉实",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "半导体"
+  },
+  {
+    "symbol": "512760",
+    "name": "芯片ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "半导体"
+  },
+  {
+    "symbol": "515070",
+    "name": "人工智能ETF华夏",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "人工智能"
+  },
+  {
+    "symbol": "159819",
+    "name": "人工智能ETF易方达",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "人工智能"
+  },
+  {
+    "symbol": "588760",
+    "name": "科创人工智能ETF广发",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "人工智能"
+  },
+  {
+    "symbol": "515230",
+    "name": "软件ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "软件"
+  },
+  {
+    "symbol": "562570",
+    "name": "信创ETF华夏",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "信创"
+  },
+  {
+    "symbol": "516510",
+    "name": "云计算ETF易方达",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "云计算"
+  },
+  {
+    "symbol": "515400",
+    "name": "大数据ETF富国",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "大数据"
+  },
+  {
+    "symbol": "515880",
+    "name": "通信ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "通信"
+  },
+  {
+    "symbol": "515050",
+    "name": "通信ETF华夏",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "通信"
+  },
+  {
+    "symbol": "159997",
+    "name": "电子ETF天弘",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "消费电子"
+  },
+  {
+    "symbol": "515260",
+    "name": "电子ETF华宝",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "消费电子"
+  },
+  {
+    "symbol": "512720",
+    "name": "计算机ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "计算机"
+  },
+  {
+    "symbol": "159998",
+    "name": "计算机ETF天弘",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "计算机"
+  },
+  {
+    "symbol": "562500",
+    "name": "机器人ETF华夏",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "机器人"
+  },
+  {
+    "symbol": "159770",
+    "name": "机器人ETF天弘",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "机器人"
+  },
+  {
+    "symbol": "159667",
+    "name": "工业母机ETF国泰",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "工业母机"
+  },
+  {
+    "symbol": "512660",
+    "name": "军工ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "军工"
+  },
+  {
+    "symbol": "512810",
+    "name": "军工ETF华宝",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "军工"
+  },
+  {
+    "symbol": "512680",
+    "name": "军工ETF广发",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "军工"
+  },
+  {
+    "symbol": "515030",
+    "name": "新能源车ETF华夏",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "新能源车"
+  },
+  {
+    "symbol": "515700",
+    "name": "新能源车ETF平安",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "新能源车"
+  },
+  {
+    "symbol": "159755",
+    "name": "电池ETF广发",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "电池"
+  },
+  {
+    "symbol": "561910",
+    "name": "电池ETF招商",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "电池"
+  },
+  {
+    "symbol": "515790",
+    "name": "光伏ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "光伏"
+  },
+  {
+    "symbol": "159857",
+    "name": "光伏ETF天弘",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "光伏"
+  },
+  {
+    "symbol": "512010",
+    "name": "医药ETF易方达",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "医药"
+  },
+  {
+    "symbol": "512170",
+    "name": "医疗ETF华宝",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "医疗"
+  },
+  {
+    "symbol": "159883",
+    "name": "医疗器械ETF永赢",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "医疗器械"
+  },
+  {
+    "symbol": "159992",
+    "name": "创新药ETF银华",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "创新药"
+  },
+  {
+    "symbol": "515120",
+    "name": "创新药ETF广发",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "创新药"
+  },
+  {
+    "symbol": "560080",
+    "name": "中药ETF汇添富",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "中药"
+  },
+  {
+    "symbol": "159928",
+    "name": "消费ETF汇添富",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "消费"
+  },
+  {
+    "symbol": "512690",
+    "name": "酒ETF鹏华",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "白酒"
+  },
+  {
+    "symbol": "515170",
+    "name": "食品饮料ETF华夏",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "食品饮料"
+  },
+  {
+    "symbol": "159996",
+    "name": "家电ETF国泰",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "家电"
+  },
+  {
+    "symbol": "159766",
+    "name": "旅游ETF富国",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "旅游"
+  },
+  {
+    "symbol": "516110",
+    "name": "汽车ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "汽车"
+  },
+  {
+    "symbol": "512000",
+    "name": "券商ETF华宝",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "券商"
+  },
+  {
+    "symbol": "512880",
+    "name": "证券ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "券商"
+  },
+  {
+    "symbol": "159842",
+    "name": "券商ETF银华",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "券商"
+  },
+  {
+    "symbol": "512800",
+    "name": "银行ETF华宝",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "银行"
+  },
+  {
+    "symbol": "515020",
+    "name": "银行ETF华夏",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "银行"
+  },
+  {
+    "symbol": "512070",
+    "name": "证券保险ETF易方达",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "保险非银"
+  },
+  {
+    "symbol": "512400",
+    "name": "有色金属ETF南方",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "有色"
+  },
+  {
+    "symbol": "517520",
+    "name": "黄金股ETF永赢",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "黄金股"
+  },
+  {
+    "symbol": "159562",
+    "name": "黄金股ETF华夏",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "黄金股"
+  },
+  {
+    "symbol": "515220",
+    "name": "煤炭ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "煤炭"
+  },
+  {
+    "symbol": "515210",
+    "name": "钢铁ETF国泰",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "钢铁"
+  },
+  {
+    "symbol": "159870",
+    "name": "化工ETF鹏华",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "化工"
+  },
+  {
+    "symbol": "516020",
+    "name": "化工ETF华宝",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "化工"
+  },
+  {
+    "symbol": "516780",
+    "name": "稀土ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "稀土"
+  },
+  {
+    "symbol": "159611",
+    "name": "电力ETF广发",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "电力"
+  },
+  {
+    "symbol": "516970",
+    "name": "基建ETF广发",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "基建"
+  },
+  {
+    "symbol": "512200",
+    "name": "房地产ETF南方",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "地产"
+  },
+  {
+    "symbol": "159745",
+    "name": "建材ETF国泰",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "建材"
+  },
+  {
+    "symbol": "561560",
+    "name": "电力ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "电力"
+  },
+  {
+    "symbol": "512980",
+    "name": "传媒ETF广发",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "传媒"
+  },
+  {
+    "symbol": "159869",
+    "name": "游戏ETF华夏",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "游戏"
+  },
+  {
+    "symbol": "159825",
+    "name": "农业ETF富国",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "农业"
+  },
+  {
+    "symbol": "512580",
+    "name": "环保ETF广发",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "环保"
+  },
+  {
+    "symbol": "510300",
+    "name": "沪深300ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "沪深300"
+  },
+  {
+    "symbol": "510310",
+    "name": "沪深300ETF易方达",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "沪深300"
+  },
+  {
+    "symbol": "159919",
+    "name": "沪深300ETF嘉实",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "沪深300"
+  },
+  {
+    "symbol": "159338",
+    "name": "中证A500ETF国泰",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "中证A500"
+  },
+  {
+    "symbol": "512050",
+    "name": "A500ETF华夏",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "中证A500"
+  },
+  {
+    "symbol": "510050",
+    "name": "上证50ETF华夏",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "上证50"
+  },
+  {
+    "symbol": "510500",
+    "name": "中证500ETF南方",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "中证500"
+  },
+  {
+    "symbol": "159922",
+    "name": "中证500ETF嘉实",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "中证500"
+  },
+  {
+    "symbol": "512100",
+    "name": "中证1000ETF南方",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "中证1000"
+  },
+  {
+    "symbol": "159845",
+    "name": "中证1000ETF华夏",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "中证1000"
+  },
+  {
+    "symbol": "563300",
+    "name": "中证2000ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "中证2000"
+  },
+  {
+    "symbol": "159915",
+    "name": "创业板ETF易方达",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "创业板"
+  },
+  {
+    "symbol": "159949",
+    "name": "创业板50ETF华安",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "创业板50"
+  },
+  {
+    "symbol": "588000",
+    "name": "科创50ETF华夏",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "科创50"
+  },
+  {
+    "symbol": "588080",
+    "name": "科创50ETF易方达",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "科创50"
+  },
+  {
+    "symbol": "588190",
+    "name": "科创100ETF银华",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "科创100"
+  },
+  {
+    "symbol": "588300",
+    "name": "科创创业50ETF招商",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "双创50"
+  },
+  {
+    "symbol": "159591",
+    "name": "A50ETF富国",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "中证A50"
+  },
+  {
+    "symbol": "159901",
+    "name": "深证100ETF易方达",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "深证100"
+  },
+  {
+    "symbol": "510880",
+    "name": "红利ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "红利"
+  },
+  {
+    "symbol": "512890",
+    "name": "红利低波ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "红利低波"
+  },
+  {
+    "symbol": "515080",
+    "name": "中证红利ETF招商",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "红利"
+  },
+  {
+    "symbol": "561580",
+    "name": "央企红利ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "央企红利"
+  },
+  {
+    "symbol": "159201",
+    "name": "自由现金流ETF华夏",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "自由现金流"
+  },
+  {
+    "symbol": "513500",
+    "name": "标普500ETF博时",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境宽基-标普500"
+  },
+  {
+    "symbol": "159612",
+    "name": "标普500ETF国泰",
+    "exchange": "sz",
+    "category": "跨境",
+    "sub_category": "跨境宽基-标普500"
+  },
+  {
+    "symbol": "513100",
+    "name": "纳指ETF国泰",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境宽基-纳指100"
+  },
+  {
+    "symbol": "159941",
+    "name": "纳指ETF广发",
+    "exchange": "sz",
+    "category": "跨境",
+    "sub_category": "跨境宽基-纳指100"
+  },
+  {
+    "symbol": "159920",
+    "name": "恒生ETF华夏",
+    "exchange": "sz",
+    "category": "跨境",
+    "sub_category": "跨境宽基-恒生"
+  },
+  {
+    "symbol": "513660",
+    "name": "恒生ETF华夏",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境宽基-恒生"
+  },
+  {
+    "symbol": "510900",
+    "name": "恒生中国企业ETF易方达",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境宽基-恒生国企"
+  },
+  {
+    "symbol": "513520",
+    "name": "日经ETF华夏",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境宽基-日经225"
+  },
+  {
+    "symbol": "513030",
+    "name": "德国ETF华安",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境宽基-德国DAX"
+  },
+  {
+    "symbol": "513080",
+    "name": "法国ETF华安",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境宽基-法国CAC"
+  },
+  {
+    "symbol": "159687",
+    "name": "亚太精选ETF南方",
+    "exchange": "sz",
+    "category": "跨境",
+    "sub_category": "跨境宽基-亚太"
+  },
+  {
+    "symbol": "513730",
+    "name": "东南亚科技ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境宽基-东南亚"
+  },
+  {
+    "symbol": "513130",
+    "name": "恒生科技ETF华泰柏瑞",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-恒生科技"
+  },
+  {
+    "symbol": "513180",
+    "name": "恒生科技ETF华夏",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-恒生科技"
+  },
+  {
+    "symbol": "513330",
+    "name": "恒生互联网ETF华夏",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-港股互联网"
+  },
+  {
+    "symbol": "513770",
+    "name": "港股互联网ETF华宝",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-港股互联网"
+  },
+  {
+    "symbol": "513060",
+    "name": "恒生医疗ETF博时",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-恒生医疗"
+  },
+  {
+    "symbol": "513120",
+    "name": "港股创新药ETF广发",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-港股创新药"
+  },
+  {
+    "symbol": "513690",
+    "name": "港股红利ETF博时",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-港股红利"
+  },
+  {
+    "symbol": "513950",
+    "name": "恒生红利ETF富国",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-港股红利"
+  },
+  {
+    "symbol": "513050",
+    "name": "中概互联网ETF易方达",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-中概互联"
+  },
+  {
+    "symbol": "159605",
+    "name": "中概互联ETF广发",
+    "exchange": "sz",
+    "category": "跨境",
+    "sub_category": "跨境行业-中概互联"
+  },
+  {
+    "symbol": "159509",
+    "name": "纳指科技ETF景顺",
+    "exchange": "sz",
+    "category": "跨境",
+    "sub_category": "跨境行业-纳指科技"
+  },
+  {
+    "symbol": "513230",
+    "name": "港股通消费ETF华夏",
+    "exchange": "sh",
+    "category": "跨境",
+    "sub_category": "跨境行业-港股消费"
+  },
+  {
+    "symbol": "518880",
+    "name": "黄金ETF华安",
+    "exchange": "sh",
+    "category": "商品",
+    "sub_category": "黄金"
+  },
+  {
+    "symbol": "159934",
+    "name": "黄金ETF易方达",
+    "exchange": "sz",
+    "category": "商品",
+    "sub_category": "黄金"
+  },
+  {
+    "symbol": "159937",
+    "name": "黄金ETF博时",
+    "exchange": "sz",
+    "category": "商品",
+    "sub_category": "黄金"
+  },
+  {
+    "symbol": "518800",
+    "name": "黄金ETF国泰",
+    "exchange": "sh",
+    "category": "商品",
+    "sub_category": "黄金"
+  },
+  {
+    "symbol": "518600",
+    "name": "金ETF广发",
+    "exchange": "sh",
+    "category": "商品",
+    "sub_category": "上海金"
+  },
+  {
+    "symbol": "159985",
+    "name": "豆粕ETF华夏",
+    "exchange": "sz",
+    "category": "商品",
+    "sub_category": "农产品期货"
+  },
+  {
+    "symbol": "159981",
+    "name": "能源化工ETF建信",
+    "exchange": "sz",
+    "category": "商品",
+    "sub_category": "能源化工期货"
+  },
+  {
+    "symbol": "159980",
+    "name": "有色ETF大成",
+    "exchange": "sz",
+    "category": "商品",
+    "sub_category": "有色期货"
+  }
+]

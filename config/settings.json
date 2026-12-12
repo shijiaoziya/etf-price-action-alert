@@ -1,0 +1,80 @@
+{
+  "project": {
+    "name": "A-Share ETF Price Action Radar",
+    "version": "1.0.0",
+    "universe_target_count": 120,
+    "universe_breakdown": {
+      "sector": 64,
+      "broad_strategy": 24,
+      "cross_border": 24,
+      "commodity": 8
+    }
+  },
+  "data_source": {
+    "primary": "tencent",
+    "pagination": {
+      "enabled": true,
+      "page_size_bars": 320,
+      "daily_start_date": "2020-01-01",
+      "hourly_fetch_bars": 320
+    },
+    "adjustment": {
+      "daily": "hfq",
+      "weekly": "hfq",
+      "hourly": "hfq_aligned_via_daily_factor"
+    },
+    "cache": {
+      "dir": "data/cache",
+      "hourly_incremental": true
+    },
+    "concurrency": 6,
+    "timeout_seconds": 15,
+    "retry_count": 3,
+    "validate_data_gate": true
+  },
+  "analysis": {
+    "lookback_bars": 250,
+    "atr_period": 14,
+    "volume_ma_period": 20,
+    "volume_spike_mult": 3.0,
+    "proximity": {
+      "prox_atr_mult": 1.5,
+      "prox_pct_min": 0.025
+    },
+    "swing": {
+      "recent_k_levels": 5
+    },
+    "fibonacci_ratios": [0.382, 0.5, 0.618],
+    "timeframes": ["1w", "1d", "1h"],
+    "weights": {
+      "1w": 3,
+      "1d": 2,
+      "1h": 1
+    },
+    "interaction_types": [
+      "approaching",
+      "breakout",
+      "fakeout",
+      "retest"
+    ]
+  },
+  "ai_review": {
+    "enabled": false,
+    "max_ai_calls_per_day": 25,
+    "provider": "openai_compatible",
+    "model": "gpt-4o-mini",
+    "api_key_env": "ETF_RADAR_AI_API_KEY"
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8765
+  },
+  "output": {
+    "latest_report_path": "web/data/latest_report.json",
+    "symbols_dir": "web/data/symbols"
+  },
+  "schedule": {
+    "daily_run_time": "15:30",
+    "timezone": "Asia/Shanghai"
+  }
+}

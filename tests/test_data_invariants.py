@@ -1,0 +1,233 @@
+"""Gate 1: Data quality, canonical schema, and cross-timeframe reconciliation invariants."""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.data.cleaner import CANONICAL_COLUMNS, FLOAT_COLS, load_ohlcv, validate_ohlcv
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+UNIVERSE_PATH = ROOT_DIR / "config" / "etf_universe.json"
+CACHE_DIR = ROOT_DIR / "data" / "cache"
+
+EXPECTED_CATEGORIES = {
+    "行业": 64,
+    "宽基策略": 24,
+    "跨境": 24,
+    "商品": 8,
+}
+
+
+@pytest.fixture(scope="module")
+def universe() -> list[dict[str, str]]:
+    assert UNIVERSE_PATH.exists(), f"Missing {UNIVERSE_PATH}"
+    with UNIVERSE_PATH.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+    assert isinstance(data, list)
+    return data
+
+
+def test_universe_count_uniqueness_and_categories(universe: list[dict[str, str]]) -> None:
+    """Universe must contain exactly 120 unique valid A-share ETFs with exact category counts."""
+    assert len(universe) == 120, f"Expected 120 ETFs, got {len(universe)}"
+
+    symbols = [item["symbol"] for item in universe]
+    dupes = [sym for sym, cnt in Counter(symbols).items() if cnt > 1]
+    assert not dupes, f"Duplicate symbols in universe: {dupes}"
+
+    cat_counts = Counter(item["category"] for item in universe)
+    assert dict(cat_counts) == EXPECTED_CATEGORIES, (
+        f"Category mismatch: got {dict(cat_counts)}, expected {EXPECTED_CATEGORIES}"
+    )
+
+    invalid_items: list[str] = []
+    for item in universe:
+        sym = str(item.get("symbol", ""))
+        exch = item.get("exchange", "")
+        name = str(item.get("name", "")).strip()
+        sub_cat = str(item.get("sub_category", "")).strip()
+        # A-share ETFs on SH/SZ are 6-digit codes typically starting with 51/52/56/58 (SH) or 15/16 (SZ)
+        if not (len(sym) == 6 and sym.isdigit()):
+            invalid_items.append(f"{sym}: invalid 6-digit code")
+        if exch not in ("sh", "sz"):
+            invalid_items.append(f"{sym}: invalid exchange {exch!r}")
+        if exch == "sh" and not sym.startswith(("51", "52", "56", "58")):
+            invalid_items.append(f"{sym}: unexpected SH ETF prefix")
+        if exch == "sz" and not sym.startswith(("15", "16")):
+            invalid_items.append(f"{sym}: unexpected SZ ETF prefix")
+        if not name or not sub_cat:
+            invalid_items.append(f"{sym}: empty name or sub_category")
+
+    assert not invalid_items, f"Invalid ETF entries: {invalid_items}"
+
+
+def test_all_360_parquet_files_canonical_and_ohlc_valid(universe: list[dict[str, str]]) -> None:
+    """All 120 x 3 timeframes must exist as parquet and pass ml4t-validate-data invariants."""
+    failures: list[str] = []
+
+    for item in universe:
+        sym = item["symbol"]
+        for tf in ("1d", "1w", "1h"):
+            parquet_path = CACHE_DIR / tf / f"{sym}.parquet"
+            if not parquet_path.exists():
+                failures.append(f"{sym} [{tf}]: missing parquet file {parquet_path}")
+                continue
+
+            df = load_ohlcv(sym, tf, cache_dir=CACHE_DIR)
+            if df is None or df.empty:
+                failures.append(f"{sym} [{tf}]: empty DataFrame")
+                continue
+
+            try:
+                validate_ohlcv(df, sym, tf)
+            except Exception as exc:
+                failures.append(f"{sym} [{tf}]: validate_ohlcv failed: {exc}")
+                continue
+
+            if list(df.columns) != CANONICAL_COLUMNS:
+                failures.append(f"{sym} [{tf}]: columns {list(df.columns)} != {CANONICAL_COLUMNS}")
+            if df.isna().any().any():
+                failures.append(f"{sym} [{tf}]: contains NaN values")
+            if not (df["symbol"].astype(str) == sym).all():
+                failures.append(f"{sym} [{tf}]: mismatched symbol column values")
+            for col in FLOAT_COLS:
+                if df[col].dtype != np.float64:
+                    failures.append(f"{sym} [{tf}]: {col} dtype is {df[col].dtype}")
+            if not (df["high"] >= df["low"]).all():
+                failures.append(f"{sym} [{tf}]: high < low")
+            if not ((df["open"] >= df["low"]) & (df["open"] <= df["high"])).all():
+                failures.append(f"{sym} [{tf}]: open outside [low, high]")
+            if not ((df["close"] >= df["low"]) & (df["close"] <= df["high"])).all():
+                failures.append(f"{sym} [{tf}]: close outside [low, high]")
+
+    assert not failures, "Parquet validation failures:\n" + "\n".join(failures[:30])
+
+
+def test_no_residual_split_or_dividend_jumps(universe: list[dict[str, str]]) -> None:
+    """No unadjusted split/dividend jumps: |daily return| > 40% with volume ratio < 3.0."""
+    anomalies: list[str] = []
+
+    for item in universe:
+        sym = item["symbol"]
+        df = load_ohlcv(sym, "1d", cache_dir=CACHE_DIR)
+        assert df is not None and len(df) > 1, f"{sym} [1d]: missing or too short"
+
+        ret = df["close"].pct_change().abs()
+        vol_ma20 = df["volume"].rolling(20, min_periods=5).mean().shift(1)
+        vol_ratio = df["volume"] / vol_ma20
+
+        mask = (ret > 0.40) & (vol_ratio < 3.0)
+        if mask.any():
+            for idx in df.index[mask]:
+                ts = df.loc[idx, "timestamp"].strftime("%Y-%m-%d")
+                anomalies.append(
+                    f"{sym} [1d] {ts}: abs_ret={ret.loc[idx]:.2%}, vol_ratio={vol_ratio.loc[idx]:.2f}"
+                )
+
+    assert not anomalies, "Residual split/dividend jump anomalies:\n" + "\n".join(anomalies)
+
+
+def test_history_depth_and_latest_date_alignment(universe: list[dict[str, str]]) -> None:
+    """Check 1h >= 250 bars, 1d start <= 2020-01-10 (or >= 250 bars), and unified latest 1d date."""
+    depth_failures: list[str] = []
+    latest_1d_dates: dict[str, pd.Timestamp] = {}
+    latest_1h_dates: dict[str, pd.Timestamp] = {}
+
+    cutoff_start = pd.Timestamp("2020-01-10")
+
+    for item in universe:
+        sym = item["symbol"]
+        df_1d = load_ohlcv(sym, "1d", cache_dir=CACHE_DIR)
+        df_1h = load_ohlcv(sym, "1h", cache_dir=CACHE_DIR)
+        assert df_1d is not None and not df_1d.empty
+        assert df_1h is not None and not df_1h.empty
+
+        if len(df_1h) < 250:
+            depth_failures.append(f"{sym} [1h]: only {len(df_1h)} bars (< 250)")
+
+        start_1d = df_1d["timestamp"].iloc[0]
+        if start_1d > cutoff_start and len(df_1d) < 250:
+            depth_failures.append(
+                f"{sym} [1d]: start={start_1d.strftime('%Y-%m-%d')} > 2020-01-10 and bars={len(df_1d)} < 250"
+            )
+
+        latest_1d_dates[sym] = df_1d["timestamp"].iloc[-1].normalize()
+        latest_1h_dates[sym] = df_1h["timestamp"].iloc[-1].normalize()
+
+    assert not depth_failures, "History depth failures:\n" + "\n".join(depth_failures)
+
+    unique_1d_latest = set(latest_1d_dates.values())
+    assert len(unique_1d_latest) == 1, (
+        f"Latest 1d trading day not aligned across 120 ETFs: "
+        f"{ {k: v.strftime('%Y-%m-%d') for k, v in latest_1d_dates.items() if v != max(unique_1d_latest)} }"
+    )
+
+    expected_latest = next(iter(unique_1d_latest))
+    misaligned_1h = {
+        sym: dt.strftime("%Y-%m-%d")
+        for sym, dt in latest_1h_dates.items()
+        if dt != expected_latest
+    }
+    assert not misaligned_1h, (
+        f"Latest 1h trading day misaligned vs 1d ({expected_latest.strftime('%Y-%m-%d')}): {misaligned_1h}"
+    )
+
+
+def test_cross_timeframe_weekly_daily_reconciliation(universe: list[dict[str, str]]) -> None:
+    """1w close must match corresponding week-end 1d close within <= 1.5%."""
+    mismatches: list[str] = []
+
+    for item in universe:
+        sym = item["symbol"]
+        df_1d = load_ohlcv(sym, "1d", cache_dir=CACHE_DIR)
+        df_1w = load_ohlcv(sym, "1w", cache_dir=CACHE_DIR)
+        assert df_1d is not None and df_1w is not None
+
+        d1 = df_1d.copy()
+        d1["week"] = d1["timestamp"].dt.to_period("W-FRI")
+        d1_week_end = d1.groupby("week", sort=True)["close"].last()
+
+        w1 = df_1w.copy()
+        w1["week"] = w1["timestamp"].dt.to_period("W-FRI")
+        w1_week_end = w1.groupby("week", sort=True)["close"].last()
+
+        common_weeks = d1_week_end.index.intersection(w1_week_end.index)
+        assert len(common_weeks) > 0, f"{sym}: no overlapping weeks between 1d and 1w"
+
+        rel_err = (w1_week_end.loc[common_weeks] - d1_week_end.loc[common_weeks]).abs() / d1_week_end.loc[common_weeks]
+        bad = rel_err[rel_err > 0.015]
+        if not bad.empty:
+            worst_wk = bad.idxmax()
+            mismatches.append(
+                f"{sym}: {len(bad)} weeks > 1.5% (worst={worst_wk}, err={bad.loc[worst_wk]:.2%}, "
+                f"1w={w1_week_end.loc[worst_wk]:.4f}, 1d={d1_week_end.loc[worst_wk]:.4f})"
+            )
+
+    assert not mismatches, "1w vs 1d weekly close reconciliation failures:\n" + "\n".join(mismatches[:30])
+
+
+def test_cross_timeframe_hourly_daily_latest_reconciliation(universe: list[dict[str, str]]) -> None:
+    """Latest 1h close must match latest 1d hfq close within <= 0.5%."""
+    mismatches: list[str] = []
+
+    for item in universe:
+        sym = item["symbol"]
+        df_1d = load_ohlcv(sym, "1d", cache_dir=CACHE_DIR)
+        df_1h = load_ohlcv(sym, "1h", cache_dir=CACHE_DIR)
+        assert df_1d is not None and df_1h is not None
+
+        latest_1d_close = float(df_1d["close"].iloc[-1])
+        latest_1h_close = float(df_1h["close"].iloc[-1])
+        rel_err = abs(latest_1h_close - latest_1d_close) / latest_1d_close
+        if rel_err > 0.005:
+            mismatches.append(
+                f"{sym}: 1h_close={latest_1h_close:.4f} vs 1d_close={latest_1d_close:.4f} (err={rel_err:.2%})"
+            )
+
+    assert not mismatches, "1h vs 1d latest close reconciliation failures:\n" + "\n".join(mismatches)

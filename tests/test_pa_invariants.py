@@ -1,0 +1,418 @@
+"""Gate 2: Price Action mathematical invariants, synthetic ground-truth, and real-ETF checks."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from src.data.cleaner import load_ohlcv
+from src.price_action.lines_patterns import (
+    detect_classic_patterns,
+    detect_fib_and_leg_poc,
+    detect_horizontal_sr,
+    detect_trendlines,
+)
+from src.price_action.scorer import (
+    _classify_interaction,
+    analyze_symbol,
+    load_settings,
+    rank_universe,
+)
+from src.price_action.swings import (
+    compute_atr,
+    compute_volume_ma,
+    find_minor_swings,
+    find_zigzag_pivots,
+)
+from src.price_action.volume_profile import compute_leg_vp_poc, compute_window_vp_poc
+from src.price_action.zones import (
+    detect_climax_days,
+    detect_consolidation_zones,
+    detect_significant_gaps,
+)
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+CACHE_DIR = ROOT_DIR / "data" / "cache"
+
+
+def _make_ohlcv_df(
+    opens: np.ndarray,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    closes: np.ndarray,
+    volumes: np.ndarray,
+    timeframe: str = "1d",
+    symbol: str = "TEST",
+) -> pd.DataFrame:
+    n = len(closes)
+    if timeframe == "1h":
+        ts = pd.date_range("2026-01-05 10:30:00", periods=n, freq="h")
+    elif timeframe == "1w":
+        ts = pd.date_range("2022-01-07", periods=n, freq="W-FRI")
+    else:
+        ts = pd.bdate_range("2025-01-02", periods=n)
+    return pd.DataFrame(
+        {
+            "timestamp": ts,
+            "symbol": symbol,
+            "open": opens.astype(np.float64),
+            "high": highs.astype(np.float64),
+            "low": lows.astype(np.float64),
+            "close": closes.astype(np.float64),
+            "volume": volumes.astype(np.float64),
+        }
+    )
+
+
+def test_synthetic_significant_gap_exact_bounds() -> None:
+    """Significant upward gap (>= 0.35*ATR) must be detected with exact [low, high] bounds."""
+    n = 30
+    closes = np.full(n, 10.0)
+    opens = np.full(n, 10.0)
+    highs = np.full(n, 10.05)
+    lows = np.full(n, 9.95)
+    vols = np.full(n, 1_000_000.0)
+
+    # Plant an upward gap at bar 20: prev high=10.05, bar 20..29 low=10.40, close=10.45, high=10.50
+    opens[20:] = 10.42
+    lows[20:] = 10.40
+    closes[20:] = 10.45
+    highs[20:] = 10.50
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, vols)
+    atr = compute_atr(df)
+    gaps = detect_significant_gaps(df, atr, timeframe="1d", min_gap_atr=0.35)
+
+    assert len(gaps) == 1
+    g = gaps[0]
+    assert g["direction"] == "up"
+    assert g["price_low"] == pytest.approx(10.05, abs=1e-4)
+    assert g["price_high"] == pytest.approx(10.40, abs=1e-4)
+
+
+def test_synthetic_consolidation_zone_bounds() -> None:
+    """Horizontal oscillation in [10.0, 10.5] must be captured as consolidation_zone."""
+    n = 40
+    # Oscillate cleanly between 10.0 and 10.5 so upper/lower touches >= 2 and overlap is high
+    pattern = np.array([10.1, 10.3, 10.48, 10.2, 10.02, 10.25] * 7)[:n]
+    opens = pattern - 0.03
+    closes = pattern + 0.03
+    highs = np.maximum(opens, closes) + 0.04
+    lows = np.minimum(opens, closes) - 0.04
+    vols = np.full(n, 1_000_000.0)
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, vols)
+    atr = compute_atr(df)
+    sh, sl = find_minor_swings(df, "1d", order=2, atr=atr)
+    zones = detect_consolidation_zones(df, atr, sh, sl, timeframe="1d")
+
+    assert len(zones) >= 1
+    z = zones[0]
+    assert z["kind"] == "band"
+    assert z["price_low"] == pytest.approx(10.0, abs=0.12)
+    assert z["price_high"] == pytest.approx(10.5, abs=0.12)
+
+
+def test_synthetic_climax_day_1d_only() -> None:
+    """Climax day (3.5x MA20) must trigger on 1d and be strictly suppressed on 1w and 1h."""
+    n = 40
+    closes = np.linspace(10.0, 10.4, n)
+    opens = closes - 0.02
+    highs = closes + 0.05
+    lows = opens - 0.05
+    vols = np.full(n, 1_000_000.0)
+    vols[25] = 3_900_000.0  # > 3.0x trailing MA20
+
+    df_1d = _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe="1d")
+    ma20 = compute_volume_ma(df_1d, 20)
+    lv_1d, bars_1d = detect_climax_days(df_1d, ma20, timeframe="1d", mult=3.0)
+    assert len(lv_1d) == 1
+    assert len(bars_1d) == 1
+    assert lv_1d[0]["price_ref"] == pytest.approx(float(closes[25]), abs=1e-4)
+
+    for tf in ("1w", "1h"):
+        df_tf = _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe=tf)
+        lv_tf, bars_tf = detect_climax_days(df_tf, compute_volume_ma(df_tf, 20), timeframe=tf, mult=3.0)
+        assert lv_tf == [] and bars_tf == []
+
+
+def test_synthetic_volume_profile_poc_exact_bin() -> None:
+    """VP POC must land on the price bin where concentrated volume was placed."""
+    n = 250
+    closes = np.linspace(9.0, 11.0, n)
+    opens = closes - 0.01
+    highs = closes + 0.02
+    lows = opens - 0.02
+    vols = np.full(n, 100_000.0)
+
+    # Concentrate massive volume around price ~10.20 (indices 148..152)
+    vols[148:153] = 50_000_000.0
+    target_price = float(np.mean(closes[148:153]))
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, vols)
+    vp = compute_window_vp_poc(df, timeframe="1d", num_bins=45)
+    assert vp is not None
+    assert vp["type"] == "vp_poc"
+    assert abs(vp["price_ref"] - target_price) <= 0.06
+
+
+def test_synthetic_horizontal_sr_and_trendline_projection() -> None:
+    """Horizontal S/R and rising support trendline must fit exact slope and project to latest bar."""
+    n = 60
+    # Base rising support line: y(i) = 10.0 + 0.05 * i
+    # Create 3 distinct swing lows touching 10.0 + 0.05*i at i=10, 25, 40, and bounces in between
+    closes = np.zeros(n)
+    for i in range(n):
+        base = 10.0 + 0.05 * i
+        # Wave above the rising support line, touching it at i=10, 25, 40
+        phase = abs(((i - 10) % 15) - 7.5)
+        closes[i] = base + 0.08 * (7.5 - abs(phase - 7.5))
+    # Force exact lows at i=10, 25, 40
+    lows = closes - 0.03
+    highs = closes + 0.03
+    opens = closes - 0.01
+    for idx in (10, 25, 40):
+        lows[idx] = 10.0 + 0.05 * idx
+        closes[idx] = lows[idx] + 0.04
+        opens[idx] = lows[idx] + 0.02
+        highs[idx] = closes[idx] + 0.02
+
+    vols = np.full(n, 1_000_000.0)
+    df = _make_ohlcv_df(opens, highs, lows, closes, vols)
+    atr = compute_atr(df)
+    sh, sl = find_minor_swings(df, "1d", order=3, atr=atr)
+    pivots = find_zigzag_pivots(df, "1d", atr=atr, atr_mult=1.5, min_bars=3)
+
+    tlines = detect_trendlines(df, atr, sh, sl, timeframe="1d")
+    up_lines = [t for t in tlines if t["direction"] == "up"]
+    assert len(up_lines) >= 1
+    expected_proj = 10.0 + 0.05 * (n - 1)
+    assert any(abs(t["price_ref"] - expected_proj) <= 0.15 for t in up_lines)
+
+    # Also test horizontal S/R with two equal swing highs at 15.0
+    closes2 = np.array([14.0, 14.3, 14.7, 15.0, 14.6, 14.2, 13.8, 14.2, 14.7, 15.0, 14.5, 14.1, 14.3, 14.6, 14.8] * 2)
+    df2 = _make_ohlcv_df(closes2 - 0.02, closes2 + 0.03, closes2 - 0.04, closes2, np.full(len(closes2), 1e6))
+    atr2 = compute_atr(df2)
+    sh2, sl2 = find_minor_swings(df2, "1d", order=2, atr=atr2)
+    piv2 = find_zigzag_pivots(df2, "1d", atr=atr2)
+    hsr = detect_horizontal_sr(df2, atr2, sh2, sl2, piv2, timeframe="1d")
+    assert any(abs(lv["price_ref"] - 15.03) <= 0.15 for lv in hsr)
+
+
+def test_synthetic_m_top_and_measured_move() -> None:
+    """M-top (double top) must emit top_bottom, neckline, and 1x measured move target."""
+    # Construct clean M-top: 10.0 -> 12.0 (p1 at 10) -> 10.5 (p2 at 20) -> 12.0 (p3 at 30) -> 10.2 (end at 40)
+    seg1 = np.linspace(10.0, 12.0, 11)
+    seg2 = np.linspace(12.0, 10.5, 11)[1:]
+    seg3 = np.linspace(10.5, 12.0, 11)[1:]
+    seg4 = np.linspace(12.0, 10.2, 11)[1:]
+    closes = np.concatenate([seg1, seg2, seg3, seg4])
+    opens = closes - 0.01
+    highs = closes + 0.03
+    lows = closes - 0.03
+    vols = np.full(len(closes), 1_000_000.0)
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, vols)
+    atr = compute_atr(df)
+    pivots = find_zigzag_pivots(df, "1d", atr=atr, atr_mult=1.5, min_bars=3)
+    levels, patterns = detect_classic_patterns(df, atr, pivots, timeframe="1d")
+
+    m_tops = [p for p in patterns if p["pattern_type"] == "double_top"]
+    assert len(m_tops) >= 1
+    p = m_tops[0]
+    assert p["top_bottom_price"] == pytest.approx(12.03, abs=0.10)
+    assert p["neckline_price"] == pytest.approx(10.47, abs=0.10)
+    expected_mm = p["neckline_price"] - (p["top_bottom_price"] - p["neckline_price"])
+    assert p["measured_move_price"] == pytest.approx(expected_mm, abs=1e-3)
+    assert {lv["type"] for lv in levels} >= {"pattern_top_bottom", "pattern_neckline", "pattern_measured_move"}
+
+
+def test_synthetic_fibonacci_and_leg_poc() -> None:
+    """Continuous trend leg must produce exact 0.382/0.5/0.618 retracements and leg_vp_poc."""
+    # Up leg from 10.0 (idx 5) to 20.0 (idx 25), then slight pullback to 18.0 (idx 32)
+    seg0 = np.full(6, 10.0)
+    seg1 = np.linspace(10.0, 20.0, 21)[1:]
+    seg2 = np.linspace(20.0, 17.5, 8)[1:]
+    closes = np.concatenate([seg0, seg1, seg2])
+    opens = closes - 0.02
+    highs = closes + 0.04
+    lows = closes - 0.04
+    vols = np.full(len(closes), 100_000.0)
+    vols[15] = 20_000_000.0  # Concentrate volume at midpoint ~15.0 inside the up leg
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, vols)
+    atr = compute_atr(df)
+    pivots = find_zigzag_pivots(df, "1d", atr=atr, atr_mult=1.5, min_bars=3)
+    fib_levels, fib_leg = detect_fib_and_leg_poc(df, atr, pivots, timeframe="1d")
+
+    assert fib_leg is not None
+    by_type = {lv["type"]: lv["price_ref"] for lv in fib_levels}
+    span = abs(fib_leg["end_price"] - fib_leg["start_price"])
+    is_up = fib_leg["direction"] == "up"
+    for r, key in ((0.382, "fib_382"), (0.5, "fib_500"), (0.618, "fib_618")):
+        expected = (fib_leg["end_price"] - r * span) if is_up else (fib_leg["end_price"] + r * span)
+        assert by_type[key] == pytest.approx(expected, abs=1e-3)
+    assert "leg_vp_poc" in by_type
+    poc_direct = compute_leg_vp_poc(df, 5, 25)
+    assert poc_direct is not None
+
+
+def test_four_interaction_types_and_weighted_scoring() -> None:
+    """Verify all 4 interaction types and strict 3*1w + 2*1d + 1*1h scoring."""
+    base_lv = {"price_ref": 10.0, "price_low": 10.0, "price_high": 10.0}
+    atr_s = pd.Series([0.2] * 5)
+    prox = 0.3
+
+    # 1. Approaching: price near 10.0 without crossing
+    df_app = _make_ohlcv_df(
+        np.array([9.7, 9.75, 9.8, 9.82, 9.85]),
+        np.array([9.75, 9.8, 9.85, 9.88, 9.90]),
+        np.array([9.65, 9.7, 9.75, 9.78, 9.80]),
+        np.array([9.72, 9.76, 9.82, 9.84, 9.88]),
+        np.full(5, 1e6),
+    )
+    assert _classify_interaction(df_app, atr_s, base_lv, True, prox) == "approaching"
+
+    # 2. Breakout: close crosses decisively above 10.0
+    df_bo = _make_ohlcv_df(
+        np.array([9.8, 9.85, 9.9, 9.95, 9.98]),
+        np.array([9.85, 9.9, 9.95, 9.99, 10.18]),
+        np.array([9.75, 9.8, 9.85, 9.9, 9.95]),
+        np.array([9.82, 9.86, 9.92, 9.95, 10.15]),
+        np.full(5, 1e6),
+    )
+    assert _classify_interaction(df_bo, atr_s, base_lv, True, prox) == "breakout"
+
+    # 3. Fakeout (Upthrust): high pierces > 10.0 + 0.22*0.2=10.044, close falls back < 10.0 - 0.05*0.2=9.99
+    df_fo = _make_ohlcv_df(
+        np.array([9.8, 9.85, 9.9, 9.95, 9.96]),
+        np.array([9.85, 9.9, 9.95, 9.98, 10.15]),
+        np.array([9.75, 9.8, 9.85, 9.9, 9.88]),
+        np.array([9.82, 9.86, 9.92, 9.95, 9.90]),
+        np.full(5, 1e6),
+    )
+    assert _classify_interaction(df_fo, atr_s, base_lv, True, prox) == "fakeout"
+
+    # 4. Breakout & Retest: earlier bar broke above 10.0, latest bar pulls back near 10.0 and holds
+    df_rt = _make_ohlcv_df(
+        np.array([9.8, 9.9, 10.05, 10.2, 10.12]),
+        np.array([9.85, 9.95, 10.22, 10.25, 10.15]),
+        np.array([9.75, 9.85, 10.02, 10.10, 10.01]),
+        np.array([9.82, 9.92, 10.18, 10.15, 10.05]),
+        np.full(5, 1e6),
+    )
+    assert _classify_interaction(df_rt, atr_s, base_lv, True, prox) == "breakout_retest"
+
+
+@pytest.mark.parametrize("symbol", ["510300", "512760", "513130", "518880", "159915"])
+def test_real_etf_three_timeframe_analysis_and_weights(symbol: str) -> None:
+    """Run full 3-timeframe analysis on 5 real cached ETFs and verify scoring/schema invariants."""
+    settings = load_settings()
+    data_by_tf = {tf: load_ohlcv(symbol, tf, cache_dir=CACHE_DIR) for tf in ("1w", "1d", "1h")}
+    for tf, df in data_by_tf.items():
+        assert df is not None and not df.empty, f"Missing {symbol} [{tf}]"
+
+    res = analyze_symbol({"symbol": symbol, "name": symbol, "exchange": "sh", "category": "测试"}, data_by_tf, settings)
+
+    s = res["scores"]
+    expected_total = 3 * s["1w"] + 2 * s["1d"] + 1 * s["1h"]
+    assert s["total"] == expected_total
+    assert res["total_score"] == expected_total
+    assert res["near_levels_count"] == s["1w"] + s["1d"] + s["1h"]
+
+    # 1w and 1h must never emit climax_day or climax_bars
+    assert res["timeframes"]["1w"]["climax_bars"] == []
+    assert res["timeframes"]["1h"]["climax_bars"] == []
+    assert not any(lv["type"] == "climax_day" for lv in res["timeframes"]["1w"]["key_levels"])
+    assert not any(lv["type"] == "climax_day" for lv in res["timeframes"]["1h"]["key_levels"])
+
+    # Time formatting contract: 1h -> int unix seconds, 1d/1w -> YYYY-MM-DD str
+    assert isinstance(res["timeframes"]["1h"]["bars"][-1]["time"], int)
+    assert isinstance(res["timeframes"]["1d"]["bars"][-1]["time"], str)
+    assert isinstance(res["timeframes"]["1w"]["bars"][-1]["time"], str)
+
+    ranked = rank_universe([res])
+    assert ranked[0]["rank"] == 1
+
+    # Verify zigzag strict alternation & monotonic timestamps across all 3 timeframes
+    for tf_name, tf_obj in res["timeframes"].items():
+        zz = tf_obj.get("zigzag", [])
+        assert len(zz) >= 2, f"{symbol} [{tf_name}]: expected >=2 zigzag pivots"
+        for a, b in zip(zz, zz[1:]):
+            assert a["type"] != b["type"], f"{symbol} [{tf_name}]: non-alternating zigzag {a} -> {b}"
+            assert a["ts"] < b["ts"], f"{symbol} [{tf_name}]: non-increasing zigzag ts {a} -> {b}"
+
+        # Verify start_ts / end_ts on key_levels where applicable
+        for lv in tf_obj.get("key_levels", []):
+            if "start_ts" in lv and "end_ts" in lv:
+                assert isinstance(lv["start_ts"], int) and isinstance(lv["end_ts"], int)
+                assert lv["start_ts"] <= lv["end_ts"]
+
+
+def test_trendline_rejects_body_penetration() -> None:
+    """Trendline detector must reject lines whose interior candle bodies penetrate the line."""
+    n = 40
+    # Rising support line through i=8 (10.0) and i=20 (10.6), slope = 0.05
+    closes = np.array([10.0 + 0.05 * i + 0.25 for i in range(n)])
+    opens = closes - 0.02
+    highs = closes + 0.05
+    lows = closes - 0.05
+
+    # Plant touch lows at i=8 and i=20
+    for idx in (8, 20):
+        lows[idx] = 10.0 + 0.05 * idx
+        opens[idx] = lows[idx] + 0.02
+        closes[idx] = lows[idx] + 0.04
+        highs[idx] = closes[idx] + 0.03
+
+    # Plant a massive interior body penetration at i=28 (well below y=11.40)
+    opens[28] = 10.20
+    closes[28] = 10.10
+    lows[28] = 10.05
+    highs[28] = 10.25
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, np.full(n, 1_000_000.0))
+    atr = compute_atr(df)
+    sh, sl = find_minor_swings(df, "1d", order=3, atr=atr)
+    tlines = detect_trendlines(df, atr, sh, sl, timeframe="1d")
+    for t in tlines:
+        if t["direction"] == "up" and t["points"]:
+            p0_price = t["points"][0]["price"]
+            p1_price = t["points"][-1]["price"]
+            # No rising line anchored around 10.4 at i=8 should survive penetration at i=28 (~10.1)
+            assert not (abs(p0_price - 10.4) < 0.2 and p1_price > 10.8), f"Penetrated trendline survived: {t}"
+
+
+def test_full_history_export_510300_json() -> None:
+    """Verify exported web/data/symbols/510300.json contains full 2020+ history and new schema fields."""
+    import json
+
+    sym_path = ROOT_DIR / "web" / "data" / "symbols" / "510300.json"
+    if not sym_path.exists():
+        pytest.skip("web/data/symbols/510300.json not yet generated")
+
+    with sym_path.open("r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    assert data["symbol"] == "510300"
+    assert isinstance(data.get("confluence_clusters"), list)
+
+    d1 = data["timeframes"]["1d"]
+    assert len(d1["bars"]) > 1000, f"Expected full 2020+ 1d history, got {len(d1['bars'])} bars"
+    assert d1["bars"][0]["time"] <= "2020-01-10"
+    assert d1.get("calc_window_start_time") is not None
+    assert isinstance(d1.get("calc_window_start_ts"), int)
+
+    zz = d1.get("zigzag", [])
+    assert len(zz) >= 4
+    for a, b in zip(zz, zz[1:]):
+        assert a["type"] != b["type"]
+        assert a["ts"] < b["ts"]
+
+    w1 = data["timeframes"]["1w"]
+    assert len(w1["bars"]) > 250, f"Expected full 2020+ 1w history, got {len(w1['bars'])} bars"
+    assert w1["bars"][0]["time"] <= "2020-01-10"
+
