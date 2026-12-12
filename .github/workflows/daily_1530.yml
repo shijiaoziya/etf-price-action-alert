@@ -140,11 +140,12 @@ jobs:
         with:
           pattern: extra-shard-*
           merge-multiple: true
-          path: .
+          path: web/data
 
       - name: Merge extra ETFs index
         run: |
           python -m src.pipeline.run_daily --merge-extra
+          python -c "import json; d=json.load(open('web/data/etf_extra_index.json')); assert d['count'] > 0, 'etf_extra_index count is 0!'"
 
       - name: Verify web/ size is under 900 MB
         run: |
