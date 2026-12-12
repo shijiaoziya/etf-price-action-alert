@@ -736,8 +736,51 @@ def run_audit() -> dict[str, Any]:
                 fail("HigherTF", f"turn-off failed: {hi['off_1d']}")
             metrics["higher_tf"] = hi
 
-            # ---------- 4. Sorting (4 keys x 2 directions) ----------
+            # ---------- 4. Default sort layout + Sorting (4 keys x 2 directions) ----------
             clear_search(page)
+            sort_layout = page.evaluate(
+                """() => {
+                    const bar = document.getElementById('sortBar');
+                    const btns = Array.from(bar ? bar.querySelectorAll('.sort-btn') : []);
+                    const active = bar ? bar.querySelector('.sort-btn.active') : null;
+                    const tops = btns.map(b => Math.round(b.getBoundingClientRect().top));
+                    const overflows = btns.map(b => ({
+                        sort: b.dataset.sort,
+                        text: b.textContent.trim(),
+                        scrollW: b.scrollWidth,
+                        clientW: b.clientWidth,
+                        height: Math.round(b.getBoundingClientRect().height),
+                    }));
+                    return {
+                        activeSort: active ? active.dataset.sort : null,
+                        activeText: active ? active.textContent.trim() : null,
+                        singleRow: tops.length === 4 && (Math.max(...tops) - Math.min(...tops) <= 2),
+                        barOverflowX: bar ? (bar.scrollWidth > bar.clientWidth + 1) : true,
+                        buttons: overflows,
+                    };
+                }"""
+            )
+            init_ids = [d["id"] for d in list_dom_items(page)]
+            init_vals = [sort_value(pool_by_id[i], "change_pct") for i in init_ids if i in pool_by_id]
+            init_nn = [v for v in init_vals if v is not None]
+            init_mono = all(init_nn[i] >= init_nn[i + 1] for i in range(len(init_nn) - 1))
+            score_btn_ok = any(
+                b["sort"] == "score" and "关键度(开发中)" in b["text"] and b["scrollW"] <= b["clientW"] + 1 and b["height"] <= 34
+                for b in sort_layout["buttons"]
+            )
+            sort_layout["default_desc_monotone"] = init_mono
+            sort_layout["score_btn_ok"] = score_btn_ok
+            metrics["sort_default_layout"] = sort_layout
+            if (
+                sort_layout["activeSort"] != "change_pct"
+                or "↓" not in (sort_layout["activeText"] or "")
+                or not init_mono
+                or not sort_layout["singleRow"]
+                or sort_layout["barOverflowX"]
+                or not score_btn_ok
+            ):
+                fail("SortDefault", sort_layout)
+
             sort_res: dict[str, Any] = {}
             for key in ["score", "change_pct", "momentum", "reversal"]:
                 for click_no in (1, 2):
@@ -764,11 +807,11 @@ def run_audit() -> dict[str, Any]:
                 prev = sort_res.get(f"{key}#1", {}).get("dir")
                 if prev == sort_res[f"{key}#2"]["dir"]:
                     fail("Sort", f"{key}: second click did not flip direction")
-            # restore default: 关键度 desc
-            page.locator('#sortBar .sort-btn[data-sort="score"]').click()
+            # restore default: 涨幅 desc
+            page.locator('#sortBar .sort-btn[data-sort="change_pct"]').click()
             page.wait_for_timeout(100)
-            if "↑" in page.locator('#sortBar .sort-btn[data-sort="score"]').inner_text():
-                page.locator('#sortBar .sort-btn[data-sort="score"]').click()
+            if "↑" in page.locator('#sortBar .sort-btn[data-sort="change_pct"]').inner_text():
+                page.locator('#sortBar .sort-btn[data-sort="change_pct"]').click()
             metrics["sort"] = sort_res
 
             # ---------- 5. Cached switching speed (ETF 10, Index 5 < 25ms, Sector 5 < 25ms, 0 symbols/*.json) ----------
@@ -784,6 +827,82 @@ def run_audit() -> dict[str, Any]:
             for sw in (etf_sw, idx_sw, sec_sw):
                 if not sw["passed"]:
                     fail("CacheSwitch", sw)
+
+            # ---------- 5b. US/HK index 4-timeframe real granularity ----------
+            switch_board(page, "index")
+            idx_gran: dict[str, Any] = {}
+            for idx_sym in ("idx_usGSPC", "idx_hkHSI"):
+                select_symbol(page, idx_sym)
+                sym_disk = load_json(DATA_DIR / "symbols" / f"{idx_sym}.json")
+                tf_res: dict[str, Any] = {}
+                for tf in ("1d", "1w", "1M", "1h"):
+                    switch_timeframe(page, tf)
+                    bars_info = page.evaluate(
+                        """() => {
+                            const b = window.__auditBars || [];
+                            return { n: b.length, last3: b.slice(-3).map(x => x.time) };
+                        }"""
+                    )
+                    exp_n = len((sym_disk["timeframes"].get(tf) or {}).get("bars") or [])
+                    tf_res[tf] = {"rendered": bars_info["n"], "expected": exp_n, "last3": bars_info["last3"]}
+                    if bars_info["n"] <= 0 or bars_info["n"] != exp_n:
+                        fail("IndexGranularity", f"{idx_sym} {tf}: rendered={bars_info['n']} expected={exp_n}")
+                if idx_sym == "idx_usGSPC":
+                    from datetime import date
+                    last3_1d = tf_res["1d"]["last3"]
+                    dates_1d = [date.fromisoformat(str(d)[:10]) for d in last3_1d]
+                    gaps = [(dates_1d[i + 1] - dates_1d[i]).days for i in range(len(dates_1d) - 1)]
+                    tf_res["1d_last3_gaps_days"] = gaps
+                    if len(dates_1d) < 3 or any(g <= 0 or g > 4 for g in gaps):
+                        fail("IndexGranularity", f"idx_usGSPC 1d last3 not consecutive daily bars: {last3_1d}, gaps={gaps}")
+                idx_gran[idx_sym] = tf_res
+            metrics["us_hk_index_granularity"] = idx_gran
+
+            # ---------- 5c. bestEtfBtn jump from sector & index to ETF ----------
+            switch_board(page, "etf")
+            etf_btn_hidden = page.locator("#bestEtfBtn").is_hidden()
+            best_etf_jumps: dict[str, Any] = {"hidden_on_etf": etf_btn_hidden}
+            if not etf_btn_hidden:
+                fail("BestEtf", "#bestEtfBtn should be hidden on etf board")
+            for src_board, src_sym, src_map in (
+                ("sector", "sec_sz399438", sector_by_id),
+                ("index", "idx_usGSPC", index_by_id),
+            ):
+                switch_board(page, src_board)
+                select_symbol(page, src_sym)
+                btn = page.locator("#bestEtfBtn")
+                btn_visible = btn.is_visible()
+                btn_text = btn.inner_text().strip() if btn_visible else ""
+                exp_best = src_map[src_sym].get("best_etf") or {}
+                if not btn_visible or not btn_text.startswith("关联ETF · ") or not exp_best.get("id"):
+                    fail("BestEtf", f"{src_board}/{src_sym}: visible={btn_visible}, text={btn_text!r}, exp={exp_best}")
+                else:
+                    btn.click()
+                    page.wait_for_function(
+                        "document.querySelector('#boardTabs .board-tab.active')?.dataset.board === 'etf'",
+                        timeout=8000,
+                    )
+                    page.wait_for_function(
+                        f"document.querySelector('.etf-item.active')?.dataset.symbol === '{exp_best['id']}'",
+                        timeout=10000,
+                    )
+                    page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+                    page.wait_for_timeout(300)
+                    hdr_code = page.locator("#hdrCode").inner_text().strip()
+                    n_bars = page.evaluate("() => (window.__auditBars || []).length")
+                    jump_ok = hdr_code == str(exp_best.get("code")) and n_bars > 0
+                    best_etf_jumps[f"{src_board}:{src_sym}"] = {
+                        "btn_text": btn_text,
+                        "target_id": exp_best["id"],
+                        "target_code": exp_best.get("code"),
+                        "hdr_code": hdr_code,
+                        "bars": n_bars,
+                        "ok": jump_ok,
+                    }
+                    if not jump_ok:
+                        fail("BestEtf", best_etf_jumps[f"{src_board}:{src_sym}"])
+            switch_board(page, "etf")
+            metrics["best_etf_jump"] = best_etf_jumps
 
             # ---------- 6. Extra-pool ETF search ----------
             clear_search(page)

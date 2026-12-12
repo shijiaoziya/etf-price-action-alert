@@ -10,3 +10,6 @@ web/data/history_1d/
 web/data/extra_shards/
 web/data/bundle_*.json
 web/data/etf_extra_index.json
+*.tmp
+.DS_Store
+Thumbs.db

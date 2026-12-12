@@ -257,10 +257,10 @@ def test_universe_low_correlation(universe: list[dict[str, str]]) -> None:
 
 
 def test_sector_and_index_boards_valid() -> None:
-    """Verify sector (52) and index (21) parquet caches pass validate_ohlcv and latest_report boards are sorted."""
+    """Verify sector (31) and index (21) parquet caches pass validate_ohlcv and latest_report boards are sorted."""
     sector_items = load_board_universe("sector")
     index_items = load_board_universe("index")
-    assert len(sector_items) == 52, f"Expected 52 sectors, got {len(sector_items)}"
+    assert len(sector_items) == 31, f"Expected 31 sectors, got {len(sector_items)}"
     assert len(index_items) == 21, f"Expected 21 indices, got {len(index_items)}"
 
     failures: list[str] = []
@@ -293,7 +293,7 @@ def test_sector_and_index_boards_valid() -> None:
     assert isinstance(boards, dict), "latest_report.json missing 'boards' dict"
     assert {"etf", "sector", "index"} <= set(boards.keys())
     assert len(boards["etf"]) == 120
-    assert len(boards["sector"]) == 52
+    assert len(boards["sector"]) == 31
     assert len(boards["index"]) == 21
 
     for b_name in ("etf", "sector", "index"):
@@ -329,7 +329,7 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
             assert 0.0 <= pct <= 1.0, f"{ctx}: bin[{idx}] pct out of [0, 1]: {pct}"
 
     # 2. bundle_{etf,sector,index}.json compact_v1 validation
-    expected_counts = {"etf": 120, "sector": 52, "index": 21}
+    expected_counts = {"etf": 120, "sector": 31, "index": 21}
     bundle_1d_map: dict[str, dict] = {}
     for b_name, exp_cnt in expected_counts.items():
         bundle_path = data_dir / f"bundle_{b_name}.json"
@@ -434,5 +434,128 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
             assert hist_dates[-1] < b_dates[0], (
                 f"bundle:{sym_id}: history_1d last={hist_dates[-1]} >= bundle first={b_dates[0]}"
             )
+
+
+def _median_gap_days(dates: list[str] | pd.Series) -> float:
+    ts = pd.to_datetime(dates)
+    if isinstance(ts, pd.Series):
+        ts = ts.dt.tz_localize(None).dt.normalize()
+    diffs = pd.Series(ts).diff().dropna().dt.total_seconds() / 86400.0
+    assert len(diffs) > 0, "Insufficient timestamps to compute median gap"
+    return float(diffs.median())
+
+
+def test_all_boards_daily_and_weekly_granularity_valid(universe: list[dict[str, str]]) -> None:
+    """Verify 1d median gap <= 4.0d, 1w in [5.0, 10.0]d across all boards, and 1M in [25.0, 35.0]d in bundle_index."""
+    sector_items = load_board_universe("sector")
+    index_items = load_board_universe("index")
+    all_ids = [item["symbol"] for item in universe] + [item["id"] for item in sector_items + index_items]
+
+    bad_gaps: list[str] = []
+    for sym_id in all_ids:
+        df_1d = load_ohlcv(sym_id, "1d", cache_dir=CACHE_DIR)
+        df_1w = load_ohlcv(sym_id, "1w", cache_dir=CACHE_DIR)
+        assert df_1d is not None and len(df_1d) >= 30, f"{sym_id} [1d]: missing or too short"
+        assert df_1w is not None and len(df_1w) >= 10, f"{sym_id} [1w]: missing or too short"
+
+        gap_1d = _median_gap_days(df_1d["timestamp"])
+        gap_1w = _median_gap_days(df_1w["timestamp"])
+        if gap_1d > 4.0:
+            bad_gaps.append(f"{sym_id} [1d cache]: median_gap={gap_1d:.2f}d (> 4.0d)")
+        if not (5.0 <= gap_1w <= 10.0):
+            bad_gaps.append(f"{sym_id} [1w cache]: median_gap={gap_1w:.2f}d (not in [5.0, 10.0])")
+
+    bundle_index_path = ROOT_DIR / "web" / "data" / "bundle_index.json"
+    assert bundle_index_path.exists(), f"Missing {bundle_index_path}"
+    with bundle_index_path.open("r", encoding="utf-8") as f:
+        bundle_index = json.load(f)
+    idx_syms = bundle_index.get("symbols", {})
+    assert len(idx_syms) == 21, f"Expected 21 indices in bundle_index.json, got {len(idx_syms)}"
+
+    for idx_id, payload in idx_syms.items():
+        tfs = payload.get("timeframes", {})
+        for tf_name, lo, hi in (("1d", 0.0, 4.0), ("1w", 5.0, 10.0), ("1M", 25.0, 35.0)):
+            bars = tfs.get(tf_name, {}).get("bars", [])
+            assert len(bars) >= 5, f"bundle_index:{idx_id} [{tf_name}]: too few bars ({len(bars)})"
+            dates = [str(row[0]) for row in bars]
+            gap = _median_gap_days(dates)
+            if not (lo <= gap <= hi):
+                bad_gaps.append(f"bundle_index:{idx_id} [{tf_name}]: median_gap={gap:.2f}d (not in [{lo}, {hi}])")
+
+    assert not bad_gaps, "Timeframe granularity anomalies:\n" + "\n".join(bad_gaps)
+
+
+def test_sector_universe_low_correlation() -> None:
+    """Verify deduplicated 31-sector universe matches latest_report and has 0 pairs with 500d corr >= 0.92."""
+    sector_items = load_board_universe("sector")
+    assert len(sector_items) == 31, f"Expected 31 sectors in sector_universe.json, got {len(sector_items)}"
+
+    report_path = ROOT_DIR / "web" / "data" / "latest_report.json"
+    with report_path.open("r", encoding="utf-8") as f:
+        report = json.load(f)
+    report_sectors = report.get("boards", {}).get("sector", [])
+    assert len(report_sectors) == 31, f"Expected 31 sectors in latest_report.json, got {len(report_sectors)}"
+    assert {it["id"] for it in sector_items} == {it["id"] for it in report_sectors}
+
+    ret_series: dict[str, pd.Series] = {}
+    for item in sector_items:
+        sec_id = item["id"]
+        df_1d = load_ohlcv(sec_id, "1d", cache_dir=CACHE_DIR)
+        assert df_1d is not None and len(df_1d) >= 120, f"{sec_id} [1d]: insufficient data"
+        s = df_1d.set_index(pd.to_datetime(df_1d["timestamp"]).dt.tz_localize(None).dt.normalize())["close"]
+        ret_series[sec_id] = s.pct_change().dropna()
+
+    ret_df = pd.DataFrame(ret_series).tail(500)
+    corr_mat = ret_df.corr(min_periods=60)
+    ids = list(corr_mat.columns)
+    mat = corr_mat.to_numpy(dtype=np.float64)
+
+    high_pairs: list[str] = []
+    iu, ju = np.triu_indices(len(ids), k=1)
+    for i, j in zip(iu, ju):
+        c = mat[i, j]
+        if np.isfinite(c) and c >= 0.92:
+            high_pairs.append(f"{ids[i]}-{ids[j]}={c:.4f}")
+
+    assert not high_pairs, f"Found {len(high_pairs)} sector pairs with corr >= 0.92: {high_pairs[:20]}"
+
+
+def test_sector_and_index_best_etf_attached() -> None:
+    """Verify every sector (31) and index (21) has valid best_etf with corr > 0.3 and existing target ETF JSON."""
+    data_dir = ROOT_DIR / "web" / "data"
+    with (data_dir / "latest_report.json").open("r", encoding="utf-8") as f:
+        report = json.load(f)
+
+    symbols_dir = data_dir / "symbols"
+    symbols_extra_dir = data_dir / "symbols_extra"
+
+    for b_name, exp_cnt in (("sector", 31), ("index", 21)):
+        items = report.get("boards", {}).get(b_name, [])
+        assert len(items) == exp_cnt, f"latest_report[{b_name}] count={len(items)} != {exp_cnt}"
+
+        with (data_dir / f"bundle_{b_name}.json").open("r", encoding="utf-8") as f:
+            bundle_syms = json.load(f).get("symbols", {})
+        assert len(bundle_syms) == exp_cnt
+
+        for it in items:
+            item_id = it["id"]
+            best = it.get("best_etf")
+            assert isinstance(best, dict), f"{b_name}:{item_id} missing best_etf in latest_report"
+            for key in ("id", "code", "name"):
+                assert isinstance(best.get(key), str) and best[key].strip(), (
+                    f"{b_name}:{item_id} best_etf missing {key}"
+                )
+            corr = best.get("corr")
+            assert isinstance(corr, (int, float)) and not isinstance(corr, bool) and 0.3 < corr <= 1.0, (
+                f"{b_name}:{item_id} best_etf invalid corr={corr!r}"
+            )
+            etf_id = best["id"]
+            assert (symbols_dir / f"{etf_id}.json").exists() or (symbols_extra_dir / f"{etf_id}.json").exists(), (
+                f"{b_name}:{item_id} best_etf target {etf_id}.json missing in symbols/ and symbols_extra/"
+            )
+            assert bundle_syms.get(item_id, {}).get("best_etf") == best, (
+                f"{b_name}:{item_id} bundle_{b_name}.json best_etf mismatch"
+            )
+
 
 

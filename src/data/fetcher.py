@@ -20,6 +20,7 @@ from src.data.boards import get_board_names, load_board_universe
 from src.data.cleaner import (
     CANONICAL_COLUMNS,
     clean_ohlcv,
+    get_cache_path,
     load_ohlcv,
     resample_monthly,
     save_ohlcv,
@@ -62,7 +63,7 @@ def _load_settings() -> dict[str, Any]:
 
 def _request_json(
     url: str,
-    params: dict[str, str],
+    params: dict[str, Any],
     timeout: int = 15,
     retries: int = 3,
 ) -> dict[str, Any]:
@@ -558,6 +559,17 @@ def _parse_yahoo_chart(payload: dict[str, Any], cache_id: str, is_hourly: bool =
     return pd.DataFrame(records, columns=CANONICAL_COLUMNS)
 
 
+def _median_calendar_gap_days(df: pd.DataFrame) -> float:
+    """Return median calendar day gap between sorted unique timestamps (0.0 if <2 bars)."""
+    if df is None or len(df) < 2:
+        return 0.0
+    ts = pd.to_datetime(df["timestamp"], errors="coerce").dropna().sort_values().drop_duplicates()
+    if len(ts) < 2:
+        return 0.0
+    diffs = ts.diff().dropna().dt.total_seconds() / 86400.0
+    return float(diffs.median()) if not diffs.empty else 0.0
+
+
 def fetch_yahoo_daily(
     yahoo_symbol: str,
     cache_id: str,
@@ -565,16 +577,33 @@ def fetch_yahoo_daily(
     timeout: int = 15,
     retries: int = 3,
 ) -> pd.DataFrame:
-    """Fetch full-history daily bars from Yahoo Finance chart API (range=max)."""
-    del start_date  # Yahoo range=max returns full available listing history
+    """Fetch full-history daily bars from Yahoo Finance chart API using explicit period1/period2."""
+    del start_date  # Always fetch from 1990-01-01 (631152000) to avoid range=max monthly/quarterly degradation
     payload = _request_json(
         YAHOO_CHART_URL.format(symbol=yahoo_symbol),
-        {"interval": "1d", "range": "max"},
+        {"period1": 631152000, "period2": int(time.time()) + 86400, "interval": "1d"},
         timeout=timeout,
         retries=retries,
     )
+    results = payload.get("chart", {}).get("result") or []
+    if not results:
+        raise RuntimeError(f"Yahoo 1d returned empty chart result for {cache_id} ({yahoo_symbol})")
+    meta = results[0].get("meta") or {}
+    granularity = meta.get("dataGranularity")
+    if granularity != "1d":
+        raise RuntimeError(
+            f"Yahoo 1d granularity mismatch for {cache_id} ({yahoo_symbol}): expected '1d', got {granularity!r}"
+        )
     raw = _parse_yahoo_chart(payload, cache_id, is_hourly=False)
-    return clean_ohlcv(raw, cache_id, timeframe="1d")
+    df = clean_ohlcv(raw, cache_id, timeframe="1d")
+    if len(df) >= 2:
+        median_gap = _median_calendar_gap_days(df)
+        if median_gap > 4.0:
+            raise RuntimeError(
+                f"Yahoo 1d median calendar gap too large for {cache_id} ({yahoo_symbol}): "
+                f"{median_gap:.2f} days (> 4.0)"
+            )
+    return df
 
 
 def fetch_yahoo_hourly_incremental(
@@ -636,6 +665,25 @@ def process_one_item(
         "error": None,
     }
     try:
+        if not full_history:
+            existing_1d = load_ohlcv(cache_id, "1d", cache_dir=cache_dir)
+            if existing_1d is not None and len(existing_1d) >= 2:
+                med_gap = _median_calendar_gap_days(existing_1d)
+                if med_gap > 5.0:
+                    logger.warning(
+                        "Corrupted 1d cache detected for %s (median gap %.2f days > 5.0); discarding and forcing full refetch",
+                        cache_id,
+                        med_gap,
+                    )
+                    cache_path = get_cache_path(cache_id, "1d", cache_dir)
+                    for candidate in (
+                        cache_path,
+                        cache_path.with_suffix(".csv" if cache_path.suffix == ".parquet" else ".parquet"),
+                    ):
+                        if candidate.exists():
+                            candidate.unlink()
+                    full_history = True
+
         df_1d = pd.DataFrame(columns=CANONICAL_COLUMNS)
         df_1h = pd.DataFrame(columns=CANONICAL_COLUMNS)
         adj_series = pd.Series(dtype="float64")

@@ -10,7 +10,7 @@ import shutil
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -274,6 +274,475 @@ def _compact_symbol_for_bundle(item: dict[str, Any], keep_near_levels: bool = Fa
     return compact
 
 
+def _extract_1d_returns(sym_payload: dict[str, Any], max_days: int = 250) -> dict[str, float]:
+    """Extract recent daily close percentage returns {YYYY-MM-DD: ret} from a symbol payload."""
+    bars = ((sym_payload.get("timeframes") or {}).get("1d") or {}).get("bars") or []
+    if len(bars) < 2:
+        return {}
+    tail = bars[-(max_days + 1):]
+    rets: dict[str, float] = {}
+    prev_c: float | None = None
+    for b in tail:
+        if isinstance(b, (list, tuple)):
+            t_str, c_val = str(b[0]), float(b[4])
+        else:
+            t_str, c_val = str(b["time"]), float(b["close"])
+        if prev_c is not None and prev_c > 0 and c_val > 0:
+            rets[t_str] = (c_val - prev_c) / prev_c
+        prev_c = c_val
+    return rets
+
+
+def _vec_pearson_corr(M: Any, M_mask: Any, y: Any, min_overlap: int = 60) -> Any:
+    """Compute vectorized Pearson correlation between each row of M (N x D) and 1D vector y (D,)."""
+    import numpy as np
+
+    valid = M_mask & ~np.isnan(y)
+    cnt = valid.sum(axis=1)
+    X = np.where(valid, M, 0.0)
+    Y = np.where(valid, y, 0.0)
+    n = cnt.astype(np.float64)
+    sx = X.sum(axis=1)
+    sy = Y.sum(axis=1)
+    sxx = (X * X).sum(axis=1)
+    syy = (Y * Y).sum(axis=1)
+    sxy = (X * Y).sum(axis=1)
+    num = n * sxy - sx * sy
+    den_x = np.maximum(0.0, n * sxx - sx * sx)
+    den_y = np.maximum(0.0, n * syy - sy * sy)
+    den = np.sqrt(den_x * den_y)
+    return np.where((cnt >= min_overlap) & (den > 1e-12), num / den, -2.0)
+
+
+def _attach_best_etf_to_boards(
+    data_dir: Path,
+    symbols_dir: Path | None = None,
+    max_days: int = 250,
+    min_overlap: int = 60,
+    in_pool_tie_tol: float = 0.005,
+) -> dict[str, int]:
+    """Match each sector & index to the highest-correlated investable A-share ETF (core + symbols_extra)."""
+    import numpy as np
+
+    latest_report_path = data_dir / "latest_report.json"
+    if not latest_report_path.exists():
+        return {"sector": 0, "index": 0}
+
+    with latest_report_path.open("r", encoding="utf-8") as f:
+        report_payload = json.load(f)
+
+    boards = report_payload.get("boards", {})
+    target_boards = [b for b in ("sector", "index") if isinstance(boards.get(b), list) and boards[b]]
+    if not target_boards:
+        return {"sector": 0, "index": 0}
+
+    symbols_dir = symbols_dir or (data_dir / "symbols")
+    etf_metas: list[dict[str, Any]] = []
+    etf_rets_list: list[dict[str, float]] = []
+    seen_etf_ids: set[str] = set()
+
+    bundle_etf_path = data_dir / "bundle_etf.json"
+    if bundle_etf_path.exists():
+        with bundle_etf_path.open("r", encoding="utf-8") as f:
+            bundle_etf = json.load(f)
+        for eid, sym_obj in (bundle_etf.get("symbols") or {}).items():
+            rets = _extract_1d_returns(sym_obj, max_days=max_days)
+            if len(rets) < min_overlap:
+                continue
+            eid_str = str(sym_obj.get("id") or eid)
+            seen_etf_ids.add(eid_str)
+            etf_metas.append({
+                "id": eid_str,
+                "code": str(sym_obj.get("code") or sym_obj.get("symbol") or eid_str),
+                "name": str(sym_obj.get("name") or ""),
+                "in_pool": True,
+            })
+            etf_rets_list.append(rets)
+
+    symbols_extra_dir = data_dir / "symbols_extra"
+    if symbols_extra_dir.exists():
+        for extra_file in sorted(symbols_extra_dir.glob("*.json")):
+            try:
+                with extra_file.open("r", encoding="utf-8") as f:
+                    sym_obj = json.load(f)
+            except Exception:
+                continue
+            eid_str = str(sym_obj.get("id") or extra_file.stem)
+            if eid_str in seen_etf_ids:
+                continue
+            rets = _extract_1d_returns(sym_obj, max_days=max_days)
+            if len(rets) < min_overlap:
+                continue
+            seen_etf_ids.add(eid_str)
+            etf_metas.append({
+                "id": eid_str,
+                "code": str(sym_obj.get("code") or sym_obj.get("symbol") or eid_str),
+                "name": str(sym_obj.get("name") or ""),
+                "in_pool": False,
+            })
+            etf_rets_list.append(rets)
+
+    if not etf_metas:
+        logger.warning("No ETF return series available for best_etf matching.")
+        return {"sector": 0, "index": 0}
+
+    all_dates = sorted({d for r in etf_rets_list for d in r.keys()})
+    date_to_idx = {d: i for i, d in enumerate(all_dates)}
+    n_etf = len(etf_metas)
+    n_dates = len(all_dates)
+
+    M = np.full((n_etf, n_dates), np.nan, dtype=np.float64)
+    for row_i, rets in enumerate(etf_rets_list):
+        for d_str, val in rets.items():
+            M[row_i, date_to_idx[d_str]] = val
+    M_mask = ~np.isnan(M)
+    in_pool_mask = np.array([m["in_pool"] for m in etf_metas], dtype=bool)
+
+    matched_counts: dict[str, int] = {"sector": 0, "index": 0}
+    for b in target_boards:
+        bundle_path = data_dir / f"bundle_{b}.json"
+        bundle_obj: dict[str, Any] | None = None
+        if bundle_path.exists():
+            with bundle_path.open("r", encoding="utf-8") as f:
+                bundle_obj = json.load(f)
+        bundle_syms = (bundle_obj or {}).get("symbols") or {}
+
+        for entry in boards[b]:
+            sym_id = str(entry.get("id") or entry.get("symbol") or "")
+            if not sym_id:
+                continue
+            sym_payload = bundle_syms.get(sym_id)
+            sym_file_path = symbols_dir / f"{sym_id}.json"
+            sym_file_obj: dict[str, Any] | None = None
+            if sym_file_path.exists():
+                with sym_file_path.open("r", encoding="utf-8") as f:
+                    sym_file_obj = json.load(f)
+            src_payload = sym_payload or sym_file_obj
+            if not src_payload:
+                continue
+
+            t_rets = _extract_1d_returns(src_payload, max_days=max_days)
+            if len(t_rets) < min_overlap:
+                continue
+
+            y0 = np.full(n_dates, np.nan, dtype=np.float64)
+            for d_str, val in t_rets.items():
+                col_i = date_to_idx.get(d_str)
+                if col_i is not None:
+                    y0[col_i] = val
+            corr = _vec_pearson_corr(M, M_mask, y0, min_overlap=min_overlap)
+
+            is_us = entry.get("category") == "美股" or sym_id.startswith("idx_us")
+            if is_us:
+                # Compatible with US-to-CN 1-trading-day timezone lag (including weekends/1-day holidays)
+                y_lag1 = np.full(n_dates, np.nan, dtype=np.float64)
+                for col_i, d_str in enumerate(all_dates):
+                    dt = datetime.strptime(d_str, "%Y-%m-%d")
+                    for delta in (1, 2, 3, 4):
+                        prev_str = (dt - timedelta(days=delta)).strftime("%Y-%m-%d")
+                        if prev_str in t_rets:
+                            y_lag1[col_i] = t_rets[prev_str]
+                            break
+                corr_lag1 = _vec_pearson_corr(M, M_mask, y_lag1, min_overlap=min_overlap)
+                corr = np.maximum(corr, corr_lag1)
+
+            best_idx = int(np.argmax(corr))
+            best_corr = float(corr[best_idx])
+            if best_corr <= -1.5:
+                continue
+
+            # Prefer in-pool ETF if within tie tolerance
+            if not in_pool_mask[best_idx]:
+                pool_corrs = np.where(in_pool_mask, corr, -2.0)
+                pool_best_idx = int(np.argmax(pool_corrs))
+                if float(pool_corrs[pool_best_idx]) >= best_corr - in_pool_tie_tol:
+                    best_idx = pool_best_idx
+                    best_corr = float(pool_corrs[pool_best_idx])
+
+            chosen = etf_metas[best_idx]
+            best_etf = {
+                "id": chosen["id"],
+                "code": chosen["code"],
+                "name": chosen["name"],
+                "corr": round(best_corr, 3),
+                "in_pool": bool(chosen["in_pool"]),
+            }
+            entry["best_etf"] = best_etf
+            if sym_id in bundle_syms:
+                bundle_syms[sym_id]["best_etf"] = best_etf
+            if sym_file_obj is not None:
+                sym_file_obj["best_etf"] = best_etf
+                _atomic_write_json(sym_file_path, sym_file_obj)
+            matched_counts[b] += 1
+
+        if bundle_obj is not None:
+            _atomic_write_json(bundle_path, bundle_obj)
+
+    _atomic_write_json(latest_report_path, report_payload)
+    logger.info(
+        "Attached best_etf across %d ETFs (%d in-pool + %d extra): %s",
+        n_etf,
+        int(in_pool_mask.sum()),
+        n_etf - int(in_pool_mask.sum()),
+        matched_counts,
+    )
+    return matched_counts
+
+    compact_tfs: dict[str, Any] = {}
+    vp_list: list[Any] = []
+    vp_keys: list[str] = []
+
+    for tf_key, tf_res in tfs.items():
+        if not isinstance(tf_res, dict):
+            compact_tfs[tf_key] = tf_res
+            continue
+        tf_copy = dict(tf_res)
+        tf_copy.pop("swings", None)
+        bars = tf_copy.get("bars")
+        if isinstance(bars, list) and bars and isinstance(bars[0], dict):
+            tf_copy["bars"] = [
+                [
+                    b["time"],
+                    b["open"],
+                    b["high"],
+                    b["low"],
+                    b["close"],
+                    b.get("volume", 0),
+                ]
+                for b in bars
+            ]
+        if tf_copy.get("volume_profile") is not None:
+            vp_list.append(tf_copy["volume_profile"])
+            vp_keys.append(tf_key)
+        compact_tfs[tf_key] = tf_copy
+
+    if vp_list and all(vp == vp_list[0] for vp in vp_list[1:]):
+        compact["shared_vp"] = _compact_vp(vp_list[0])
+        for tf_key in vp_keys:
+            compact_tfs[tf_key].pop("volume_profile", None)
+    else:
+        for tf_key in vp_keys:
+            compact_tfs[tf_key]["volume_profile"] = _compact_vp(compact_tfs[tf_key]["volume_profile"])
+
+    compact["timeframes"] = compact_tfs
+    return compact
+
+
+def _extract_1d_returns(sym_payload: dict[str, Any], max_days: int = 250) -> dict[str, float]:
+    """Extract recent daily close percentage returns {YYYY-MM-DD: ret} from a symbol payload."""
+    bars = ((sym_payload.get("timeframes") or {}).get("1d") or {}).get("bars") or []
+    if len(bars) < 2:
+        return {}
+    tail = bars[-(max_days + 1):]
+    rets: dict[str, float] = {}
+    prev_c: float | None = None
+    for b in tail:
+        if isinstance(b, (list, tuple)):
+            t_str, c_val = str(b[0]), float(b[4])
+        else:
+            t_str, c_val = str(b["time"]), float(b["close"])
+        if prev_c is not None and prev_c > 0 and c_val > 0:
+            rets[t_str] = (c_val - prev_c) / prev_c
+        prev_c = c_val
+    return rets
+
+
+def _vec_pearson_corr(M: Any, M_mask: Any, y: Any, min_overlap: int = 60) -> Any:
+    """Compute vectorized Pearson correlation between each row of M (N x D) and 1D vector y (D,)."""
+    import numpy as np
+
+    valid = M_mask & ~np.isnan(y)
+    cnt = valid.sum(axis=1)
+    X = np.where(valid, M, 0.0)
+    Y = np.where(valid, y, 0.0)
+    n = cnt.astype(np.float64)
+    sx = X.sum(axis=1)
+    sy = Y.sum(axis=1)
+    sxx = (X * X).sum(axis=1)
+    syy = (Y * Y).sum(axis=1)
+    sxy = (X * Y).sum(axis=1)
+    num = n * sxy - sx * sy
+    den_x = np.maximum(0.0, n * sxx - sx * sx)
+    den_y = np.maximum(0.0, n * syy - sy * sy)
+    den = np.sqrt(den_x * den_y)
+    return np.where((cnt >= min_overlap) & (den > 1e-12), num / den, -2.0)
+
+
+def _attach_best_etf_to_boards(
+    data_dir: Path,
+    symbols_dir: Path | None = None,
+    max_days: int = 250,
+    min_overlap: int = 60,
+    in_pool_tie_tol: float = 0.005,
+) -> dict[str, int]:
+    """Match each sector & index to the highest-correlated investable A-share ETF (core + symbols_extra)."""
+    import numpy as np
+
+    latest_report_path = data_dir / "latest_report.json"
+    if not latest_report_path.exists():
+        return {"sector": 0, "index": 0}
+
+    with latest_report_path.open("r", encoding="utf-8") as f:
+        report_payload = json.load(f)
+
+    boards = report_payload.get("boards", {})
+    target_boards = [b for b in ("sector", "index") if isinstance(boards.get(b), list) and boards[b]]
+    if not target_boards:
+        return {"sector": 0, "index": 0}
+
+    symbols_dir = symbols_dir or (data_dir / "symbols")
+    etf_metas: list[dict[str, Any]] = []
+    etf_rets_list: list[dict[str, float]] = []
+    seen_etf_ids: set[str] = set()
+
+    bundle_etf_path = data_dir / "bundle_etf.json"
+    if bundle_etf_path.exists():
+        with bundle_etf_path.open("r", encoding="utf-8") as f:
+            bundle_etf = json.load(f)
+        for eid, sym_obj in (bundle_etf.get("symbols") or {}).items():
+            rets = _extract_1d_returns(sym_obj, max_days=max_days)
+            if len(rets) < min_overlap:
+                continue
+            eid_str = str(sym_obj.get("id") or eid)
+            seen_etf_ids.add(eid_str)
+            etf_metas.append({
+                "id": eid_str,
+                "code": str(sym_obj.get("code") or sym_obj.get("symbol") or eid_str),
+                "name": str(sym_obj.get("name") or ""),
+                "in_pool": True,
+            })
+            etf_rets_list.append(rets)
+
+    symbols_extra_dir = data_dir / "symbols_extra"
+    if symbols_extra_dir.exists():
+        for extra_file in sorted(symbols_extra_dir.glob("*.json")):
+            try:
+                with extra_file.open("r", encoding="utf-8") as f:
+                    sym_obj = json.load(f)
+            except Exception:
+                continue
+            eid_str = str(sym_obj.get("id") or extra_file.stem)
+            if eid_str in seen_etf_ids:
+                continue
+            rets = _extract_1d_returns(sym_obj, max_days=max_days)
+            if len(rets) < min_overlap:
+                continue
+            seen_etf_ids.add(eid_str)
+            etf_metas.append({
+                "id": eid_str,
+                "code": str(sym_obj.get("code") or sym_obj.get("symbol") or eid_str),
+                "name": str(sym_obj.get("name") or ""),
+                "in_pool": False,
+            })
+            etf_rets_list.append(rets)
+
+    if not etf_metas:
+        logger.warning("No ETF return series available for best_etf matching.")
+        return {"sector": 0, "index": 0}
+
+    all_dates = sorted({d for r in etf_rets_list for d in r.keys()})
+    date_to_idx = {d: i for i, d in enumerate(all_dates)}
+    n_etf = len(etf_metas)
+    n_dates = len(all_dates)
+
+    M = np.full((n_etf, n_dates), np.nan, dtype=np.float64)
+    for row_i, rets in enumerate(etf_rets_list):
+        for d_str, val in rets.items():
+            M[row_i, date_to_idx[d_str]] = val
+    M_mask = ~np.isnan(M)
+    in_pool_mask = np.array([m["in_pool"] for m in etf_metas], dtype=bool)
+
+    matched_counts: dict[str, int] = {"sector": 0, "index": 0}
+    for b in target_boards:
+        bundle_path = data_dir / f"bundle_{b}.json"
+        bundle_obj: dict[str, Any] | None = None
+        if bundle_path.exists():
+            with bundle_path.open("r", encoding="utf-8") as f:
+                bundle_obj = json.load(f)
+        bundle_syms = (bundle_obj or {}).get("symbols") or {}
+
+        for entry in boards[b]:
+            sym_id = str(entry.get("id") or entry.get("symbol") or "")
+            if not sym_id:
+                continue
+            sym_payload = bundle_syms.get(sym_id)
+            sym_file_path = symbols_dir / f"{sym_id}.json"
+            sym_file_obj: dict[str, Any] | None = None
+            if sym_file_path.exists():
+                with sym_file_path.open("r", encoding="utf-8") as f:
+                    sym_file_obj = json.load(f)
+            src_payload = sym_payload or sym_file_obj
+            if not src_payload:
+                continue
+
+            t_rets = _extract_1d_returns(src_payload, max_days=max_days)
+            if len(t_rets) < min_overlap:
+                continue
+
+            y0 = np.full(n_dates, np.nan, dtype=np.float64)
+            for d_str, val in t_rets.items():
+                col_i = date_to_idx.get(d_str)
+                if col_i is not None:
+                    y0[col_i] = val
+            corr = _vec_pearson_corr(M, M_mask, y0, min_overlap=min_overlap)
+
+            is_us = entry.get("category") == "美股" or sym_id.startswith("idx_us")
+            if is_us:
+                # Compatible with US-to-CN 1-trading-day timezone lag (including weekends/1-day holidays)
+                y_lag1 = np.full(n_dates, np.nan, dtype=np.float64)
+                for col_i, d_str in enumerate(all_dates):
+                    dt = datetime.strptime(d_str, "%Y-%m-%d")
+                    for delta in (1, 2, 3, 4):
+                        prev_str = (dt - timedelta(days=delta)).strftime("%Y-%m-%d")
+                        if prev_str in t_rets:
+                            y_lag1[col_i] = t_rets[prev_str]
+                            break
+                corr_lag1 = _vec_pearson_corr(M, M_mask, y_lag1, min_overlap=min_overlap)
+                corr = np.maximum(corr, corr_lag1)
+
+            best_idx = int(np.argmax(corr))
+            best_corr = float(corr[best_idx])
+            if best_corr <= -1.5:
+                continue
+
+            # Prefer in-pool ETF if within tie tolerance
+            if not in_pool_mask[best_idx]:
+                pool_corrs = np.where(in_pool_mask, corr, -2.0)
+                pool_best_idx = int(np.argmax(pool_corrs))
+                if float(pool_corrs[pool_best_idx]) >= best_corr - in_pool_tie_tol:
+                    best_idx = pool_best_idx
+                    best_corr = float(pool_corrs[pool_best_idx])
+
+            chosen = etf_metas[best_idx]
+            best_etf = {
+                "id": chosen["id"],
+                "code": chosen["code"],
+                "name": chosen["name"],
+                "corr": round(best_corr, 3),
+                "in_pool": bool(chosen["in_pool"]),
+            }
+            entry["best_etf"] = best_etf
+            if sym_id in bundle_syms:
+                bundle_syms[sym_id]["best_etf"] = best_etf
+            if sym_file_obj is not None:
+                sym_file_obj["best_etf"] = best_etf
+                _atomic_write_json(sym_file_path, sym_file_obj)
+            matched_counts[b] += 1
+
+        if bundle_obj is not None:
+            _atomic_write_json(bundle_path, bundle_obj)
+
+    _atomic_write_json(latest_report_path, report_payload)
+    logger.info(
+        "Attached best_etf across %d ETFs (%d in-pool + %d extra): %s",
+        n_etf,
+        int(in_pool_mask.sum()),
+        n_etf - int(in_pool_mask.sum()),
+        matched_counts,
+    )
+    return matched_counts
+
+
 def _analyze_items_batch(
     metas: list[dict[str, Any]],
     cache_dir: Path,
@@ -489,6 +958,9 @@ def merge_extra_etfs_pipeline(settings_path: Path | str | None = None) -> dict[s
     if extra_shards_dir.exists():
         shutil.rmtree(extra_shards_dir, ignore_errors=True)
 
+    symbols_dir = ROOT_DIR / out_cfg.get("symbols_dir", "web/data/symbols")
+    _attach_best_etf_to_boards(data_dir=data_dir, symbols_dir=symbols_dir)
+
     elapsed = round(time.perf_counter() - t0, 2)
     logger.info("Merged %d extra ETFs into %s in %.2fs", len(items), index_path, elapsed)
     return {
@@ -654,6 +1126,7 @@ def run_pipeline(
         "boards": boards_report,
     }
     _atomic_write_json(latest_report_path, report_payload)
+    _attach_best_etf_to_boards(data_dir=latest_report_path.parent, symbols_dir=symbols_dir)
 
     elapsed = round(time.perf_counter() - t0, 2)
     logger.info(

@@ -1198,7 +1198,7 @@ def test_exported_symbols_pattern_lifecycle_and_tf_independence() -> None:
 
     symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
     sym_files = sorted(symbols_dir.glob("*.json"))
-    assert len(sym_files) == 193, f"Expected 193 exported symbol JSONs, got {len(sym_files)}"
+    assert len(sym_files) == 172, f"Expected 172 exported symbol JSONs, got {len(sym_files)}"
 
     def _pat_ts_range(p: dict) -> tuple[int, int]:
         ts_vals: list[int] = []

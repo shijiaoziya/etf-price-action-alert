@@ -371,7 +371,7 @@
   }
 
   const SORT_LABELS = {
-    score: '关键度',
+    score: '关键度(开发中)',
     change_pct: '涨幅',
     momentum: '动量',
     reversal: '反转',
@@ -407,6 +407,7 @@
     items: [],
     filteredItems: [],
     selectedSymbol: null,
+    currentBestEtf: null,
     rawDetailCache: new Map(),
     symbolDetailCache: new Map(),
     cacheVersion: '',
@@ -441,7 +442,7 @@
     },
     categoryFilter: 'all',
     searchQuery: '',
-    sortBy: 'score',
+    sortBy: 'change_pct',
     sortDir: 'desc',
     selectedLevelIds: null, // Set<string> | null
     hoverFocusIds: null,    // Set<string> | null
@@ -467,6 +468,7 @@
     hdrName: document.getElementById('hdrName'),
     hdrCode: document.getElementById('hdrCode'),
     hdrPrice: document.getElementById('hdrPrice'),
+    bestEtfBtn: document.getElementById('bestEtfBtn'),
     tfSwitcher: document.getElementById('tfSwitcher'),
     higherTfBtn: document.getElementById('higherTfBtn'),
     farModeBtn: document.getElementById('farModeBtn'),
@@ -1207,6 +1209,9 @@
       const div = document.createElement('div');
       div.className = `etf-item${itemId === state.selectedSymbol ? ' active' : ''}`;
       div.dataset.symbol = itemId;
+      if ((state.board === 'sector' || state.board === 'index') && item.best_etf && item.best_etf.code) {
+        div.title = `关联ETF: ${item.best_etf.name} (${item.best_etf.code})`;
+      }
 
       const chg = item.change_pct;
       const hasChg = chg !== undefined && chg !== null && Number.isFinite(Number(chg));
@@ -1407,6 +1412,25 @@
       ? `${pxStr} ${Number(chg) >= 0 ? '+' : ''}${Number(chg).toFixed(2)}%`
       : pxStr;
     els.hdrPrice.className = `symbol-price ${hasChg ? (Number(chg) >= 0 ? 'up-text' : 'down-text') : ''}`;
+
+    if (els.bestEtfBtn) {
+      const itemId = getItemId(detail);
+      const listItem = state.items.find((it) => getItemId(it) === itemId);
+      const best = (detail && detail.best_etf) || (listItem && listItem.best_etf) || null;
+      if ((state.board === 'sector' || state.board === 'index') && best && best.id) {
+        state.currentBestEtf = best;
+        els.bestEtfBtn.textContent = `关联ETF · ${best.name} ${best.code} ↗`;
+        const corrPrefix = Number.isFinite(Number(best.corr))
+          ? `相关性 ${(Number(best.corr) * 100).toFixed(1)}% · `
+          : '';
+        els.bestEtfBtn.title = `${corrPrefix}点击查看走势`;
+        els.bestEtfBtn.classList.remove('hidden');
+      } else {
+        state.currentBestEtf = null;
+        els.bestEtfBtn.classList.add('hidden');
+        els.bestEtfBtn.textContent = '';
+      }
+    }
   }
 
   function normTimeVal(v) {
@@ -1693,6 +1717,31 @@
   }
 
   function bindEvents() {
+    if (els.bestEtfBtn) {
+      els.bestEtfBtn.addEventListener('click', async () => {
+        const best = state.currentBestEtf;
+        if (!best || !best.id) return;
+        state.board = 'etf';
+        if (els.boardTabs) {
+          for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
+            tab.classList.toggle('active', tab.dataset.board === 'etf');
+          }
+        }
+        state.categoryFilter = 'all';
+        state.searchQuery = '';
+        if (els.searchInput) els.searchInput.value = '';
+        renderCategoryFilters();
+        state.items = getBoardItems(state.report, 'etf');
+        applyFilters();
+        scheduleAllBoardsPreload('etf');
+        if (best.in_pool === false && !state.extraEtfsLoaded) {
+          await loadExtraEtfsIndex();
+        }
+        await selectSymbol(best.id);
+        showToast(`已跳转至关联ETF: ${best.name} (${best.code})`, 2600);
+      });
+    }
+
     els.sidebarToggleBtn.addEventListener('click', () => {
       const collapsed = els.workspace.classList.toggle('sidebar-collapsed');
       els.sidebarToggleBtn.textContent = collapsed ? '▶' : '◀';
