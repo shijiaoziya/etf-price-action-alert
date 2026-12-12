@@ -408,8 +408,7 @@ def analyze_symbol(
     """Analyze all 3 timeframes (1w, 1d, 1h) for one ETF, score hits, and annotate interactions."""
     analysis_cfg = settings.get("analysis", {})
     prox_cfg = analysis_cfg.get("proximity", {})
-    prox_atr_mult = float(prox_cfg.get("prox_atr_mult", 1.5))
-    prox_pct_min = float(prox_cfg.get("prox_pct_min", 0.025))
+    prox_vol_mult = float(prox_cfg.get("prox_vol_mult", 1.25))
     weights = analysis_cfg.get("weights", {"1w": 3, "1d": 2, "1h": 1})
     timeframes = analysis_cfg.get("timeframes", ["1w", "1d", "1h"])
     vp_bins = int(analysis_cfg.get("vp_bins", 144))
@@ -423,11 +422,22 @@ def analyze_symbol(
         _align_weekly_structures_to_1d(tf_results["1w"], data_by_tf.get("1d", pd.DataFrame()))
     _apply_unified_weekly_vp(tf_results, data_by_tf, timeframes, vp_bins=vp_bins)
 
-    # Reference price & ATR from 1d (fallback to 1h/1w if 1d somehow empty)
+    # Reference price, ATR & realized 1d historical volatility (no fixed pct floor)
     ref_tf = tf_results.get("1d") or next(iter(tf_results.values()))
     latest_close = float(ref_tf.get("latest_close", 0.0))
     atr_1d = max(float(ref_tf.get("atr_latest", 0.0)), 1e-6)
-    prox = max(prox_atr_mult * atr_1d, prox_pct_min * latest_close) if latest_close > 0 else 0.0
+    ref_df = ref_tf.get("_df", pd.DataFrame())
+    hist_vol_1d = atr_1d
+    if latest_close > 0 and not ref_df.empty and "close" in ref_df.columns:
+        close_s = ref_df["close"].astype(float)
+        close_s = close_s[close_s > 0]
+        log_ret = np.log(close_s / close_s.shift(1)).replace([np.inf, -np.inf], np.nan).dropna()
+        if len(log_ret) >= 20:
+            std_val = float(log_ret.std(ddof=1))
+            if np.isfinite(std_val) and std_val > 0:
+                hist_vol_1d = std_val * latest_close
+    vol_unit = 0.5 * atr_1d + 0.5 * hist_vol_1d
+    prox = prox_vol_mult * vol_unit if latest_close > 0 else 0.0
 
     scores_by_tf: dict[str, int] = {}
     near_levels_summary: list[dict[str, Any]] = []

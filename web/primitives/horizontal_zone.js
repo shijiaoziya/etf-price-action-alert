@@ -37,11 +37,11 @@
     if (typeof timeVal === 'string') {
       const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(timeVal);
       if (m) {
-        return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 7, 0, 0) / 1000);
+        return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0) / 1000) - 8 * 3600;
       }
     }
     if (timeVal && typeof timeVal === 'object' && 'year' in timeVal) {
-      return Math.floor(Date.UTC(timeVal.year, timeVal.month - 1, timeVal.day, 7, 0, 0) / 1000);
+      return Math.floor(Date.UTC(timeVal.year, timeVal.month - 1, timeVal.day, 0, 0, 0) / 1000) - 8 * 3600;
     }
     return null;
   }
@@ -202,8 +202,18 @@
 
     resolveTimeToX(timeScale, tsOrTime, bars, chartWidth) {
       if (tsOrTime === undefined || tsOrTime === null) return null;
-      const direct = timeScale.timeToCoordinate(tsOrTime);
-      if (direct !== null && Number.isFinite(direct)) return direct;
+      if (typeof tsOrTime === 'string') {
+        if (bars && bars._timeMap && bars._timeMap.has(tsOrTime)) {
+          const idxExact = bars._timeMap.get(tsOrTime);
+          const xExact = timeScale.timeToCoordinate(bars[idxExact].time);
+          if (xExact !== null && Number.isFinite(xExact)) return xExact;
+        }
+        const directStr = timeScale.timeToCoordinate(tsOrTime);
+        if (directStr !== null && Number.isFinite(directStr)) return directStr;
+      } else {
+        const direct = timeScale.timeToCoordinate(tsOrTime);
+        if (direct !== null && Number.isFinite(direct)) return direct;
+      }
 
       if (!bars || bars.length === 0) return null;
       const targetTs = typeof tsOrTime === 'number' ? tsOrTime : parseTimeToTs(tsOrTime);

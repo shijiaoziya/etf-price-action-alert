@@ -18,6 +18,7 @@ from src.price_action.lines_patterns import (
 from src.price_action.scorer import (
     _classify_interaction,
     analyze_symbol,
+    analyze_timeframe,
     load_settings,
     rank_universe,
 )
@@ -94,15 +95,15 @@ def test_synthetic_significant_gap_exact_bounds() -> None:
 
 
 def test_synthetic_consolidation_zone_bounds() -> None:
-    """Horizontal oscillation in [10.0, 10.5] must be captured as consolidation_zone."""
-    n = 40
-    # Oscillate cleanly between 10.0 and 10.5 so upper/lower touches >= 2 and overlap is high
-    pattern = np.array([10.1, 10.3, 10.48, 10.2, 10.02, 10.25] * 7)[:n]
-    opens = pattern - 0.03
-    closes = pattern + 0.03
-    highs = np.maximum(opens, closes) + 0.04
-    lows = np.minimum(opens, closes) - 0.04
-    vols = np.full(n, 1_000_000.0)
+    """Trend leg -> horizontal platform -> trend leg must detect the middle zone; pure trend must emit 0 zones."""
+    leg1 = np.linspace(8.5, 10.0, 15)
+    plat = np.array([10.06, 10.25, 10.46, 10.24, 10.04, 10.28, 10.48, 10.22, 10.03, 10.26] * 2)
+    leg2 = np.linspace(10.55, 12.5, 15)
+    closes = np.concatenate([leg1, plat, leg2])
+    opens = closes - 0.02
+    highs = closes + 0.04
+    lows = closes - 0.04
+    vols = np.full(len(closes), 1_000_000.0)
 
     df = _make_ohlcv_df(opens, highs, lows, closes, vols)
     atr = compute_atr(df)
@@ -114,28 +115,46 @@ def test_synthetic_consolidation_zone_bounds() -> None:
     assert z["kind"] == "band"
     assert z["price_low"] == pytest.approx(10.0, abs=0.12)
     assert z["price_high"] == pytest.approx(10.5, abs=0.12)
+    plat_start_ts = int(pd.Timestamp(df["timestamp"].iloc[15]).tz_localize("Asia/Shanghai").timestamp())
+    plat_end_ts = int(pd.Timestamp(df["timestamp"].iloc[34]).tz_localize("Asia/Shanghai").timestamp())
+    assert z["start_ts"] >= plat_start_ts - 86400 * 3
+    assert z["end_ts"] <= plat_end_ts + 86400 * 3
+
+    # Negative case: pure unilateral uptrend must detect 0 consolidation zones
+    n_trend = 60
+    c_trend = np.linspace(10.0, 20.0, n_trend)
+    df_trend = _make_ohlcv_df(c_trend - 0.05, c_trend + 0.06, c_trend - 0.07, c_trend, np.full(n_trend, 1e6))
+    atr_trend = compute_atr(df_trend)
+    sh_t, sl_t = find_minor_swings(df_trend, "1d", order=2, atr=atr_trend)
+    assert detect_consolidation_zones(df_trend, atr_trend, sh_t, sl_t, timeframe="1d") == []
 
 
 def test_synthetic_climax_day_1d_only() -> None:
-    """Climax day (3.5x MA20) must trigger on 1d and be strictly suppressed on 1w and 1h."""
-    n = 40
-    closes = np.linspace(10.0, 10.4, n)
+    """Climax day (>= 2.0x MA20) must trigger on 1d, return all qualifying climax_bars, and suppress 1w/1h."""
+    n = 60
+    closes = np.linspace(10.0, 10.6, n)
     opens = closes - 0.02
     highs = closes + 0.05
     lows = opens - 0.05
     vols = np.full(n, 1_000_000.0)
-    vols[25] = 3_900_000.0  # > 3.0x trailing MA20
+    # 1.5x must NOT trigger; 6 bars >= 2.0x MUST all appear in climax_bars while key_levels caps at 5
+    vols[18] = 1_500_000.0
+    climax_indices = [22, 27, 33, 39, 45, 52]
+    for idx in climax_indices:
+        vols[idx] = 3_200_000.0
+    vols[52] = 4_200_000.0
 
     df_1d = _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe="1d")
     ma20 = compute_volume_ma(df_1d, 20)
-    lv_1d, bars_1d = detect_climax_days(df_1d, ma20, timeframe="1d", mult=3.0)
-    assert len(lv_1d) == 1
-    assert len(bars_1d) == 1
-    assert lv_1d[0]["price_ref"] == pytest.approx(float(closes[25]), abs=1e-4)
+    lv_1d, bars_1d = detect_climax_days(df_1d, ma20, timeframe="1d", mult=2.0)
+    assert len(bars_1d) == len(climax_indices)
+    assert len(lv_1d) == 5
+    assert all(b["volume_ratio"] >= 2.0 for b in bars_1d)
+    assert any(abs(lv["price_ref"] - float(closes[52])) < 1e-4 for lv in lv_1d)
 
     for tf in ("1w", "1h"):
         df_tf = _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe=tf)
-        lv_tf, bars_tf = detect_climax_days(df_tf, compute_volume_ma(df_tf, 20), timeframe=tf, mult=3.0)
+        lv_tf, bars_tf = detect_climax_days(df_tf, compute_volume_ma(df_tf, 20), timeframe=tf, mult=2.0)
         assert lv_tf == [] and bars_tf == []
 
 
@@ -307,7 +326,7 @@ def test_four_interaction_types_and_weighted_scoring() -> None:
     assert _classify_interaction(df_rt, atr_s, base_lv, True, prox) == "breakout_retest"
 
 
-@pytest.mark.parametrize("symbol", ["510300", "512760", "513130", "518880", "159915"])
+@pytest.mark.parametrize("symbol", ["588000", "518880", "159915", "513030", "512400"])
 def test_real_etf_three_timeframe_analysis_and_weights(symbol: str) -> None:
     """Run full 3-timeframe analysis on 5 real cached ETFs and verify scoring/schema invariants."""
     settings = load_settings()
@@ -393,18 +412,18 @@ def test_trendline_rejects_body_penetration() -> None:
             assert not (abs(p0_price - 10.4) < 0.2 and p1_price > 10.8), f"Penetrated trendline survived: {t}"
 
 
-def test_full_history_export_510300_json() -> None:
-    """Verify exported web/data/symbols/510300.json contains full 2020+ history and new schema fields."""
+def test_full_history_export_518880_json() -> None:
+    """Verify exported web/data/symbols/518880.json contains full 2020+ history and new schema fields."""
     import json
 
-    sym_path = ROOT_DIR / "web" / "data" / "symbols" / "510300.json"
+    sym_path = ROOT_DIR / "web" / "data" / "symbols" / "518880.json"
     if not sym_path.exists():
-        pytest.skip("web/data/symbols/510300.json not yet generated")
+        pytest.skip("web/data/symbols/518880.json not yet generated")
 
     with sym_path.open("r", encoding="utf-8") as f:
         data = json.load(f)
 
-    assert data["symbol"] == "510300"
+    assert data["symbol"] == "518880"
     assert isinstance(data.get("confluence_clusters"), list)
 
     d1 = data["timeframes"]["1d"]
@@ -560,7 +579,7 @@ def test_structure_simplification_caps_synthetic() -> None:
         assert len(tf_obj["patterns"]) <= 1
 
 
-@pytest.mark.parametrize("symbol", ["510300", "512760", "513130", "518880", "159915"])
+@pytest.mark.parametrize("symbol", ["588000", "518880", "159915", "513030", "512400"])
 def test_unified_weekly_vp_144_bins_consistency(symbol: str) -> None:
     """Verify 3-timeframe volume_profile has 144 bins, identical poc_price, and exactly 1 is_poc==True bin."""
     settings = load_settings()
@@ -586,7 +605,7 @@ def test_unified_weekly_vp_144_bins_consistency(symbol: str) -> None:
     )
 
 
-@pytest.mark.parametrize("symbol", ["510300", "512760", "513130", "518880", "159915"])
+@pytest.mark.parametrize("symbol", ["588000", "518880", "159915", "513030", "512400"])
 def test_weekly_zigzag_aligns_to_exact_1d_bar(symbol: str) -> None:
     """Verify every 1w zigzag pivot has exact_1d_time/ts inside [W-6d, W] matching weekly 1d high/low."""
     settings = load_settings()
@@ -636,5 +655,93 @@ def test_weekly_zigzag_aligns_to_exact_1d_bar(symbol: str) -> None:
         assert float(pt["price"]) == pytest.approx(expected_price, abs=1e-4), (
             f"{symbol}: pivot price {pt['price']} != week 1d extreme {expected_price}"
         )
+
+
+def test_588000_20260710_timely_m_top() -> None:
+    """588000 truncated to <= 2026-07-10 must emit timely M-top; appending close=1.73 must cancel it."""
+    df = load_ohlcv("588000", "1d", cache_dir=CACHE_DIR)
+    assert df is not None and not df.empty
+    df_trunc = df[pd.to_datetime(df["timestamp"]).dt.tz_localize(None) <= pd.Timestamp("2026-07-10")].reset_index(drop=True)
+    assert not df_trunc.empty
+
+    settings = load_settings()
+    res = analyze_timeframe(df_trunc, "1d", settings)
+    patterns = res["patterns"]
+    assert len(patterns) == 1
+    pat = patterns[0]
+    assert pat["label"] == "M顶"
+    assert len(pat["points"]) == 4
+    assert pat["neckline_price"] == pytest.approx(1.411, abs=1e-3)
+
+    pat_levels = [lv for lv in res["key_levels"] if str(lv.get("type", "")).startswith("pattern_")]
+    labels = {lv["label"] for lv in pat_levels}
+    assert {"M顶顶线", "M顶颈线", "M顶1倍目标"} <= labels
+    assert all("顶底" not in lv["label"] for lv in res["key_levels"])
+
+    # Append 1 bullish breakout bar with close=1.73 -> M-top must be automatically invalidated
+    last_row = df_trunc.iloc[-1].copy()
+    last_row["timestamp"] = pd.Timestamp("2026-07-13")
+    last_row["open"] = 1.66
+    last_row["high"] = 1.74
+    last_row["low"] = 1.65
+    last_row["close"] = 1.73
+    df_breakout = pd.concat([df_trunc, pd.DataFrame([last_row])], ignore_index=True)
+
+    res_after = analyze_timeframe(df_breakout, "1d", settings)
+    assert res_after["patterns"] == []
+    assert not any(str(lv.get("type", "")).startswith("pattern_") for lv in res_after["key_levels"])
+
+
+def test_proximity_volatility_normalized() -> None:
+    """Proximity must scale with ATR/realized volatility without a fixed pct floor favoring low-vol ETFs."""
+    settings = load_settings()
+    n = 300
+    # Both ETFs end at 10.0 with MA250 ~= 10.0912 (0.91% above close, < old 1.5% fixed floor)
+    base = np.concatenate([np.full(190, 10.12), np.full(110, 10.0)])
+
+    # Low-vol ETF: tiny +-0.005 daily noise -> prox ~ 0.015 < 0.0912 -> MA250 must NOT be near
+    noise_low = 0.005 * np.sin(np.arange(n))
+    c_low = base + noise_low
+    c_low[-1] = 10.0
+    df_low = _make_ohlcv_df(c_low - 0.004, c_low + 0.006, c_low - 0.006, c_low, np.full(n, 1e6), timeframe="1d")
+
+    # High-vol ETF: large +-0.25 daily swings -> prox ~ 0.55 > 0.0912 -> MA250 MUST be near
+    noise_high = 0.25 * np.sin(np.arange(n) * 1.3)
+    c_high = base + noise_high
+    c_high[-1] = 10.0
+    df_high = _make_ohlcv_df(c_high - 0.15, c_high + 0.25, c_high - 0.25, c_high, np.full(n, 1e6), timeframe="1d")
+
+    df_flat = _make_ohlcv_df(np.full(60, 9.99), np.full(60, 10.01), np.full(60, 9.99), np.full(60, 10.0), np.full(60, 1e6), timeframe="1w")
+    df_flat_1h = _make_ohlcv_df(np.full(60, 9.99), np.full(60, 10.01), np.full(60, 9.99), np.full(60, 10.0), np.full(60, 1e6), timeframe="1h")
+
+    res_low = analyze_symbol({"symbol": "LOWV", "name": "LOWV", "exchange": "sh", "category": "测试"}, {"1w": df_flat, "1d": df_low, "1h": df_flat_1h}, settings)
+    res_high = analyze_symbol({"symbol": "HIGHV", "name": "HIGHV", "exchange": "sh", "category": "测试"}, {"1w": df_flat, "1d": df_high, "1h": df_flat_1h}, settings)
+
+    assert not any(lv["type"] == "ma_250" for lv in res_low["timeframes"]["1d"]["key_levels"])
+    high_ma250 = [lv for lv in res_high["timeframes"]["1d"]["key_levels"] if lv["type"] == "ma_250"]
+    assert len(high_ma250) == 1 and high_ma250[0]["is_near_latest"] is True
+
+
+def test_zigzag_exact_candle_ohlc_match() -> None:
+    """Every ZigZag pivot must strictly match its candle's exact high (for high) or low (for low)."""
+    settings = load_settings()
+    for sym in ("588000", "518880"):
+        for tf in ("1w", "1d", "1h"):
+            df = load_ohlcv(sym, tf, cache_dir=CACHE_DIR)
+            assert df is not None and not df.empty
+            df_win = df.sort_values("timestamp").tail(250).reset_index(drop=True)
+            atr = compute_atr(df_win)
+            pivots = find_zigzag_pivots(df_win, tf, atr=atr, atr_mult=1.6, min_bars=3)
+            assert len(pivots) >= 2
+            for p in pivots:
+                col = "high" if p.kind == "high" else "low"
+                assert p.price == pytest.approx(float(df_win.iloc[p.index][col]), abs=1e-8)
+
+            res = analyze_timeframe(df, tf, settings)
+            bars_by_time = {b["time"]: b for b in res["bars"]}
+            for pt in res["zigzag"]:
+                bar = bars_by_time[pt["time"]]
+                expected = bar["high"] if pt["type"] == "high" else bar["low"]
+                assert pt["price"] == pytest.approx(expected, abs=1e-4)
 
 

@@ -8,6 +8,50 @@ import pandas as pd
 from src.price_action.swings import SwingPoint, format_bar_time, to_unix_ts
 
 
+def _count_internal_reversals(
+    win_h: np.ndarray,
+    win_l: np.ndarray,
+    rev_thr: float,
+) -> int:
+    """Count alternating internal swing reversals of size >= ``rev_thr`` inside a window."""
+    w = len(win_h)
+    if w < 4:
+        return 0
+    direction = 0
+    ext_hi = float(win_h[0])
+    ext_lo = float(win_l[0])
+    reversals = 0
+    for k in range(1, w):
+        h_k = float(win_h[k])
+        l_k = float(win_l[k])
+        if direction == 0:
+            if h_k > ext_hi:
+                ext_hi = h_k
+            if l_k < ext_lo:
+                ext_lo = l_k
+            if h_k - ext_lo >= rev_thr:
+                direction = 1
+                ext_hi = h_k
+            elif ext_hi - l_k >= rev_thr:
+                direction = -1
+                ext_lo = l_k
+        elif direction == 1:
+            if h_k > ext_hi:
+                ext_hi = h_k
+            elif ext_hi - l_k >= rev_thr:
+                reversals += 1
+                direction = -1
+                ext_lo = l_k
+        else:
+            if l_k < ext_lo:
+                ext_lo = l_k
+            elif h_k - ext_lo >= rev_thr:
+                reversals += 1
+                direction = 1
+                ext_hi = h_k
+    return reversals
+
+
 def detect_consolidation_zones(
     df: pd.DataFrame,
     atr: pd.Series,
@@ -16,12 +60,12 @@ def detect_consolidation_zones(
     timeframe: str,
     max_zones: int = 2,
 ) -> list[dict]:
-    """Identify horizontal consolidation zones (中枢结构) with high bar overlap and swing clustering."""
+    """Identify compact horizontal consolidation platforms between two trend legs (中枢平台)."""
     n = len(df)
-    if n < 15:
+    min_w, max_w = (6, 18) if timeframe == "1w" else (8, 35)
+    if n < min_w + 3:
         return []
 
-    opens = df["open"].to_numpy(dtype=np.float64)
     highs = df["high"].to_numpy(dtype=np.float64)
     lows = df["low"].to_numpy(dtype=np.float64)
     closes = df["close"].to_numpy(dtype=np.float64)
@@ -29,63 +73,103 @@ def detect_consolidation_zones(
     times = [format_bar_time(ts, timeframe) for ts in df["timestamp"]]
     ts_arr = [to_unix_ts(ts) for ts in df["timestamp"]]
 
-    candidates: list[dict] = []
-    window_sizes = [15, 22, 32, 45]
+    full_250_range = float(np.max(highs) - np.min(lows))
+    if full_250_range <= 1e-8:
+        return []
+    max_height_full = 0.30 * full_250_range
 
-    for w in window_sizes:
-        if n < w:
+    candidates: list[dict] = []
+
+    for w in range(min_w, min(max_w, n - 3) + 1):
+        x_centered = np.arange(w, dtype=np.float64) - 0.5 * (w - 1)
+        denom = w * (w * w - 1) / 12.0
+        if denom <= 0:
             continue
-        for start in range(0, n - w + 1, 3):
+
+        for start in range(3, n - w + 1):
             end = start + w - 1
             win_atr = max(float(np.mean(atr_arr[start : end + 1])), 1e-6)
 
             win_h = highs[start : end + 1]
             win_l = lows[start : end + 1]
             win_c = closes[start : end + 1]
-            win_o = opens[start : end + 1]
 
-            # Core consolidation band using 15th/85th percentile of highs/lows
-            z_low = float(np.quantile(win_l, 0.12))
-            z_high = float(np.quantile(win_h, 0.88))
+            z_low = float(np.quantile(win_l, 0.10))
+            z_high = float(np.quantile(win_h, 0.90))
             height = z_high - z_low
-            if height < 0.7 * win_atr or height > 4.5 * win_atr:
+            if height < 0.6 * win_atr or height > 2.8 * win_atr or height > max_height_full:
                 continue
 
-            # Overlap ratio: closes & bodies staying within band + tol
-            tol = 0.25 * win_atr
-            inside_close = np.mean((win_c >= z_low - tol) & (win_c <= z_high + tol))
-            body_mid = 0.5 * (win_o + win_c)
-            inside_mid = np.mean((body_mid >= z_low) & (body_mid <= z_high))
-            if inside_close < 0.78 or inside_mid < 0.75:
+            inside_close = float(np.mean((win_c >= z_low) & (win_c <= z_high)))
+            if inside_close < 0.80:
                 continue
 
-            # Directional drift check: net move across window should be small relative to band height
-            net_move = abs(closes[end] - closes[start])
-            if net_move > 1.35 * height:
+            slope = float(np.dot(x_centered, win_c - float(np.mean(win_c)))) / denom
+            net_drift = abs(slope * (w - 1))
+            if net_drift > 0.45 * height:
                 continue
 
-            # Count upper/lower boundary tests
-            touch_tol = 0.40 * win_atr
+            rev_thr = max(0.32 * height, 0.25 * win_atr)
+            reversals = _count_internal_reversals(win_h, win_l, rev_thr)
+            if reversals < 3:
+                continue
+
+            touch_tol = 0.35 * win_atr
             upper_touches = int(np.sum(np.abs(win_h - z_high) <= touch_tol))
             lower_touches = int(np.sum(np.abs(win_l - z_low) <= touch_tol))
-            swing_in = sum(
-                1
-                for s in (swing_highs + swing_lows)
-                if start <= s.index <= end and (z_low - touch_tol <= s.price <= z_high + touch_tol)
-            )
             if upper_touches < 2 or lower_touches < 2:
                 continue
 
-            recency = 0.4 + 0.8 * (end / max(1, n - 1))
-            score = w * (float(inside_close) ** 1.5) * (1.0 + 0.1 * min(upper_touches + lower_touches + swing_in, 12)) * recency
+            # Entry trend leg: [max(0, start - 35) .. start - 1] must enter from >= 1.8 * win_atr outside
+            pre_start = max(0, start - 35)
+            pre_h = highs[pre_start:start]
+            pre_l = lows[pre_start:start]
+            pre_c = closes[pre_start:start]
+            pre_min = float(np.min(pre_l))
+            pre_max = float(np.max(pre_h))
+            entry_up = (z_low - pre_min >= 1.8 * win_atr) and (float(pre_c[-1]) - pre_min >= 1.5 * win_atr)
+            entry_dn = (pre_max - z_high >= 1.8 * win_atr) and (pre_max - float(pre_c[-1]) >= 1.5 * win_atr)
+            if not (entry_up or entry_dn):
+                continue
+
+            # Exit trend leg: [end + 1 .. min(n - 1, end + 35)] breakout >= 1.5 * win_atr, OR ongoing (end >= n - 5)
+            if end < n - 5:
+                post_end = min(n - 1, end + 35)
+                post_h = highs[end + 1 : post_end + 1]
+                post_l = lows[end + 1 : post_end + 1]
+                post_c = closes[end + 1 : post_end + 1]
+                exit_up = (float(np.max(post_h)) - z_high >= 1.5 * win_atr) and (float(np.max(post_c)) > z_high)
+                exit_dn = (z_low - float(np.min(post_l)) >= 1.5 * win_atr) and (float(np.min(post_c)) < z_low)
+                if not (exit_up or exit_dn):
+                    continue
+
+            # Trim leading/trailing bars outside [z_low, z_high] so indices hug the platform
+            t_start = start
+            t_end = end
+            while (t_end - t_start + 1) > min_w and (closes[t_start] < z_low or closes[t_start] > z_high):
+                t_start += 1
+            while (t_end - t_start + 1) > min_w and (closes[t_end] < z_low or closes[t_end] > z_high):
+                t_end -= 1
+
+            drift_ratio = net_drift / max(height, 1e-6)
+            flatness = max(0.2, 1.0 - drift_ratio)
+            recency = 0.6 + 0.6 * (t_end / max(1, n - 1))
+            score = (
+                (t_end - t_start + 1)
+                * (inside_close ** 2)
+                * flatness
+                * (1.0 + 0.12 * min(reversals, 8))
+                * (1.0 + 0.08 * min(upper_touches + lower_touches, 10))
+                * recency
+            )
             candidates.append(
                 {
-                    "start_idx": start,
-                    "end_idx": end,
+                    "start_idx": t_start,
+                    "end_idx": t_end,
                     "price_low": z_low,
                     "price_high": z_high,
                     "touches": upper_touches + lower_touches,
-                    "overlap_ratio": float(inside_close),
+                    "overlap_ratio": inside_close,
                     "score": score,
                 }
             )
@@ -243,12 +327,12 @@ def detect_climax_days(
     df: pd.DataFrame,
     vol_ma20: pd.Series,
     timeframe: str,
-    mult: float = 3.0,
+    mult: float = 2.0,
     max_climax: int = 5,
 ) -> tuple[list[dict], list[dict]]:
-    """Detect volume climax days (>= 3x Volume MA20) strictly on 1d timeframe.
+    """Detect volume climax days (>= 2x Volume MA20) strictly on 1d timeframe.
 
-    Returns ``(key_levels, climax_bars)``.
+    Returns ``(key_levels, climax_bars)`` with all qualifying bars in the window in ``climax_bars``.
     """
     if timeframe != "1d" or df.empty:
         return [], []

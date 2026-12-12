@@ -41,7 +41,8 @@
     timeframe: '1d',
     viewportBars: '150',
     farMode: 'dim', // 'dim' | 'hide'
-    overlays: { '1w': true, '1d': true, '1h': true },
+    showHigherTf: false,
+    overlays: { '1w': false, '1d': true, '1h': false },
     layers: {
       zigzag: true,
       zones: true,
@@ -51,13 +52,14 @@
       hsr: true,
       trendlines: true,
       patterns: true,
-      fib: true,
+      fib: false,
       ma_level: false,
     },
     categoryFilter: 'all',
     searchQuery: '',
     selectedLevelIds: null, // Set<string> | null
     hoverFocusIds: null,    // Set<string> | null
+    selectedLeg: null,      // { id, timeframe, startTime, endTime, startTs, endTs, startPrice, endPrice } | null
     chart: null,
     candleSeries: null,
     indicatorManager: null,
@@ -79,8 +81,8 @@
     hdrName: document.getElementById('hdrName'),
     hdrCode: document.getElementById('hdrCode'),
     hdrPrice: document.getElementById('hdrPrice'),
-    hdrInterBadge: document.getElementById('hdrInterBadge'),
     tfSwitcher: document.getElementById('tfSwitcher'),
+    higherTfBtn: document.getElementById('higherTfBtn'),
     farModeBtn: document.getElementById('farModeBtn'),
     layersBtn: document.getElementById('layersBtn'),
     layersMenu: document.getElementById('layersMenu'),
@@ -97,6 +99,7 @@
     drawingToolbar: document.getElementById('drawingToolbar'),
     chartWrapper: document.getElementById('chartWrapper'),
     chartContainer: document.getElementById('chartContainer'),
+    ohlcHud: document.getElementById('ohlcHud'),
     levelPopover: document.getElementById('levelPopover'),
     chartLoading: document.getElementById('chartLoading'),
     toast: document.getElementById('toast'),
@@ -339,6 +342,27 @@
     state.resizeObserver = ro;
 
     bindChartHitEvents();
+
+    chart.subscribeCrosshairMove((param) => {
+      if (!els.ohlcHud) return;
+      if (!param || !param.time || !param.point || param.point.x < 0 || param.point.y < 0) {
+        els.ohlcHud.classList.add('hidden');
+        return;
+      }
+      const bar = param.seriesData ? param.seriesData.get(candleSeries) : null;
+      if (!bar || !Number.isFinite(bar.close)) {
+        els.ohlcHud.classList.add('hidden');
+        return;
+      }
+      const bars = state.currentBars;
+      const latestClose = bars && bars.length > 0 ? Number(bars[bars.length - 1].close) : Number(bar.close);
+      const distPct = bar.close > 0 ? ((latestClose - bar.close) / bar.close) * 100 : 0;
+      const distCls = distPct >= 0 ? 'up-text' : 'down-text';
+      const distSign = distPct >= 0 ? '+' : '';
+      const timeStr = formatChartTime(param.time);
+      els.ohlcHud.innerHTML = `${timeStr} &nbsp; 开 ${Number(bar.open).toFixed(3)} &nbsp; 高 ${Number(bar.high).toFixed(3)} &nbsp; 低 ${Number(bar.low).toFixed(3)} &nbsp; 收 ${Number(bar.close).toFixed(3)} &nbsp; 距今 <span class="${distCls}">${distSign}${distPct.toFixed(2)}%</span>`;
+      els.ohlcHud.classList.remove('hidden');
+    });
   }
 
   function isPointerMode() {
@@ -375,6 +399,7 @@
     });
 
     els.chartContainer.addEventListener('mouseleave', () => {
+      if (els.ohlcHud) els.ohlcHud.classList.add('hidden');
       if (state.hoverFocusIds) {
         state.hoverFocusIds = null;
         refreshPrimitivesOnly();
@@ -400,11 +425,24 @@
       const hits = window.PAHitRegistry.hitTestCluster(x, y, 8, 7);
 
       if (hits.length > 0) {
-        state.selectedLevelIds = new Set(hits.map((h) => h.level.id));
-        showLevelPopover(x, y, hits);
-        refreshPrimitivesOnly();
-      } else if (state.selectedLevelIds || !els.levelPopover.classList.contains('hidden')) {
+        const legHit = hits.find((h) => h.level && h.level.kind === 'zigzag_leg');
+        if (legHit && hits[0].level.kind === 'zigzag_leg') {
+          if (state.selectedLeg && state.selectedLeg.id === legHit.level.id) {
+            state.selectedLeg = null;
+          } else {
+            state.selectedLeg = legHit.level;
+          }
+          state.selectedLevelIds = null;
+          hideLevelPopover();
+          refreshPrimitivesOnly();
+        } else {
+          state.selectedLevelIds = new Set(hits.map((h) => h.level.id));
+          showLevelPopover(x, y, hits);
+          refreshPrimitivesOnly();
+        }
+      } else if (state.selectedLevelIds || state.selectedLeg || !els.levelPopover.classList.contains('hidden')) {
         state.selectedLevelIds = null;
+        state.selectedLeg = null;
         hideLevelPopover();
         refreshPrimitivesOnly();
       }
@@ -466,21 +504,16 @@
       const chgNum = hasChg ? Number(chg) : 0;
       const chgCls = chgNum > 0 ? 'up-text' : chgNum < 0 ? 'down-text' : '';
       const chgStr = hasChg ? `${chgNum >= 0 ? '+' : ''}${chgNum.toFixed(2)}%` : '';
-
-      const interCode = item.primary_interaction || 'none';
-      const hasInter = interCode !== 'none' && item.primary_interaction_label;
+      const priceStr = Number(item.latest_close || 0).toFixed(3);
 
       div.innerHTML = `
         <div class="etf-row-top">
           <span class="etf-name" title="${item.name}">${item.name}</span>
-          ${hasInter ? `<span class="etf-inter-word ${interCode}">${item.primary_interaction_label}</span>` : ''}
+          <span class="etf-price ${chgCls}">${priceStr}</span>
         </div>
         <div class="etf-row-bot">
           <span class="etf-code">${item.symbol}</span>
-          <div class="etf-price-wrap ${chgCls}">
-            <span>${Number(item.latest_close || 0).toFixed(3)}</span>
-            ${hasChg ? `<span>${chgStr}</span>` : ''}
-          </div>
+          ${hasChg ? `<span class="etf-chg ${chgCls}">${chgStr}</span>` : '<span class="etf-chg"></span>'}
         </div>
       `;
 
@@ -498,6 +531,8 @@
     state.selectedSymbol = symbol;
     state.selectedLevelIds = null;
     state.hoverFocusIds = null;
+    state.selectedLeg = null;
+    if (els.ohlcHud) els.ohlcHud.classList.add('hidden');
     hideLevelPopover();
 
     for (const node of els.etfList.querySelectorAll('.etf-item')) {
@@ -558,15 +593,6 @@
       ? `${Number(detail.latest_close || 0).toFixed(3)} ${Number(chg) >= 0 ? '+' : ''}${Number(chg).toFixed(2)}%`
       : `${Number(detail.latest_close || 0).toFixed(3)}`;
     els.hdrPrice.className = `symbol-price ${hasChg ? (Number(chg) >= 0 ? 'up-text' : 'down-text') : ''}`;
-
-    const interCode = detail.primary_interaction || 'none';
-    if (interCode !== 'none' && detail.primary_interaction_label) {
-      els.hdrInterBadge.className = `inter-badge ${interCode}`;
-      els.hdrInterBadge.textContent = detail.primary_interaction_label;
-    } else {
-      els.hdrInterBadge.className = 'inter-badge none hidden';
-      els.hdrInterBadge.textContent = '';
-    }
   }
 
   function buildOverlayPayload(detail, currentTf) {
@@ -603,7 +629,12 @@
       if (td.fib_leg) {
         combinedFibLegs.push(Object.assign({}, td.fib_leg, { timeframe: tfKey }));
       }
-      if (Array.isArray(td.zigzag) && td.zigzag.length > 0) {
+    }
+
+    const zigzagTfs = currentTf === '1w' ? ['1w'] : currentTf === '1d' ? ['1d', '1w'] : ['1h', '1d', '1w'];
+    for (const tfKey of zigzagTfs) {
+      const td = tfs[tfKey];
+      if (td && Array.isArray(td.zigzag) && td.zigzag.length > 0) {
         combinedZigzags.push({ tf: tfKey, points: td.zigzag });
       }
     }
@@ -611,11 +642,15 @@
     const climaxData = (tfs['1d'] && tfs['1d'].climax_bars) || [];
     const weeklyVp = (tfs['1w'] && tfs['1w'].vp) || (tfs['1d'] && tfs['1d'].vp) || curData.vp || null;
     const weeklyBars = (tfs['1w'] && tfs['1w'].bars) || [];
+    const dailyBars = (tfs['1d'] && tfs['1d'].bars) || [];
+    const hourlyBars = (tfs['1h'] && tfs['1h'].bars) || [];
 
     return {
       currentTf,
       bars: curData.bars || [],
       weeklyBars,
+      dailyBars,
+      hourlyBars,
       vp: weeklyVp,
       latestClose: detail.latest_close,
       zigzag: curData.zigzag || [],
@@ -646,6 +681,19 @@
     }
   }
 
+  function applyHigherTfToOverlays() {
+    if (state.timeframe === '1w') {
+      state.overlays['1w'] = true;
+    } else if (state.timeframe === '1d') {
+      state.overlays['1d'] = true;
+      state.overlays['1w'] = state.showHigherTf;
+    } else {
+      state.overlays['1h'] = true;
+      state.overlays['1d'] = state.showHigherTf;
+      state.overlays['1w'] = state.showHigherTf;
+    }
+  }
+
   function syncOverlayButtonsState() {
     for (const btn of els.tfOverlayBar.querySelectorAll('.layer-chip')) {
       const ov = btn.dataset.overlay;
@@ -655,6 +703,12 @@
         state.timeframe === '1h';
       btn.classList.toggle('disabled', !applicable);
       btn.classList.toggle('active', applicable && state.overlays[ov]);
+    }
+    if (els.higherTfBtn) {
+      const hasHigher = state.timeframe !== '1w';
+      els.higherTfBtn.disabled = !hasHigher;
+      els.higherTfBtn.classList.toggle('disabled', !hasHigher);
+      els.higherTfBtn.classList.toggle('active-higher', hasHigher && state.showHigherTf);
     }
   }
 
@@ -725,6 +779,7 @@
       showMaLevel: state.layers.ma_level,
       farMode: state.farMode,
       focusedIds: getActiveFocusedIds(),
+      selectedLeg: state.selectedLeg,
     };
 
     const bars = (payload && payload.bars) || [];
@@ -738,8 +793,11 @@
 
   function setTimeframe(tf) {
     state.timeframe = tf;
+    applyHigherTfToOverlays();
     state.selectedLevelIds = null;
     state.hoverFocusIds = null;
+    state.selectedLeg = null;
+    if (els.ohlcHud) els.ohlcHud.classList.add('hidden');
     hideLevelPopover();
     for (const btn of els.tfSwitcher.querySelectorAll('.tf-btn')) {
       btn.classList.toggle('active', btn.dataset.tf === tf);
@@ -764,6 +822,16 @@
       if (!btn) return;
       setTimeframe(btn.dataset.tf);
     });
+
+    if (els.higherTfBtn) {
+      els.higherTfBtn.addEventListener('click', () => {
+        if (state.timeframe === '1w') return;
+        state.showHigherTf = !state.showHigherTf;
+        applyHigherTfToOverlays();
+        syncOverlayButtonsState();
+        refreshPrimitivesOnly();
+      });
+    }
 
     els.farModeBtn.addEventListener('click', () => {
       state.farMode = state.farMode === 'dim' ? 'hide' : 'dim';
@@ -808,6 +876,11 @@
       if (!chip || chip.classList.contains('disabled')) return;
       const ov = chip.dataset.overlay;
       state.overlays[ov] = !state.overlays[ov];
+      if (state.timeframe === '1d') {
+        state.showHigherTf = Boolean(state.overlays['1w']);
+      } else if (state.timeframe === '1h') {
+        state.showHigherTf = Boolean(state.overlays['1d'] || state.overlays['1w']);
+      }
       syncOverlayButtonsState();
       refreshPrimitivesOnly();
     });
@@ -864,8 +937,9 @@
       if (e.key === 'Escape') {
         closeAllDropdowns();
         hideLevelPopover();
-        if (state.selectedLevelIds) {
+        if (state.selectedLevelIds || state.selectedLeg) {
           state.selectedLevelIds = null;
+          state.selectedLeg = null;
           refreshPrimitivesOnly();
         }
         if (inInput) document.activeElement.blur();

@@ -236,54 +236,63 @@ def find_zigzag_pivots(
                 candidate_price = float(highs[i])
                 candidate_idx = i
             elif (candidate_price - lows[i]) >= rev and (i - candidate_idx) >= min_bars:
+                confirmed_idx = candidate_idx
+                confirmed_price = float(highs[confirmed_idx])
                 prev_price = pivots[-1].price
-                prom = abs(candidate_price - prev_price) / max(float(atr_arr[candidate_idx]), 1e-6)
+                prom = abs(confirmed_price - prev_price) / max(float(atr_arr[confirmed_idx]), 1e-6)
                 pivots.append(
                     SwingPoint(
-                        index=candidate_idx,
-                        time=times[candidate_idx],
-                        ts=ts_arr[candidate_idx],
-                        price=candidate_price,
+                        index=confirmed_idx,
+                        time=times[confirmed_idx],
+                        ts=ts_arr[confirmed_idx],
+                        price=confirmed_price,
                         kind="high",
                         prominence_atr=prom,
                     )
                 )
                 direction = -1
-                candidate_idx = i
-                candidate_price = float(lows[i])
+                sub_start = confirmed_idx + 1
+                rel_min = int(np.argmin(lows[sub_start : i + 1]))
+                candidate_idx = sub_start + rel_min
+                candidate_price = float(lows[candidate_idx])
         else:
             if lows[i] <= candidate_price:
                 candidate_price = float(lows[i])
                 candidate_idx = i
             elif (highs[i] - candidate_price) >= rev and (i - candidate_idx) >= min_bars:
+                confirmed_idx = candidate_idx
+                confirmed_price = float(lows[confirmed_idx])
                 prev_price = pivots[-1].price
-                prom = abs(prev_price - candidate_price) / max(float(atr_arr[candidate_idx]), 1e-6)
+                prom = abs(prev_price - confirmed_price) / max(float(atr_arr[confirmed_idx]), 1e-6)
                 pivots.append(
                     SwingPoint(
-                        index=candidate_idx,
-                        time=times[candidate_idx],
-                        ts=ts_arr[candidate_idx],
-                        price=candidate_price,
+                        index=confirmed_idx,
+                        time=times[confirmed_idx],
+                        ts=ts_arr[confirmed_idx],
+                        price=confirmed_price,
                         kind="low",
                         prominence_atr=prom,
                     )
                 )
                 direction = 1
-                candidate_idx = i
-                candidate_price = float(highs[i])
+                sub_start = confirmed_idx + 1
+                rel_max = int(np.argmax(highs[sub_start : i + 1]))
+                candidate_idx = sub_start + rel_max
+                candidate_price = float(highs[candidate_idx])
 
     # Include final trailing extreme if it moved significantly from last pivot
     if pivots:
         last_p = pivots[-1]
         if (candidate_idx - last_p.index) >= min_bars:
-            move = abs(candidate_price - last_p.price)
-            if move >= atr_mult * 0.75 * max(float(atr_arr[candidate_idx]), 1e-6):
+            final_price = float(highs[candidate_idx]) if direction == 1 else float(lows[candidate_idx])
+            move = abs(final_price - last_p.price)
+            if move >= 0.8 * atr_mult * max(float(atr_arr[candidate_idx]), 1e-6):
                 pivots.append(
                     SwingPoint(
                         index=candidate_idx,
                         time=times[candidate_idx],
                         ts=ts_arr[candidate_idx],
-                        price=candidate_price,
+                        price=final_price,
                         kind="high" if direction == 1 else "low",
                         prominence_atr=move / max(float(atr_arr[candidate_idx]), 1e-6),
                     )

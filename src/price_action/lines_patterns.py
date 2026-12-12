@@ -125,7 +125,8 @@ def detect_horizontal_sr(
 
     candidates: list[dict] = []
     for cl in clusters:
-        level_price = float(np.mean([p.price for p in cl]))
+        rep = max(cl, key=lambda p: (float(p.prominence_atr), int(p.index)))
+        level_price = float(rep.price)
         touches = max(_count_bar_touches(level_price), len({p.index for p in cl}))
         latest_idx = max(p.index for p in cl)
         earliest_ts = min(p.ts for p in cl)
@@ -349,8 +350,11 @@ def detect_classic_patterns(
     if n < 15 or len(pivots) < 3:
         return [], []
 
+    highs = df["high"].to_numpy(dtype=np.float64)
+    lows = df["low"].to_numpy(dtype=np.float64)
+    closes = df["close"].to_numpy(dtype=np.float64)
+    latest_close = float(closes[-1])
     atr_arr = atr.to_numpy(dtype=np.float64)
-    mean_atr = max(float(np.mean(atr_arr)), 1e-6)
     times = [format_bar_time(ts, timeframe) for ts in df["timestamp"]]
     ts_arr = [to_unix_ts(ts) for ts in df["timestamp"]]
     last_idx = n - 1
@@ -365,14 +369,17 @@ def detect_classic_patterns(
         p1, p2, p3, p4, p5 = pivots[i : i + 5]
         if p5.index < recency_limit:
             continue
+        local_atr = max(float(atr_arr[p5.index]), 1e-6)
 
         if p1.kind == "high" and p2.kind == "low" and p3.kind == "high" and p4.kind == "low" and p5.kind == "high":
-            if p3.price > max(p1.price, p5.price) + 0.4 * mean_atr and abs(p1.price - p5.price) <= 1.3 * mean_atr:
+            if p3.price > max(p1.price, p5.price) + 0.4 * local_atr and abs(p1.price - p5.price) <= 1.3 * local_atr:
+                if p5.index < n - 1 and np.any(closes[p5.index + 1 :] > p3.price + 0.5 * local_atr):
+                    continue
                 dx = max(1, p4.index - p2.index)
                 slope = (p4.price - p2.price) / dx
                 neck_at_head = p2.price + slope * (p3.index - p2.index)
                 height = p3.price - neck_at_head
-                if height >= 1.5 * mean_atr:
+                if height >= 1.5 * local_atr:
                     neck_proj = p2.price + slope * (last_idx - p2.index)
                     measured = neck_proj - height
                     if neck_proj > 0 and measured > 0:
@@ -397,12 +404,14 @@ def detect_classic_patterns(
                         )
 
         elif p1.kind == "low" and p2.kind == "high" and p3.kind == "low" and p4.kind == "high" and p5.kind == "low":
-            if p3.price < min(p1.price, p5.price) - 0.4 * mean_atr and abs(p1.price - p5.price) <= 1.3 * mean_atr:
+            if p3.price < min(p1.price, p5.price) - 0.4 * local_atr and abs(p1.price - p5.price) <= 1.3 * local_atr:
+                if p5.index < n - 1 and np.any(closes[p5.index + 1 :] < p3.price - 0.5 * local_atr):
+                    continue
                 dx = max(1, p4.index - p2.index)
                 slope = (p4.price - p2.price) / dx
                 neck_at_head = p2.price + slope * (p3.index - p2.index)
                 height = neck_at_head - p3.price
-                if height >= 1.5 * mean_atr:
+                if height >= 1.5 * local_atr:
                     neck_proj = p2.price + slope * (last_idx - p2.index)
                     measured = neck_proj + height
                     if neck_proj > 0:
@@ -426,17 +435,23 @@ def detect_classic_patterns(
                             }
                         )
 
-    # 2. M-Top / W-Bottom (3 consecutive pivots)
+    # 2. Confirmed M-Top / W-Bottom (3 pivots + preceding P0 anchor when available)
     for i in range(len(pivots) - 2):
         p1, p2, p3 = pivots[i : i + 3]
         if p3.index < recency_limit:
             continue
+        local_atr = max(float(atr_arr[p3.index]), 1e-6)
+        pts_seq = (pivots[i - 1], p1, p2, p3) if i >= 1 else (p1, p2, p3)
 
         if p1.kind == "high" and p2.kind == "low" and p3.kind == "high":
-            if abs(p1.price - p3.price) <= 1.2 * mean_atr:
+            if abs(p1.price - p3.price) <= max(1.2 * local_atr, 0.025 * p1.price):
+                if np.any(closes[p3.index :] > p1.price + 0.5 * local_atr) or (
+                    p3.index < n - 1 and np.any(closes[p3.index + 1 :] > max(p1.price, p3.price) + 0.5 * local_atr)
+                ):
+                    continue
                 top_p = 0.5 * (p1.price + p3.price)
-                height = top_p - p2.price
-                if height >= 1.5 * mean_atr:
+                height = max(p1.price, p3.price) - p2.price
+                if height >= 1.2 * local_atr:
                     measured = p2.price - height
                     if measured > 0:
                         detected.append(
@@ -444,9 +459,9 @@ def detect_classic_patterns(
                                 "pattern_type": "double_top",
                                 "label": "M顶",
                                 "bias": "bearish",
-                                "start_ts": p1.ts,
+                                "start_ts": pts_seq[0].ts,
                                 "end_idx": p3.index,
-                                "points": [p.to_dict() for p in (p1, p2, p3)],
+                                "points": [p.to_dict() for p in pts_seq],
                                 "neckline_points": [
                                     {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                     {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -459,19 +474,23 @@ def detect_classic_patterns(
                         )
 
         elif p1.kind == "low" and p2.kind == "high" and p3.kind == "low":
-            if abs(p1.price - p3.price) <= 1.2 * mean_atr:
+            if abs(p1.price - p3.price) <= max(1.2 * local_atr, 0.025 * p1.price):
+                if np.any(closes[p3.index :] < p1.price - 0.5 * local_atr) or (
+                    p3.index < n - 1 and np.any(closes[p3.index + 1 :] < min(p1.price, p3.price) - 0.5 * local_atr)
+                ):
+                    continue
                 bot_p = 0.5 * (p1.price + p3.price)
-                height = p2.price - bot_p
-                if height >= 1.5 * mean_atr:
+                height = p2.price - min(p1.price, p3.price)
+                if height >= 1.2 * local_atr:
                     measured = p2.price + height
                     detected.append(
                         {
                             "pattern_type": "double_bottom",
                             "label": "W底",
                             "bias": "bullish",
-                            "start_ts": p1.ts,
+                            "start_ts": pts_seq[0].ts,
                             "end_idx": p3.index,
-                            "points": [p.to_dict() for p in (p1, p2, p3)],
+                            "points": [p.to_dict() for p in pts_seq],
                             "neckline_points": [
                                 {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                 {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -482,6 +501,93 @@ def detect_classic_patterns(
                             "priority": 1,
                         }
                     )
+
+    # 3. Live forming M-Top / W-Bottom on the 3rd leg (P0 -> P1 -> P2 -> P3_live)
+    p0, p1, p2 = pivots[-3], pivots[-2], pivots[-1]
+    if p2.index < n - 1:
+        if p0.kind == "low" and p1.kind == "high" and p2.kind == "low":
+            rel_h2 = int(np.argmax(highs[p2.index + 1 :]))
+            idx_h2 = p2.index + 1 + rel_h2
+            curr_high = float(highs[idx_h2])
+            local_atr = max(float(atr_arr[idx_h2]), 1e-6)
+            if (
+                idx_h2 >= n - 6
+                and abs(curr_high - p1.price) <= max(1.0 * local_atr, 0.025 * p1.price)
+                and (max(p1.price, curr_high) - p2.price) >= 1.2 * local_atr
+                and latest_close <= p1.price + 0.5 * local_atr
+                and (idx_h2 == n - 1 or not np.any(closes[idx_h2 + 1 :] > max(p1.price, curr_high) + 0.5 * local_atr))
+            ):
+                top_p = 0.5 * (p1.price + curr_high)
+                height = max(p1.price, curr_high) - p2.price
+                measured = p2.price - height
+                if measured > 0:
+                    p3_live = SwingPoint(
+                        index=idx_h2,
+                        time=times[idx_h2],
+                        ts=ts_arr[idx_h2],
+                        price=curr_high,
+                        kind="high",
+                        prominence_atr=height / local_atr,
+                    )
+                    detected.append(
+                        {
+                            "pattern_type": "double_top",
+                            "label": "M顶",
+                            "bias": "bearish",
+                            "start_ts": p0.ts,
+                            "end_idx": idx_h2,
+                            "points": [p.to_dict() for p in (p0, p1, p2, p3_live)],
+                            "neckline_points": [
+                                {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
+                                {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
+                            ],
+                            "top_bottom_price": round(top_p, 4),
+                            "neckline_price": round(p2.price, 4),
+                            "measured_move_price": round(measured, 4),
+                            "priority": 3,
+                        }
+                    )
+        elif p0.kind == "high" and p1.kind == "low" and p2.kind == "high":
+            rel_l2 = int(np.argmin(lows[p2.index + 1 :]))
+            idx_l2 = p2.index + 1 + rel_l2
+            curr_low = float(lows[idx_l2])
+            local_atr = max(float(atr_arr[idx_l2]), 1e-6)
+            if (
+                idx_l2 >= n - 6
+                and abs(curr_low - p1.price) <= max(1.0 * local_atr, 0.025 * p1.price)
+                and (p2.price - min(p1.price, curr_low)) >= 1.2 * local_atr
+                and latest_close >= p1.price - 0.5 * local_atr
+                and (idx_l2 == n - 1 or not np.any(closes[idx_l2 + 1 :] < min(p1.price, curr_low) - 0.5 * local_atr))
+            ):
+                bot_p = 0.5 * (p1.price + curr_low)
+                height = p2.price - min(p1.price, curr_low)
+                measured = p2.price + height
+                p3_live = SwingPoint(
+                    index=idx_l2,
+                    time=times[idx_l2],
+                    ts=ts_arr[idx_l2],
+                    price=curr_low,
+                    kind="low",
+                    prominence_atr=height / local_atr,
+                )
+                detected.append(
+                    {
+                        "pattern_type": "double_bottom",
+                        "label": "W底",
+                        "bias": "bullish",
+                        "start_ts": p0.ts,
+                        "end_idx": idx_l2,
+                        "points": [p.to_dict() for p in (p0, p1, p2, p3_live)],
+                        "neckline_points": [
+                            {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
+                            {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
+                        ],
+                        "top_bottom_price": round(bot_p, 4),
+                        "neckline_price": round(p2.price, 4),
+                        "measured_move_price": round(measured, 4),
+                        "priority": 3,
+                    }
+                )
 
     if not detected:
         return [], []
@@ -505,6 +611,7 @@ def detect_classic_patterns(
         patterns_out.append(pat_clean)
 
         label_prefix = pat["label"]
+        tb_suffix = "顶线" if pat["bias"] == "bearish" else "底线"
         p_start_ts = pat["start_ts"]
         key_levels.append(
             {
@@ -512,7 +619,7 @@ def detect_classic_patterns(
                 "timeframe": timeframe,
                 "type": "pattern_top_bottom",
                 "kind": "line",
-                "label": f"{label_prefix}顶底",
+                "label": f"{label_prefix}{tb_suffix}",
                 "pattern_type": pat["pattern_type"],
                 "pattern_label": label_prefix,
                 "price_ref": pat["top_bottom_price"],

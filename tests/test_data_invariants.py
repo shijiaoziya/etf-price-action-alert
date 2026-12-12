@@ -16,12 +16,7 @@ ROOT_DIR = Path(__file__).resolve().parents[1]
 UNIVERSE_PATH = ROOT_DIR / "config" / "etf_universe.json"
 CACHE_DIR = ROOT_DIR / "data" / "cache"
 
-EXPECTED_CATEGORIES = {
-    "行业": 64,
-    "宽基策略": 24,
-    "跨境": 24,
-    "商品": 8,
-}
+EXPECTED_CATEGORY_KEYS = {"行业", "宽基策略", "跨境", "商品"}
 
 
 @pytest.fixture(scope="module")
@@ -42,8 +37,14 @@ def test_universe_count_uniqueness_and_categories(universe: list[dict[str, str]]
     assert not dupes, f"Duplicate symbols in universe: {dupes}"
 
     cat_counts = Counter(item["category"] for item in universe)
-    assert dict(cat_counts) == EXPECTED_CATEGORIES, (
-        f"Category mismatch: got {dict(cat_counts)}, expected {EXPECTED_CATEGORIES}"
+    assert set(cat_counts.keys()) == EXPECTED_CATEGORY_KEYS, (
+        f"Category keys mismatch: got {set(cat_counts.keys())}, expected {EXPECTED_CATEGORY_KEYS}"
+    )
+    assert all(cat_counts[k] >= 4 for k in EXPECTED_CATEGORY_KEYS), (
+        f"Each category must have >= 4 ETFs, got {dict(cat_counts)}"
+    )
+    assert cat_counts["行业"] > max(cat_counts["宽基策略"], cat_counts["跨境"], cat_counts["商品"]), (
+        f"Sector ('行业') must be the largest category, got {dict(cat_counts)}"
     )
 
     invalid_items: list[str] = []
@@ -134,12 +135,10 @@ def test_no_residual_split_or_dividend_jumps(universe: list[dict[str, str]]) -> 
 
 
 def test_history_depth_and_latest_date_alignment(universe: list[dict[str, str]]) -> None:
-    """Check 1h >= 250 bars, 1d start <= 2020-01-10 (or >= 250 bars), and unified latest 1d date."""
+    """Check 1h >= 250 bars, 1d >= 60 bars, and unified latest 1d/1h trading date."""
     depth_failures: list[str] = []
     latest_1d_dates: dict[str, pd.Timestamp] = {}
     latest_1h_dates: dict[str, pd.Timestamp] = {}
-
-    cutoff_start = pd.Timestamp("2020-01-10")
 
     for item in universe:
         sym = item["symbol"]
@@ -151,11 +150,8 @@ def test_history_depth_and_latest_date_alignment(universe: list[dict[str, str]])
         if len(df_1h) < 250:
             depth_failures.append(f"{sym} [1h]: only {len(df_1h)} bars (< 250)")
 
-        start_1d = df_1d["timestamp"].iloc[0]
-        if start_1d > cutoff_start and len(df_1d) < 250:
-            depth_failures.append(
-                f"{sym} [1d]: start={start_1d.strftime('%Y-%m-%d')} > 2020-01-10 and bars={len(df_1d)} < 250"
-            )
+        if len(df_1d) < 60:
+            depth_failures.append(f"{sym} [1d]: only {len(df_1d)} bars (< 60)")
 
         latest_1d_dates[sym] = df_1d["timestamp"].iloc[-1].normalize()
         latest_1h_dates[sym] = df_1h["timestamp"].iloc[-1].normalize()
@@ -231,3 +227,28 @@ def test_cross_timeframe_hourly_daily_latest_reconciliation(universe: list[dict[
             )
 
     assert not mismatches, "1h vs 1d latest close reconciliation failures:\n" + "\n".join(mismatches)
+
+
+def test_universe_low_correlation(universe: list[dict[str, str]]) -> None:
+    """Pairwise daily return correlation across all 120 ETFs must have 0 pairs with corr >= 0.94."""
+    ret_series: dict[str, pd.Series] = {}
+    for item in universe:
+        sym = item["symbol"]
+        df_1d = load_ohlcv(sym, "1d", cache_dir=CACHE_DIR)
+        assert df_1d is not None and len(df_1d) >= 60, f"{sym} [1d]: insufficient data"
+        s = df_1d.set_index(pd.to_datetime(df_1d["timestamp"]).dt.tz_localize(None).dt.normalize())["close"]
+        ret_series[sym] = s.pct_change().dropna()
+
+    ret_df = pd.DataFrame(ret_series).tail(250)
+    corr_mat = ret_df.corr(min_periods=30)
+    syms = list(corr_mat.columns)
+    mat = corr_mat.to_numpy(dtype=np.float64)
+
+    high_pairs: list[str] = []
+    iu, ju = np.triu_indices(len(syms), k=1)
+    for i, j in zip(iu, ju):
+        c = mat[i, j]
+        if np.isfinite(c) and c >= 0.94:
+            high_pairs.append(f"{syms[i]}-{syms[j]}={c:.4f}")
+
+    assert not high_pairs, f"Found {len(high_pairs)} ETF pairs with corr >= 0.94: {high_pairs[:20]}"

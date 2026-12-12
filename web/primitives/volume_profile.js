@@ -8,9 +8,9 @@
 (function (global) {
   'use strict';
 
-  function computeBinsFromBars(bars, numBins) {
+  function computeBinsFromBars(bars, numBins, noSlice) {
     if (!bars || bars.length === 0) return null;
-    const calcBars = bars.length > 250 ? bars.slice(-250) : bars;
+    const calcBars = !noSlice && bars.length > 250 ? bars.slice(-250) : bars;
     let pMin = Infinity;
     let pMax = -Infinity;
     for (const b of calcBars) {
@@ -80,6 +80,43 @@
       });
     }
     return bins;
+  }
+
+  function buildLegRangeBars(bars1d, bars1h, startTs, endTs) {
+    const reg = global.PALabelRegistry;
+    const parseTs = reg ? reg.parseTimeToTs : null;
+    const out = [];
+    const rangeEnd = endTs + 86399;
+
+    let first1hDayTs = null;
+    if (Array.isArray(bars1h) && bars1h.length > 0) {
+      const t0 = Number(bars1h[0].time);
+      if (Number.isFinite(t0)) {
+        first1hDayTs = Math.floor((t0 + 8 * 3600) / 86400) * 86400 - 8 * 3600;
+      }
+    }
+
+    if (Array.isArray(bars1d)) {
+      for (const b of bars1d) {
+        const ts = typeof b.ts === 'number' ? b.ts : (parseTs ? parseTs(b.time) : null);
+        if (ts === null) continue;
+        if (ts < startTs || ts > endTs) continue;
+        if (first1hDayTs !== null && ts >= first1hDayTs) continue;
+        out.push(b);
+      }
+    }
+
+    if (Array.isArray(bars1h)) {
+      for (const b of bars1h) {
+        const ts = Number(b.time);
+        if (!Number.isFinite(ts)) continue;
+        if (ts >= startTs && ts <= rangeEnd) {
+          out.push(b);
+        }
+      }
+    }
+
+    return out;
   }
 
   function normalizeBackendBins(vpObj) {
@@ -233,35 +270,62 @@
     }
 
     setData(payload, options) {
-      const bars = (payload && payload.bars) || [];
-      const weeklyBars = (payload && payload.weeklyBars) || [];
-      const backendBins = normalizeBackendBins(payload && payload.vp);
-      this._binsRaw = backendBins || computeBinsFromBars(weeklyBars.length > 0 ? weeklyBars : bars, 144) || [];
-
-      const pocBin = this._binsRaw.find((b) => b.isPoc);
-      const keyLevels = (payload && payload.key_levels) || [];
-      const matchedPoc = keyLevels.find((lv) => lv.type === 'vp_poc' && lv.timeframe === '1w')
-        || keyLevels.find((lv) => lv.type === 'vp_poc')
-        || null;
-
-      if (pocBin) {
-        const pocPrice = Number(((pocBin.pLow + pocBin.pHigh) / 2).toFixed(4));
-        this._pocLevel = {
-          id: (matchedPoc && matchedPoc.id) || '1w_vp_poc_bar',
-          timeframe: '1w',
-          label: '周线趋势VP · POC',
-          kind: 'line',
-          price_ref: pocPrice,
-          interaction: matchedPoc ? matchedPoc.interaction : 'none',
-          interaction_label: matchedPoc ? matchedPoc.interaction_label : '',
-        };
-      } else {
-        this._pocLevel = null;
-      }
-
       if (options) {
         this._opts = Object.assign({}, this._opts, options);
       }
+      const bars = (payload && payload.bars) || [];
+      const weeklyBars = (payload && payload.weeklyBars) || [];
+      const selectedLeg = this._opts.selectedLeg || null;
+
+      if (selectedLeg && Number.isFinite(selectedLeg.startTs) && Number.isFinite(selectedLeg.endTs)) {
+        const legBars = buildLegRangeBars(
+          (payload && payload.dailyBars) || [],
+          (payload && payload.hourlyBars) || [],
+          selectedLeg.startTs,
+          selectedLeg.endTs
+        );
+        this._binsRaw = computeBinsFromBars(legBars, 144, true) || [];
+        const pocBin = this._binsRaw.find((b) => b.isPoc);
+        if (pocBin) {
+          const pocPrice = Number(((pocBin.pLow + pocBin.pHigh) / 2).toFixed(4));
+          this._pocLevel = {
+            id: `leg_vp_poc_${selectedLeg.id}`,
+            timeframe: selectedLeg.timeframe || '1d',
+            label: '波段VP · POC',
+            kind: 'line',
+            price_ref: pocPrice,
+            interaction: 'none',
+            interaction_label: '',
+          };
+        } else {
+          this._pocLevel = null;
+        }
+      } else {
+        const backendBins = normalizeBackendBins(payload && payload.vp);
+        this._binsRaw = backendBins || computeBinsFromBars(weeklyBars.length > 0 ? weeklyBars : bars, 144, false) || [];
+
+        const pocBin = this._binsRaw.find((b) => b.isPoc);
+        const keyLevels = (payload && payload.key_levels) || [];
+        const matchedPoc = keyLevels.find((lv) => lv.type === 'vp_poc' && lv.timeframe === '1w')
+          || keyLevels.find((lv) => lv.type === 'vp_poc')
+          || null;
+
+        if (pocBin) {
+          const pocPrice = Number(((pocBin.pLow + pocBin.pHigh) / 2).toFixed(4));
+          this._pocLevel = {
+            id: (matchedPoc && matchedPoc.id) || '1w_vp_poc_bar',
+            timeframe: '1w',
+            label: '周线趋势VP · POC',
+            kind: 'line',
+            price_ref: pocPrice,
+            interaction: matchedPoc ? matchedPoc.interaction : 'none',
+            interaction_label: matchedPoc ? matchedPoc.interaction_label : '',
+          };
+        } else {
+          this._pocLevel = null;
+        }
+      }
+
       if (this._requestUpdate) this._requestUpdate();
     }
 

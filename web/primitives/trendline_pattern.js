@@ -53,7 +53,8 @@
         if (x !== null) return x;
       }
     }
-    return reg.resolveTimeToX(timeScale, pt.ts || pt.time, bars, chartWidth);
+    const target = pt.time !== undefined && pt.time !== null ? pt.time : pt.ts;
+    return reg.resolveTimeToX(timeScale, target, bars, chartWidth);
   }
 
   function resolveVertexTs(reg, pt, currentTf) {
@@ -121,12 +122,66 @@
           });
           ctx.stroke();
 
+          if (Array.isArray(zz.segments)) {
+            for (const seg of zz.segments) {
+              if (seg.level) {
+                hitEntries.push({
+                  kind: 'segment',
+                  x1: seg.p1.x,
+                  y1: seg.p1.y,
+                  x2: seg.p2.x,
+                  y2: seg.p2.y,
+                  level: seg.level,
+                });
+              }
+              if (seg.isFocused) {
+                ctx.save();
+                ctx.globalAlpha = 1.0;
+                ctx.strokeStyle = seg.isSelected ? '#ffd54f' : '#f8fafc';
+                ctx.lineWidth = (zz.lineWidth + 1.4) * vRatio;
+                ctx.setLineDash([]);
+                ctx.beginPath();
+                ctx.moveTo(seg.p1.x * hRatio, seg.p1.y * vRatio);
+                ctx.lineTo(seg.p2.x * hRatio, seg.p2.y * vRatio);
+                ctx.stroke();
+                ctx.restore();
+              }
+            }
+          }
+
           for (const pt of zz.pts) {
             ctx.fillStyle = pt.type === 'high' ? '#ef5350' : '#26a69a';
             ctx.beginPath();
             ctx.arc(pt.x * hRatio, pt.y * vRatio, zz.dotRadius * vRatio, 0, Math.PI * 2);
             ctx.fill();
           }
+          ctx.restore();
+        }
+
+        // 1b. Selected ZigZag leg temporary Fibonacci retracements (0.382 / 0.500 / 0.618)
+        for (const lf of data.legFibs || []) {
+          const yPx = lf.y * vRatio;
+          if (yPx < 0 || yPx > height) continue;
+          const startXLog = Math.max(0, lf.startX);
+          if (lf.level) {
+            hitEntries.push({
+              kind: 'hline',
+              y: lf.y,
+              x1: startXLog,
+              x2: logicalW,
+              level: lf.level,
+            });
+          }
+          ctx.save();
+          ctx.globalAlpha = lf.isFocused ? 1.0 : 0.88;
+          ctx.strokeStyle = lf.color;
+          ctx.lineWidth = (lf.isFocused ? 2.6 : 1.5) * vRatio;
+          ctx.setLineDash([6 * hRatio, 4 * hRatio]);
+          ctx.beginPath();
+          ctx.moveTo(startXLog * hRatio, yPx);
+          ctx.lineTo(width, yPx);
+          ctx.stroke();
+          ctx.setLineDash([]);
           ctx.restore();
         }
 
@@ -152,14 +207,17 @@
           ctx.restore();
         }
 
-        // 3. Classic Patterns polyline (pure geometry, zero text)
+        // 3. Classic Patterns polyline (active latest pattern highlighted directly on top of ZigZag, zero text)
         for (const pat of data.patterns) {
           if (pat.pts.length < 2) continue;
           ctx.save();
           ctx.globalAlpha = pat.alpha;
           const isBear = pat.bias === 'bearish';
-          ctx.strokeStyle = isBear ? 'rgba(255, 112, 67, 0.85)' : 'rgba(38, 198, 218, 0.85)';
-          ctx.lineWidth = (pat.tf === '1w' ? 2.4 : 1.5) * vRatio;
+          const patColor = isBear ? '#ff5252' : '#00e5ff';
+          const isWeeklyOverlay = pat.tf === '1w' && pat.currentTf !== '1w';
+          ctx.strokeStyle = patColor;
+          ctx.lineWidth = (isWeeklyOverlay ? 3.4 : 2.8) * vRatio;
+          ctx.setLineDash([]);
           ctx.beginPath();
           pat.pts.forEach((p, idx) => {
             if (idx === 0) ctx.moveTo(p.x * hRatio, p.y * vRatio);
@@ -167,10 +225,11 @@
           });
           ctx.stroke();
 
-          ctx.fillStyle = isBear ? '#ff8a65' : '#4dd0e1';
+          ctx.fillStyle = patColor;
+          const dotR = (isWeeklyOverlay ? 4.8 : 4.0) * vRatio;
           for (const p of pat.pts) {
             ctx.beginPath();
-            ctx.arc(p.x * hRatio, p.y * vRatio, 2.8 * vRatio, 0, Math.PI * 2);
+            ctx.arc(p.x * hRatio, p.y * vRatio, dotR, 0, Math.PI * 2);
             ctx.fill();
           }
           ctx.restore();
@@ -333,6 +392,7 @@
         showMaLevel: false,
         farMode: 'dim',
         focusedIds: null,
+        selectedLeg: null,
       };
       this._renderData = null;
     }
@@ -388,6 +448,7 @@
 
       // 1. ZigZag solid swing polylines (multi-timeframe: 1h -> 1d -> 1w)
       const zigzagsOut = [];
+      const selectedLeg = this._opts.selectedLeg || null;
       if (this._opts.showZigzag && Array.isArray(this._zigzags)) {
         const orderRank = { '1h': 0, '1d': 1, '1w': 2 };
         const sortedSeries = this._zigzags.slice().sort(
@@ -395,25 +456,99 @@
         );
         for (const series of sortedSeries) {
           if (!series || !Array.isArray(series.points)) continue;
+          const tf = series.tf || this._currentTf;
           const pts = [];
           for (const z of series.points) {
             const x = resolveVertexX(reg, timeScale, z, this._bars, chartWidth, this._currentTf);
             const y = this._series.priceToCoordinate(z.price);
             if (x !== null && y !== null) {
-              pts.push({ x, y, type: z.type });
+              const ts = resolveVertexTs(reg, z, this._currentTf);
+              const time = (this._currentTf !== '1w' && z.exact_1d_time) ? z.exact_1d_time : z.time;
+              pts.push({ x, y, type: z.type, ts, time, price: Number(z.price) });
             }
           }
           if (pts.length >= 2) {
-            const tf = series.tf || this._currentTf;
             const isWeekly = tf === '1w';
             const isDaily = tf === '1d';
+            const segments = [];
+            for (let i = 0; i < pts.length - 1; i++) {
+              const p1 = pts[i];
+              const p2 = pts[i + 1];
+              const segId = `zz_${tf}_${i}_${p1.ts || p1.time}_${p2.ts || p2.time}`;
+              const isSelected = Boolean(selectedLeg && selectedLeg.id === segId);
+              const isHovered = Boolean(focusedIds && focusedIds.has(segId));
+              const startTs = Math.min(p1.ts || 0, p2.ts || 0);
+              const endTs = Math.max(p1.ts || 0, p2.ts || 0);
+              segments.push({
+                id: segId,
+                p1,
+                p2,
+                isSelected,
+                isFocused: isSelected || isHovered,
+                level: {
+                  id: segId,
+                  kind: 'zigzag_leg',
+                  timeframe: tf,
+                  startTime: p1.time,
+                  endTime: p2.time,
+                  startTs,
+                  endTs,
+                  startPrice: p1.price,
+                  endPrice: p2.price,
+                },
+              });
+            }
             zigzagsOut.push({
               tf,
               pts,
-              lineWidth: isWeekly ? 2.2 : isDaily ? 1.2 : 1.0,
-              alpha: isWeekly ? 0.60 : isDaily ? 0.42 : 0.34,
-              strokeColor: isWeekly ? '#cbd5e1' : isDaily ? '#78909c' : '#64748b',
-              dotRadius: isWeekly ? 3.0 : isDaily ? 2.2 : 1.8,
+              segments,
+              lineWidth: isWeekly ? 2.0 : isDaily ? 1.2 : 1.0,
+              alpha: isWeekly ? 0.28 : isDaily ? 0.22 : 0.18,
+              strokeColor: isWeekly ? '#cbd5e1' : isDaily ? '#94a3b8' : '#64748b',
+              dotRadius: isWeekly ? 2.6 : isDaily ? 2.0 : 1.6,
+            });
+          }
+        }
+      }
+
+      // 1b. Selected ZigZag leg Fibonacci retracements (0.382 / 0.500 / 0.618)
+      const legFibsOut = [];
+      if (selectedLeg && Number.isFinite(selectedLeg.startPrice) && Number.isFinite(selectedLeg.endPrice)) {
+        const lo = Math.min(selectedLeg.startPrice, selectedLeg.endPrice);
+        const hi = Math.max(selectedLeg.startPrice, selectedLeg.endPrice);
+        const diff = hi - lo;
+        if (diff > 0) {
+          const isUp = selectedLeg.endPrice >= selectedLeg.startPrice;
+          const xStart1 = reg.resolveTimeToX(timeScale, selectedLeg.startTime || selectedLeg.startTs, this._bars, chartWidth);
+          const xStart2 = reg.resolveTimeToX(timeScale, selectedLeg.endTime || selectedLeg.endTs, this._bars, chartWidth);
+          let startX = 0;
+          if (xStart1 !== null && xStart2 !== null) startX = Math.min(xStart1, xStart2);
+          else if (xStart1 !== null) startX = xStart1;
+          else if (xStart2 !== null) startX = xStart2;
+
+          const ratios = [
+            { key: '382', ratio: 0.382, label: '0.382', color: 'rgba(255, 213, 79, 0.88)' },
+            { key: '500', ratio: 0.500, label: '0.500', color: 'rgba(255, 183, 77, 0.92)' },
+            { key: '618', ratio: 0.618, label: '0.618', color: 'rgba(255, 138, 101, 0.95)' },
+          ];
+          for (const r of ratios) {
+            const price = isUp ? (hi - r.ratio * diff) : (lo + r.ratio * diff);
+            const y = this._series.priceToCoordinate(price);
+            if (y === null) continue;
+            const fid = `leg_fib_${selectedLeg.id}_${r.key}`;
+            legFibsOut.push({
+              y,
+              startX,
+              color: r.color,
+              isFocused: Boolean(focusedIds && focusedIds.has(fid)),
+              level: {
+                id: fid,
+                timeframe: selectedLeg.timeframe,
+                type: `fib_${r.key}`,
+                kind: 'line',
+                label: `波段 Fib ${r.label}`,
+                price_ref: Number(price.toFixed(4)),
+              },
             });
           }
         }
@@ -579,10 +714,14 @@
         }
       }
 
-      // 2. Classic pattern polylines
+      // 2. Classic pattern polylines (latest 1 active pattern per timeframe)
       if (this._opts.showPatterns && !hideFar) {
+        const latestByTf = new Map();
         for (const pat of this._patterns) {
-          if (!Array.isArray(pat.points)) continue;
+          if (!pat || !Array.isArray(pat.points) || pat.points.length < 2) continue;
+          latestByTf.set(pat.timeframe || '1d', pat);
+        }
+        for (const pat of latestByTf.values()) {
           const pts = [];
           for (const pt of pat.points) {
             const x = resolveVertexX(reg, timeScale, pt, this._bars, chartWidth, this._currentTf);
@@ -592,7 +731,8 @@
           if (pts.length >= 2) {
             patternsOut.push({
               tf: pat.timeframe || '1d',
-              alpha: focusedIds && focusedIds.size > 0 ? 0.18 : 0.55,
+              currentTf: this._currentTf,
+              alpha: focusedIds && focusedIds.size > 0 ? 0.35 : 1.0,
               bias: pat.bias || 'bearish',
               pts,
             });
@@ -604,8 +744,8 @@
       if (this._opts.showFib && !hideFar) {
         for (const fl of this._fibLegs) {
           if (!fl) continue;
-          const startTarget = (this._currentTf !== '1w' && (fl.start_exact_1d_time || fl.start_exact_1d_ts)) || fl.start_ts || fl.start_time;
-          const endTarget = (this._currentTf !== '1w' && (fl.end_exact_1d_time || fl.end_exact_1d_ts)) || fl.end_ts || fl.end_time;
+          const startTarget = (this._currentTf !== '1w' && (fl.start_exact_1d_time || fl.start_exact_1d_ts)) || fl.start_time || fl.start_ts;
+          const endTarget = (this._currentTf !== '1w' && (fl.end_exact_1d_time || fl.end_exact_1d_ts)) || fl.end_time || fl.end_ts;
           const x1 = reg.resolveTimeToX(timeScale, startTarget, this._bars, chartWidth);
           const x2 = reg.resolveTimeToX(timeScale, endTarget, this._bars, chartWidth);
           const y1 = this._series.priceToCoordinate(fl.start_price);
@@ -626,6 +766,7 @@
       this._renderData = {
         calcStartX,
         zigzags: zigzagsOut,
+        legFibs: legFibsOut,
         hLines,
         trendlines,
         patterns: patternsOut,

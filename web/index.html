@@ -16,7 +16,6 @@
           <span class="symbol-name" id="hdrName">--</span>
           <span class="symbol-code" id="hdrCode">------</span>
           <span class="symbol-price" id="hdrPrice">--</span>
-          <span class="inter-badge none hidden" id="hdrInterBadge"></span>
         </div>
         <div class="tf-switcher" id="tfSwitcher">
           <button class="tf-btn" data-tf="1w">周</button>
@@ -26,6 +25,7 @@
       </div>
 
       <div class="topbar-right">
+        <button class="scope-btn" id="higherTfBtn" title="在当前小周期上叠加显示大周期结构与摆动连线">大周期</button>
         <button class="scope-btn" id="farModeBtn" title="切换远端结构线显示方式">远端: 淡化</button>
 
         <div class="dropdown-wrap" id="layersDropdownWrap">
@@ -40,9 +40,9 @@
 
             <div class="menu-group-title">多周期叠加</div>
             <div class="menu-chips" id="tfOverlayBar">
-              <button class="layer-chip active" data-overlay="1w">周线</button>
+              <button class="layer-chip" data-overlay="1w">周线</button>
               <button class="layer-chip active" data-overlay="1d">日线</button>
-              <button class="layer-chip active" data-overlay="1h">1H</button>
+              <button class="layer-chip" data-overlay="1h">1H</button>
             </div>
 
             <div class="menu-group-title">结构图层</div>
@@ -52,7 +52,7 @@
               <button class="layer-chip active" data-layer="gaps">缺口</button>
               <button class="layer-chip active" data-layer="trendlines">斜线</button>
               <button class="layer-chip active" data-layer="patterns">形态</button>
-              <button class="layer-chip active" data-layer="fib">黄金分割</button>
+              <button class="layer-chip" data-layer="fib">黄金分割</button>
               <button class="layer-chip active" data-layer="vp">VP-POC</button>
               <button class="layer-chip active" data-layer="climax">爆量日</button>
               <button class="layer-chip active" data-layer="zigzag">摆动线</button>
@@ -127,6 +127,7 @@
 
           <div class="chart-wrapper" id="chartWrapper">
             <div id="chartContainer" class="chart-container"></div>
+            <div id="ohlcHud" class="ohlc-hud hidden"></div>
             <div id="levelPopover" class="level-popover hidden"></div>
             <div class="chart-loading hidden" id="chartLoading">加载中...</div>
           </div>

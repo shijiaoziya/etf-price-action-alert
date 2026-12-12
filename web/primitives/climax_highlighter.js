@@ -1,9 +1,8 @@
 /**
  * climax_highlighter.js
  * Lightweight Charts v5 Canvas Primitive (pure geometry, zero permanent text):
- * - Strictly 1d climax bars (>=3x MA20): gold highlight column + candle border
- * - Climax day closing price horizontal dashed line
- * - Registers climax lines into PAHitRegistry for hover highlight & click popup
+ * - Strictly 1d climax bars (>=3x MA20): highlight only the candlestick itself within [yHigh, yLow]
+ * - Registers climax candlestick rects into PAHitRegistry for hover highlight & click popup
  */
 (function (global) {
   'use strict';
@@ -26,27 +25,30 @@
         const hRatio = scope.horizontalPixelRatio;
         const vRatio = scope.verticalPixelRatio;
         const width = scope.bitmapSize.width;
-        const height = scope.bitmapSize.height;
-        const logicalW = width / hRatio;
 
         const hitEntries = [];
         ctx.save();
 
-        // 1. Climax bar vertical highlight columns & candle borders (only on 1d native bars)
-        const barW = Math.max(5 * hRatio, data.barWidth * hRatio);
+        // Highlight only the climax candlestick itself within [yHigh, yLow] (only on 1d native bars)
+        const barWLog = Math.max(5, data.barWidth);
+        const barW = barWLog * hRatio;
         for (const cb of data.bars) {
           const cx = cb.x * hRatio;
           if (cx < -barW || cx > width + barW) continue;
 
+          if (cb.level) {
+            hitEntries.push({
+              kind: 'filled_rect',
+              x1: cb.x - barWLog * 0.52,
+              y1: Math.min(cb.yHigh, cb.yLow),
+              x2: cb.x + barWLog * 0.52,
+              y2: Math.max(cb.yHigh, cb.yLow),
+              level: cb.level,
+            });
+          }
+
           ctx.save();
           ctx.globalAlpha = cb.alpha;
-
-          const grad = ctx.createLinearGradient(0, 0, 0, height);
-          grad.addColorStop(0, 'rgba(255, 193, 7, 0.04)');
-          grad.addColorStop(0.5, 'rgba(255, 179, 0, 0.14)');
-          grad.addColorStop(1, 'rgba(255, 143, 0, 0.05)');
-          ctx.fillStyle = grad;
-          ctx.fillRect(cx - barW * 0.85, 0, barW * 1.7, height);
 
           const yHigh = cb.yHigh * vRatio;
           const yLow = cb.yLow * vRatio;
@@ -54,8 +56,11 @@
           const yBodyBot = Math.max(cb.yOpen, cb.yClose) * vRatio;
           const bodyH = Math.max(2 * vRatio, yBodyBot - yBodyTop);
 
-          ctx.strokeStyle = '#ffca28';
-          ctx.lineWidth = 1.8 * hRatio;
+          ctx.fillStyle = cb.isFocused ? 'rgba(255, 213, 79, 0.45)' : 'rgba(255, 202, 40, 0.28)';
+          ctx.fillRect(cx - barW * 0.52, yBodyTop, barW * 1.04, bodyH);
+
+          ctx.strokeStyle = cb.isFocused ? '#ffe082' : '#ffca28';
+          ctx.lineWidth = (cb.isFocused ? 2.4 : 1.8) * hRatio;
           ctx.beginPath();
           ctx.moveTo(cx, yHigh);
           ctx.lineTo(cx, yBodyTop);
@@ -64,35 +69,6 @@
           ctx.stroke();
 
           ctx.strokeRect(cx - barW * 0.52, yBodyTop, barW * 1.04, bodyH);
-          ctx.restore();
-        }
-
-        // 2. Climax closing price horizontal key lines (pure geometry, zero text)
-        for (const lv of data.lines) {
-          const yPx = lv.y * vRatio;
-          if (yPx < 0 || yPx > height) continue;
-
-          const startXLog = Math.max(0, lv.startX);
-          if (lv.level) {
-            hitEntries.push({
-              kind: 'hline',
-              y: lv.y,
-              x1: startXLog,
-              x2: logicalW,
-              level: lv.level,
-            });
-          }
-
-          ctx.save();
-          ctx.globalAlpha = lv.alpha;
-          ctx.strokeStyle = lv.isNear || lv.isFocused ? 'rgba(255, 202, 40, 0.96)' : 'rgba(255, 179, 0, 0.78)';
-          ctx.lineWidth = (lv.isFocused ? Math.max(2.8, lv.lineWidth + 1.2) : lv.lineWidth) * vRatio;
-          ctx.setLineDash([]);
-          ctx.beginPath();
-          ctx.moveTo(startXLog * hRatio, yPx);
-          ctx.lineTo(width, yPx);
-          ctx.stroke();
-          ctx.setLineDash([]);
           ctx.restore();
         }
 
@@ -184,7 +160,6 @@
 
       const barsOut = [];
       if (this._currentTf === '1d') {
-        const colAlpha = focusedIds && focusedIds.size > 0 ? 0.25 : 1.0;
         for (const cb of this._climaxBars) {
           const x = timeScale.timeToCoordinate(cb.time);
           if (x === null) continue;
@@ -193,41 +168,32 @@
           const yLow = this._series.priceToCoordinate(cb.low);
           const yClose = this._series.priceToCoordinate(cb.close);
           if (yOpen === null || yHigh === null || yLow === null || yClose === null) continue;
+          const levelId = `climax_bar_${cb.time}`;
+          const isFocused = Boolean(focusedIds && focusedIds.has(levelId));
+          const alpha = focusedIds && focusedIds.size > 0 ? (isFocused ? 1.0 : 0.25) : 1.0;
           barsOut.push({
             x,
             yOpen,
             yHigh,
             yLow,
             yClose,
-            alpha: colAlpha,
+            isFocused,
+            alpha,
+            level: {
+              id: levelId,
+              timeframe: '1d',
+              type: 'climax_day',
+              kind: 'climax',
+              label: '爆量日',
+              price_ref: cb.close,
+            },
           });
         }
-      }
-
-      const linesOut = [];
-      for (const lv of this._climaxLevels) {
-        if (hideFar && !lv.is_near_latest) continue;
-        const y = this._series.priceToCoordinate(lv.price_ref);
-        if (y === null) continue;
-        const startX = reg ? reg.resolveTimeToX(timeScale, lv.start_ts || lv.bar_time, this._allBars, chartWidth) : 0;
-        const isFocused = Boolean(focusedIds && focusedIds.has(lv.id));
-        const alpha = reg ? reg.computeAlpha(lv.id, Boolean(lv.is_near_latest), focusedIds) : 1.0;
-        const lineWidth = reg ? reg.tfLineWidth(lv.timeframe || '1d') : 1.5;
-        linesOut.push({
-          level: lv,
-          y,
-          startX: startX !== null ? startX : 0,
-          isNear: Boolean(lv.is_near_latest),
-          isFocused,
-          alpha,
-          lineWidth,
-        });
       }
 
       this._renderData = {
         barWidth,
         bars: barsOut,
-        lines: linesOut,
       };
     }
 

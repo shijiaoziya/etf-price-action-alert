@@ -1,167 +1,400 @@
-"""120-ETF universe definition, loading, and Tencent Finance availability verification."""
+"""120-ETF universe: full-market discovery, index-name deduplication, and hierarchical clustering."""
 
 from __future__ import annotations
 
 import json
+import logging
+import re
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import requests
+from scipy.cluster.hierarchy import fcluster, linkage
+from scipy.spatial.distance import squareform
+
+logger = logging.getLogger(__name__)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_UNIVERSE_PATH = ROOT_DIR / "config" / "etf_universe.json"
 
-# 120 high-liquidity A-share ETFs across 4 categories:
-# - 行业: 64
-# - 宽基策略: 24
-# - 跨境: 24 (12 跨境宽基 + 12 跨境行业)
-# - 商品: 8
-CURATED_ETFS: list[dict[str, str]] = [
-    # ==================== 1. 行业/主题 (64只) ====================
-    # 半导体 / 芯片 (4)
-    {"symbol": "512480", "name": "半导体ETF", "exchange": "sh", "category": "行业", "sub_category": "半导体"},
-    {"symbol": "159995", "name": "芯片ETF", "exchange": "sz", "category": "行业", "sub_category": "半导体"},
-    {"symbol": "588200", "name": "科创芯片ETF", "exchange": "sh", "category": "行业", "sub_category": "半导体"},
-    {"symbol": "512760", "name": "芯片ETF", "exchange": "sh", "category": "行业", "sub_category": "半导体"},
-    # AI算力 / 人工智能 (3)
-    {"symbol": "515070", "name": "人工智能AIETF", "exchange": "sh", "category": "行业", "sub_category": "人工智能"},
-    {"symbol": "159819", "name": "人工智能ETF", "exchange": "sz", "category": "行业", "sub_category": "人工智能"},
-    {"symbol": "588760", "name": "科创人工智能ETF", "exchange": "sh", "category": "行业", "sub_category": "人工智能"},
-    # 软件 / 信创 / 云计算 / 大数据 (4)
-    {"symbol": "515230", "name": "软件ETF", "exchange": "sh", "category": "行业", "sub_category": "软件"},
-    {"symbol": "562570", "name": "信创ETF", "exchange": "sh", "category": "行业", "sub_category": "信创"},
-    {"symbol": "516510", "name": "云计算ETF", "exchange": "sh", "category": "行业", "sub_category": "云计算"},
-    {"symbol": "515400", "name": "大数据ETF", "exchange": "sh", "category": "行业", "sub_category": "大数据"},
-    # 通信 / 5G (2)
-    {"symbol": "515880", "name": "通信ETF", "exchange": "sh", "category": "行业", "sub_category": "通信"},
-    {"symbol": "515050", "name": "5GETF", "exchange": "sh", "category": "行业", "sub_category": "通信"},
-    # 消费电子 / 计算机 (4)
-    {"symbol": "159997", "name": "电子ETF", "exchange": "sz", "category": "行业", "sub_category": "消费电子"},
-    {"symbol": "515260", "name": "电子ETF", "exchange": "sh", "category": "行业", "sub_category": "消费电子"},
-    {"symbol": "512720", "name": "计算机ETF", "exchange": "sh", "category": "行业", "sub_category": "计算机"},
-    {"symbol": "159998", "name": "计算机ETF", "exchange": "sz", "category": "行业", "sub_category": "计算机"},
-    # 机器人 / 工业母机 (3)
-    {"symbol": "562500", "name": "机器人ETF", "exchange": "sh", "category": "行业", "sub_category": "机器人"},
-    {"symbol": "159770", "name": "机器人ETF", "exchange": "sz", "category": "行业", "sub_category": "机器人"},
-    {"symbol": "159667", "name": "工业母机ETF", "exchange": "sz", "category": "行业", "sub_category": "工业母机"},
-    # 军工 / 航空航天 (3)
-    {"symbol": "512660", "name": "军工ETF", "exchange": "sh", "category": "行业", "sub_category": "军工"},
-    {"symbol": "512810", "name": "军工ETF华宝", "exchange": "sh", "category": "行业", "sub_category": "军工"},
-    {"symbol": "512680", "name": "军工ETF广发", "exchange": "sh", "category": "行业", "sub_category": "军工"},
-    # 新能源车 / 电池 / 光伏 / 储能 (6)
-    {"symbol": "515030", "name": "新能源车ETF", "exchange": "sh", "category": "行业", "sub_category": "新能源车"},
-    {"symbol": "515700", "name": "新能车ETF", "exchange": "sh", "category": "行业", "sub_category": "新能源车"},
-    {"symbol": "159755", "name": "电池ETF", "exchange": "sz", "category": "行业", "sub_category": "电池"},
-    {"symbol": "561910", "name": "电池ETF招商", "exchange": "sh", "category": "行业", "sub_category": "电池"},
-    {"symbol": "515790", "name": "光伏ETF", "exchange": "sh", "category": "行业", "sub_category": "光伏"},
-    {"symbol": "159857", "name": "光伏ETF", "exchange": "sz", "category": "行业", "sub_category": "光伏"},
-    # 医药 / 医疗 / 创新药 / 中药 (6)
-    {"symbol": "512010", "name": "医药ETF", "exchange": "sh", "category": "行业", "sub_category": "医药"},
-    {"symbol": "512170", "name": "医疗ETF", "exchange": "sh", "category": "行业", "sub_category": "医疗"},
-    {"symbol": "159883", "name": "医疗器械ETF", "exchange": "sz", "category": "行业", "sub_category": "医疗器械"},
-    {"symbol": "159992", "name": "创新药ETF", "exchange": "sz", "category": "行业", "sub_category": "创新药"},
-    {"symbol": "515120", "name": "创新药ETF", "exchange": "sh", "category": "行业", "sub_category": "创新药"},
-    {"symbol": "560080", "name": "中药ETF", "exchange": "sh", "category": "行业", "sub_category": "中药"},
-    # 消费 / 白酒 / 食品饮料 / 家电 / 旅游 (6)
-    {"symbol": "159928", "name": "消费ETF", "exchange": "sz", "category": "行业", "sub_category": "消费"},
-    {"symbol": "512690", "name": "酒ETF", "exchange": "sh", "category": "行业", "sub_category": "白酒"},
-    {"symbol": "515170", "name": "食品饮料ETF", "exchange": "sh", "category": "行业", "sub_category": "食品饮料"},
-    {"symbol": "159996", "name": "家电ETF", "exchange": "sz", "category": "行业", "sub_category": "家电"},
-    {"symbol": "159766", "name": "旅游ETF", "exchange": "sz", "category": "行业", "sub_category": "旅游"},
-    {"symbol": "516110", "name": "汽车ETF", "exchange": "sh", "category": "行业", "sub_category": "汽车"},
-    # 金融：券商 / 银行 / 保险非银 (6)
-    {"symbol": "512000", "name": "券商ETF", "exchange": "sh", "category": "行业", "sub_category": "券商"},
-    {"symbol": "512880", "name": "证券ETF", "exchange": "sh", "category": "行业", "sub_category": "券商"},
-    {"symbol": "159842", "name": "券商ETF", "exchange": "sz", "category": "行业", "sub_category": "券商"},
-    {"symbol": "512800", "name": "银行ETF", "exchange": "sh", "category": "行业", "sub_category": "银行"},
-    {"symbol": "515020", "name": "华夏银行ETF", "exchange": "sh", "category": "行业", "sub_category": "银行"},
-    {"symbol": "512070", "name": "证券保险ETF", "exchange": "sh", "category": "行业", "sub_category": "保险非银"},
-    # 周期资源：有色 / 黄金股 / 煤炭 / 钢铁 / 化工 / 稀土 (8)
-    {"symbol": "512400", "name": "有色金属ETF", "exchange": "sh", "category": "行业", "sub_category": "有色"},
-    {"symbol": "517520", "name": "黄金股ETF", "exchange": "sh", "category": "行业", "sub_category": "黄金股"},
-    {"symbol": "159562", "name": "黄金股ETF", "exchange": "sz", "category": "行业", "sub_category": "黄金股"},
-    {"symbol": "515220", "name": "煤炭ETF", "exchange": "sh", "category": "行业", "sub_category": "煤炭"},
-    {"symbol": "515210", "name": "钢铁ETF", "exchange": "sh", "category": "行业", "sub_category": "钢铁"},
-    {"symbol": "159870", "name": "化工ETF", "exchange": "sz", "category": "行业", "sub_category": "化工"},
-    {"symbol": "516020", "name": "化工ETF", "exchange": "sh", "category": "行业", "sub_category": "化工"},
-    {"symbol": "516780", "name": "稀土ETF", "exchange": "sh", "category": "行业", "sub_category": "稀土"},
-    # 公用 / 基建 / 地产 / 建材 / 交运 (5)
-    {"symbol": "159611", "name": "电力ETF", "exchange": "sz", "category": "行业", "sub_category": "电力"},
-    {"symbol": "516970", "name": "基建50ETF", "exchange": "sh", "category": "行业", "sub_category": "基建"},
-    {"symbol": "512200", "name": "房地产ETF", "exchange": "sh", "category": "行业", "sub_category": "地产"},
-    {"symbol": "159745", "name": "建材ETF", "exchange": "sz", "category": "行业", "sub_category": "建材"},
-    {"symbol": "561560", "name": "电力ETF", "exchange": "sh", "category": "行业", "sub_category": "电力"},
-    # 传媒 / 游戏 / 农业 / 环保 (4)
-    {"symbol": "512980", "name": "传媒ETF", "exchange": "sh", "category": "行业", "sub_category": "传媒"},
-    {"symbol": "159869", "name": "游戏ETF", "exchange": "sz", "category": "行业", "sub_category": "游戏"},
-    {"symbol": "159825", "name": "农业ETF", "exchange": "sz", "category": "行业", "sub_category": "农业"},
-    {"symbol": "512580", "name": "环保ETF", "exchange": "sh", "category": "行业", "sub_category": "环保"},
+EASTMONEY_FUNDCODE_URL = "https://fund.eastmoney.com/js/fundcode_search.js"
+TENCENT_QUOTE_URL = "https://qt.gtimg.cn/q="
 
-    # ==================== 2. 宽基与策略 (24只) ====================
-    {"symbol": "510300", "name": "沪深300ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "沪深300"},
-    {"symbol": "510310", "name": "沪深300ETF易方达", "exchange": "sh", "category": "宽基策略", "sub_category": "沪深300"},
-    {"symbol": "159919", "name": "沪深300ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "沪深300"},
-    {"symbol": "159338", "name": "中证A500ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "中证A500"},
-    {"symbol": "512050", "name": "A500ETF基金", "exchange": "sh", "category": "宽基策略", "sub_category": "中证A500"},
-    {"symbol": "510050", "name": "上证50ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "上证50"},
-    {"symbol": "510500", "name": "中证500ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "中证500"},
-    {"symbol": "159922", "name": "中证500ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "中证500"},
-    {"symbol": "512100", "name": "中证1000ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "中证1000"},
-    {"symbol": "159845", "name": "中证1000ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "中证1000"},
-    {"symbol": "563300", "name": "中证2000ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "中证2000"},
-    {"symbol": "159915", "name": "创业板ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "创业板"},
-    {"symbol": "159949", "name": "创业板50ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "创业板50"},
-    {"symbol": "588000", "name": "科创50ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "科创50"},
-    {"symbol": "588080", "name": "科创板50ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "科创50"},
-    {"symbol": "588190", "name": "科创100ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "科创100"},
-    {"symbol": "588300", "name": "双创50ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "双创50"},
-    {"symbol": "159591", "name": "中证A50ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "中证A50"},
-    {"symbol": "159901", "name": "深证100ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "深证100"},
-    {"symbol": "510880", "name": "红利ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "红利"},
-    {"symbol": "512890", "name": "红利低波ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "红利低波"},
-    {"symbol": "515080", "name": "中证红利ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "红利"},
-    {"symbol": "561580", "name": "央企红利ETF", "exchange": "sh", "category": "宽基策略", "sub_category": "央企红利"},
-    {"symbol": "159201", "name": "自由现金流ETF", "exchange": "sz", "category": "宽基策略", "sub_category": "自由现金流"},
+EXCLUDE_NAME_KEYWORDS = (
+    "联接",
+    "货币",
+    "短债",
+    "短融",
+    "国债",
+    "政金债",
+    "地债",
+    "地方债",
+    "城投",
+    "公司债",
+    "同业存单",
+    "科创债",
+    "信用债",
+    "可转债",
+    "债",
+    "基准做市",
+    "快线",
+    "添益",
+    "日利",
+    "保证金",
+    "现金",
+    "理财",
+)
 
-    # ==================== 3. 跨境 (24只：12宽基 + 12行业) ====================
-    # 跨境宽基 (12)
-    {"symbol": "513500", "name": "标普500ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境宽基-标普500"},
-    {"symbol": "159612", "name": "标普500ETF", "exchange": "sz", "category": "跨境", "sub_category": "跨境宽基-标普500"},
-    {"symbol": "513100", "name": "纳指ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境宽基-纳指100"},
-    {"symbol": "159941", "name": "纳指ETF", "exchange": "sz", "category": "跨境", "sub_category": "跨境宽基-纳指100"},
-    {"symbol": "159920", "name": "恒生ETF", "exchange": "sz", "category": "跨境", "sub_category": "跨境宽基-恒生"},
-    {"symbol": "513660", "name": "恒生ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境宽基-恒生"},
-    {"symbol": "510900", "name": "恒生国企ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境宽基-恒生国企"},
-    {"symbol": "513520", "name": "日经ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境宽基-日经225"},
-    {"symbol": "513030", "name": "德国ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境宽基-德国DAX"},
-    {"symbol": "513080", "name": "法国CAC40ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境宽基-法国CAC"},
-    {"symbol": "159687", "name": "亚太精选ETF", "exchange": "sz", "category": "跨境", "sub_category": "跨境宽基-亚太"},
-    {"symbol": "513730", "name": "东南亚科技ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境宽基-东南亚"},
-    # 跨境行业 (12)
-    {"symbol": "513130", "name": "恒生科技ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-恒生科技"},
-    {"symbol": "513180", "name": "恒生科技指数ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-恒生科技"},
-    {"symbol": "513330", "name": "恒生互联网ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-港股互联网"},
-    {"symbol": "513770", "name": "港股互联网ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-港股互联网"},
-    {"symbol": "513060", "name": "恒生医疗ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-恒生医疗"},
-    {"symbol": "513120", "name": "港股创新药ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-港股创新药"},
-    {"symbol": "513690", "name": "港股红利ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-港股红利"},
-    {"symbol": "513950", "name": "恒生红利ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-港股红利"},
-    {"symbol": "513050", "name": "中概互联网ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-中概互联"},
-    {"symbol": "159605", "name": "中概互联ETF", "exchange": "sz", "category": "跨境", "sub_category": "跨境行业-中概互联"},
-    {"symbol": "159509", "name": "纳指科技ETF", "exchange": "sz", "category": "跨境", "sub_category": "跨境行业-纳指科技"},
-    {"symbol": "513230", "name": "港股消费ETF", "exchange": "sh", "category": "跨境", "sub_category": "跨境行业-港股消费"},
+EXCLUDE_FTYPE_KEYWORDS = ("货币", "债券", "固收")
 
-    # ==================== 4. 商品 (8只) ====================
-    {"symbol": "518880", "name": "黄金ETF", "exchange": "sh", "category": "商品", "sub_category": "黄金"},
-    {"symbol": "159934", "name": "黄金ETF", "exchange": "sz", "category": "商品", "sub_category": "黄金"},
-    {"symbol": "159937", "name": "黄金ETF基金", "exchange": "sz", "category": "商品", "sub_category": "黄金"},
-    {"symbol": "518800", "name": "黄金基金ETF", "exchange": "sh", "category": "商品", "sub_category": "黄金"},
-    {"symbol": "518600", "name": "上海金ETF", "exchange": "sh", "category": "商品", "sub_category": "上海金"},
-    {"symbol": "159985", "name": "豆粕ETF", "exchange": "sz", "category": "商品", "sub_category": "农产品期货"},
-    {"symbol": "159981", "name": "能源化工ETF", "exchange": "sz", "category": "商品", "sub_category": "能源化工期货"},
-    {"symbol": "159980", "name": "有色ETF", "exchange": "sz", "category": "商品", "sub_category": "有色期货"},
-]
+SCARCE_KEYWORDS = ("德国", "法国", "沙特", "东南亚", "日经", "豆粕", "能源化工", "有色")
+
+FUND_COMPANIES = sorted(
+    [
+        "华泰柏瑞", "易方达", "华夏", "南方", "广发", "嘉实", "博时", "国泰", "天弘", "鹏华",
+        "工银瑞信", "工银", "富国", "华安", "建信", "汇添富", "招商", "景顺长城", "景顺", "银华",
+        "平安", "华宝", "大成", "万家", "兴业", "海富通", "中银", "国联安", "西藏东财", "东财",
+        "摩根", "浦银安盛", "浦银", "西部利得", "永赢", "前海开源", "方正富邦", "华富", "国寿安保",
+        "中金", "融通", "长城", "长信", "民生加银", "诺安", "泰康", "东兴", "申万菱信", "兴银",
+        "国投瑞银", "浙商", "中泰", "财通", "华商", "中邮", "农银汇理", "交银施罗德", "光大保德信",
+        "上投摩根", "泰达宏利", "宏利", "鑫元", "太平", "红土创新", "同泰", "贝莱德", "东方红",
+        "中欧", "安信", "信达澳亚", "德邦", "国联", "银河", "中信建投", "中信保诚", "汇安", "泓德",
+        "华泰紫金", "中航", "金鹰", "博道", "创金合信", "国海富兰克林", "中融", "兴华", "惠升",
+    ],
+    key=len,
+    reverse=True,
+)
+
+INDEX_ALIASES = {
+    "300": "沪深300",
+    "A500": "中证A500",
+    "500": "中证500",
+    "1000": "中证1000",
+    "2000": "中证2000",
+    "A50": "中证A50",
+    "金": "黄金",
+    "上海金": "黄金",
+    "AI": "人工智能",
+    "新能车": "新能源车",
+    "新能源汽车": "新能源车",
+    "纳指100": "纳斯达克",
+    "纳指": "纳斯达克",
+    "纳斯达克100": "纳斯达克",
+}
+
+CROSS_BORDER_KEYWORDS = (
+    "港股",
+    "恒生",
+    "H股",
+    "香港",
+    "纳指",
+    "纳斯达克",
+    "标普",
+    "道琼斯",
+    "美股",
+    "美国",
+    "日经",
+    "东京",
+    "日本",
+    "德国",
+    "法国",
+    "欧洲",
+    "英国",
+    "印度",
+    "越南",
+    "沙特",
+    "中韩",
+    "东南亚",
+    "亚太",
+    "全球",
+    "海外",
+    "中概",
+    "中国互联",
+    "跨境",
+    "富时中国",
+)
+
+SECTOR_KEYWORDS = (
+    "芯片",
+    "半导体",
+    "人工智能",
+    "AI",
+    "医药",
+    "医疗",
+    "创新药",
+    "中药",
+    "生物",
+    "新能源",
+    "新能车",
+    "电池",
+    "储能",
+    "光伏",
+    "军工",
+    "国防",
+    "银行",
+    "证券",
+    "券商",
+    "保险",
+    "金融",
+    "消费",
+    "酒",
+    "食品",
+    "有色",
+    "稀土",
+    "软件",
+    "计算机",
+    "通信",
+    "5G",
+    "机器人",
+    "汽车",
+    "智能",
+    "电力",
+    "电网",
+    "煤炭",
+    "化工",
+    "钢铁",
+    "地产",
+    "传媒",
+    "游戏",
+    "农业",
+    "养殖",
+    "畜牧",
+    "卫星",
+    "航空",
+    "制造",
+    "工业",
+    "基建",
+    "物流",
+    "旅游",
+    "影视",
+    "教育",
+    "环保",
+    "碳中和",
+    "黄金股",
+    "信创",
+    "算力",
+    "云计算",
+    "大数据",
+    "电子",
+    "家电",
+    "机械",
+)
+
+BROAD_KEYWORDS = (
+    "沪深300",
+    "300ETF",
+    "上证50",
+    "中证500",
+    "500ETF",
+    "中证1000",
+    "1000ETF",
+    "中证2000",
+    "2000ETF",
+    "国证2000",
+    "A500",
+    "A50",
+    "A100",
+    "中证100",
+    "中证800",
+    "上证180",
+    "上证380",
+    "上证指数",
+    "深证100",
+    "深证50",
+    "深证成指",
+    "创业板",
+    "科创50",
+    "科创100",
+    "科创200",
+    "科创综指",
+    "科创成长",
+    "双创",
+    "科创创业",
+    "北证",
+    "超大盘",
+    "中小100",
+    "红利",
+    "高股息",
+    "现金流",
+    "价值",
+    "成长",
+    "质量",
+    "低波",
+    "增强",
+    "国企",
+    "央企",
+    "MSCI",
+)
+
+
+def _make_session() -> requests.Session:
+    """Create a requests.Session bypassing system proxy with standard UA."""
+    sess = requests.Session()
+    sess.trust_env = False
+    sess.headers.update({"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    return sess
+
+
+def normalize_index_key(name: str) -> str:
+    """Strip fund-company names and ETF suffix to obtain a canonical index/theme key."""
+    s = name
+    idx = s.find("ETF")
+    if idx > 0:
+        s = s[:idx]
+    for comp in FUND_COMPANIES:
+        s = s.replace(comp, "")
+    s = re.sub(r"\s+", "", s).upper()
+    return INDEX_ALIASES.get(s, s)
+
+
+def discover_market_etfs(timeout: int = 20) -> list[dict[str, str]]:
+    """Discover all SH/SZ listed equity/cross-border/commodity ETFs from Eastmoney."""
+    sess = _make_session()
+    resp = sess.get(EASTMONEY_FUNDCODE_URL, timeout=timeout)
+    resp.raise_for_status()
+    m = re.search(r"var\s+r\s*=\s*(\[.*\]);", resp.text, re.S)
+    if not m:
+        raise RuntimeError("Failed to parse fundcode_search.js payload")
+    raw = json.loads(m.group(1))
+
+    discovered: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for row in raw:
+        if len(row) < 4:
+            continue
+        code = str(row[0]).strip()
+        name = str(row[2]).strip()
+        ftype = str(row[3]).strip()
+        if not code.startswith(("51", "56", "58", "159")) or "ETF" not in name:
+            continue
+        if any(k in name for k in EXCLUDE_NAME_KEYWORDS):
+            continue
+        if any(k in ftype for k in EXCLUDE_FTYPE_KEYWORDS):
+            continue
+        if code in seen:
+            continue
+        seen.add(code)
+        ex = "sz" if code.startswith("159") else "sh"
+        discovered.append(
+            {
+                "symbol": code,
+                "exchange": ex,
+                "eastmoney_name": name,
+                "ftype": ftype,
+            }
+        )
+    return discovered
+
+
+def fetch_live_quotes_and_dedupe_indices(
+    candidates: list[dict[str, str]],
+    min_turnover_wan: float = 300.0,
+    min_scarce_turnover_wan: float = 100.0,
+    batch_size: int = 60,
+    timeout: int = 15,
+) -> tuple[list[dict[str, Any]], int]:
+    """Fetch Tencent live quotes, apply gentle liquidity floor, and keep best-liquid ETF per unique index."""
+    sess = _make_session()
+    by_full = {f"{c['exchange']}{c['symbol']}": c for c in candidates}
+    keys = list(by_full.keys())
+
+    live_rows: list[dict[str, Any]] = []
+    for i in range(0, len(keys), batch_size):
+        batch = keys[i : i + batch_size]
+        url = TENCENT_QUOTE_URL + ",".join(batch)
+        resp = sess.get(url, timeout=timeout)
+        resp.raise_for_status()
+        for line in resp.text.strip().splitlines():
+            if "=" not in line:
+                continue
+            left, right = line.split("=", 1)
+            full = left.replace("v_", "").strip()
+            item = by_full.get(full)
+            if item is None:
+                continue
+            parts = right.strip('" ;').split("~")
+            if len(parts) <= 37:
+                continue
+            tname = parts[1].strip()
+            try:
+                price = float(parts[3] or 0.0)
+            except ValueError:
+                price = 0.0
+            try:
+                turn_wan = float(parts[37] or 0.0)
+            except ValueError:
+                turn_wan = 0.0
+            if not tname or price <= 0.0 or turn_wan <= 0.0:
+                continue
+
+            is_scarce = item["ftype"] in ("指数型-其他", "指数型-海外股票") or any(
+                k in tname for k in SCARCE_KEYWORDS
+            )
+            floor = min_scarce_turnover_wan if is_scarce else min_turnover_wan
+            if turn_wan < floor:
+                continue
+
+            live_rows.append(
+                {
+                    "symbol": item["symbol"],
+                    "exchange": item["exchange"],
+                    "name": tname,
+                    "ftype": item["ftype"],
+                    "price": price,
+                    "turnover_wan": turn_wan,
+                    "index_key": normalize_index_key(tname),
+                }
+            )
+        time.sleep(0.05)
+
+    live_rows.sort(key=lambda r: r["turnover_wan"], reverse=True)
+    unique_by_index: dict[str, dict[str, Any]] = {}
+    for row in live_rows:
+        idx_key = row["index_key"]
+        if idx_key not in unique_by_index:
+            unique_by_index[idx_key] = row
+
+    return list(unique_by_index.values()), len(live_rows)
+
+
+def classify_etf(name: str, ftype: str) -> tuple[str, str]:
+    """Classify an ETF into (category, sub_category) from its live name and Eastmoney ftype."""
+    idx = name.find("ETF")
+    sub = name[:idx].strip() if idx > 0 else name.strip()
+    if not sub:
+        sub = name.strip()
+
+    # 1. Commodity futures ETFs
+    if ftype == "指数型-其他" or (
+        any(k in name for k in ("黄金", "上海金", "豆粕", "能源化工", "有色期货", "白银"))
+        and "股" not in name
+        and "金属" not in name
+    ):
+        if "黄金" in name or "上海金" in name or "金ETF" in name:
+            return "商品", "黄金"
+        if "豆粕" in name:
+            return "商品", "豆粕"
+        if "能源化工" in name:
+            return "商品", "能源化工"
+        if "有色" in name:
+            return "商品", "有色期货"
+        return "商品", sub
+
+    # 2. Cross-border ETFs (HK / US / Global)
+    if ftype == "指数型-海外股票" or any(k in name for k in CROSS_BORDER_KEYWORDS):
+        return "跨境", sub
+
+    # 3. Broad-based & Strategy ETFs (exclude sector/theme ETFs)
+    has_sector = any(k in name for k in SECTOR_KEYWORDS)
+    if not has_sector and any(k in name for k in BROAD_KEYWORDS):
+        return "宽基策略", sub
+
+    # 4. Industry / Sector / Theme ETFs
+    return "行业", sub
 
 
 def load_universe(path: Path | str = DEFAULT_UNIVERSE_PATH) -> list[dict[str, str]]:
@@ -183,12 +416,275 @@ def save_universe(etfs: list[dict[str, str]], path: Path | str = DEFAULT_UNIVERS
     return p
 
 
+def _corr_stats(corr_mat: pd.DataFrame, symbols: list[str]) -> dict[str, Any]:
+    """Compute pairwise correlation summary statistics for a symbol list."""
+    sub = corr_mat.loc[symbols, symbols].to_numpy(dtype="float64")
+    iu = np.triu_indices_from(sub, k=1)
+    pairs = sub[iu]
+    pairs = pairs[~np.isnan(pairs)]
+    if len(pairs) == 0:
+        return {
+            "pairs_ge_095": 0,
+            "pairs_ge_093": 0,
+            "pairs_ge_090": 0,
+            "max_corr": 0.0,
+            "mean_corr": 0.0,
+        }
+    return {
+        "pairs_ge_095": int((pairs >= 0.95).sum()),
+        "pairs_ge_093": int((pairs >= 0.93).sum()),
+        "pairs_ge_090": int((pairs >= 0.90).sum()),
+        "max_corr": round(float(np.max(np.abs(pairs))), 4),
+        "mean_corr": round(float(np.mean(pairs)), 4),
+    }
+
+
+def _cluster_category_pick(
+    items: list[dict[str, Any]],
+    corr_mat: pd.DataFrame,
+    target_k: int,
+    linkage_method: str = "average",
+) -> list[dict[str, Any]]:
+    """Hierarchically cluster `items` by d = 1 - corr into `target_k` clusters, picking 1 rep per cluster."""
+    if len(items) <= target_k:
+        return list(items)
+
+    syms = [it["symbol"] for it in items]
+    sub_corr = corr_mat.loc[syms, syms].to_numpy(dtype="float64")
+    sub_corr = np.nan_to_num(sub_corr, nan=0.0)
+    sub_corr = np.clip(sub_corr, -1.0, 1.0)
+    dist = 1.0 - sub_corr
+    np.fill_diagonal(dist, 0.0)
+    dist = 0.5 * (dist + dist.T)
+    dist = np.clip(dist, 0.0, 2.0)
+
+    condensed = squareform(dist, checks=False)
+    Z = linkage(condensed, method=linkage_method)
+    labels = fcluster(Z, t=target_k, criterion="maxclust")
+
+    clusters: dict[int, list[dict[str, Any]]] = {}
+    for item, lbl in zip(items, labels):
+        clusters.setdefault(int(lbl), []).append(item)
+
+    reps: list[dict[str, Any]] = []
+    for lbl in sorted(clusters.keys()):
+        group = sorted(clusters[lbl], key=lambda x: x["turnover_wan"], reverse=True)
+        reps.append(group[0])
+    return reps
+
+
+def select_uncorrelated_universe(
+    target_count: int = 120,
+    lookback_days: int = 400,
+    min_periods: int = 45,
+    min_history_bars: int = 60,
+    hard_corr_cap: float = 0.93,
+    cache_dir: Path | str = ROOT_DIR / "data" / "cache",
+    max_workers: int = 8,
+) -> dict[str, Any]:
+    """Full-market index-deduped discovery + hierarchical clustering into 120 constituent-diverse ETFs."""
+    from src.data.cleaner import clean_ohlcv, load_ohlcv
+    from src.data.fetcher import FQKLINE_PROXY_URL, _parse_tencent_bars, _request_json
+
+    discovered = discover_market_etfs()
+    unique_candidates, live_passed_count = fetch_live_quotes_and_dedupe_indices(discovered)
+
+    candidates: list[dict[str, Any]] = []
+    for row in unique_candidates:
+        cat, sub = classify_etf(row["name"], row["ftype"])
+        candidates.append(
+            {
+                "symbol": row["symbol"],
+                "name": row["name"],
+                "exchange": row["exchange"],
+                "category": cat,
+                "sub_category": sub,
+                "turnover_wan": row["turnover_wan"],
+                "index_key": row["index_key"],
+            }
+        )
+
+    def _load_or_fetch_1d(item: dict[str, Any]) -> dict[str, Any]:
+        sym = item["symbol"]
+        ex = item["exchange"]
+        try:
+            df_1d = load_ohlcv(sym, "1d", cache_dir=cache_dir)
+            if df_1d is None or df_1d.empty:
+                time.sleep(0.08)
+                full = f"{ex}{sym}"
+                j = _request_json(
+                    FQKLINE_PROXY_URL,
+                    {"param": f"{full},day,,,450,hfq"},
+                    retries=4,
+                )
+                d_data = j.get("data", {}).get(full, {})
+                rows = d_data.get("hfqday") or d_data.get("day") or []
+                raw_df = _parse_tencent_bars(rows, sym, is_hourly=False)
+                df_1d = clean_ohlcv(raw_df, sym, "1d") if not raw_df.empty else raw_df
+            return {
+                "etf": item,
+                "d_bars": len(df_1d) if df_1d is not None else 0,
+                "df_1d": df_1d,
+            }
+        except Exception as exc:
+            logger.warning("Candidate %s (%s) 1d fetch failed: %s", sym, item["name"], exc)
+            return {"etf": item, "d_bars": 0, "df_1d": None}
+
+    loaded: list[dict[str, Any]] = []
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(_load_or_fetch_1d, c) for c in candidates]
+        for fut in as_completed(futs):
+            loaded.append(fut.result())
+
+    active = [
+        r for r in loaded if r["d_bars"] >= min_history_bars and r["df_1d"] is not None
+    ]
+    if len(active) < target_count:
+        raise RuntimeError(f"Only {len(active)} active candidates (>= {min_history_bars} bars), need {target_count}")
+
+    closes: dict[str, pd.Series] = {}
+    for r in active:
+        sym = r["etf"]["symbol"]
+        s_close = r["df_1d"].set_index("timestamp")["close"].tail(lookback_days + 1)
+        closes[sym] = np.log(s_close).diff().dropna()
+
+    ret_df = pd.DataFrame(closes)
+    cov_mat = ret_df.cov(min_periods=min_periods)
+    corr_mat = ret_df.corr(min_periods=min_periods)
+
+    active_items = [r["etf"] for r in active]
+    all_active_syms = [e["symbol"] for e in active_items]
+    before_stats = _corr_stats(corr_mat, all_active_syms)
+
+    # Group active unique-index ETFs by category
+    by_cat: dict[str, list[dict[str, Any]]] = {"商品": [], "跨境": [], "宽基策略": [], "行业": []}
+    for it in active_items:
+        by_cat.setdefault(it["category"], []).append(it)
+
+    # Commodity: keep at most 1 per commodity sub_category (max 6)
+    seen_comm: set[str] = set()
+    comm_picked: list[dict[str, Any]] = []
+    for it in sorted(by_cat["商品"], key=lambda x: x["turnover_wan"], reverse=True):
+        if it["sub_category"] not in seen_comm:
+            seen_comm.add(it["sub_category"])
+            comm_picked.append(it)
+            if len(comm_picked) >= 6:
+                break
+
+    # Target quotas: 商品(4~6), 跨境(22~26 -> 24), 宽基策略(20~22 -> 21), 行业(remainder -> ~71)
+    k_cross = min(24, len(by_cat["跨境"]))
+    k_broad = min(21, len(by_cat["宽基策略"]))
+    k_ind = target_count - len(comm_picked) - k_cross - k_broad
+
+    cross_picked = _cluster_category_pick(by_cat["跨境"], corr_mat, k_cross)
+    broad_picked = _cluster_category_pick(by_cat["宽基策略"], corr_mat, k_broad)
+    ind_picked = _cluster_category_pick(by_cat["行业"], corr_mat, k_ind)
+
+    selected_items = comm_picked + cross_picked + broad_picked + ind_picked
+    selected_syms = {e["symbol"] for e in selected_items}
+
+    # Enforce hard correlation cap (< 0.93 across all pairs): iteratively swap out lower-turnover violator
+    pool_by_cat = {
+        cat: sorted(items, key=lambda x: x["turnover_wan"], reverse=True)
+        for cat, items in by_cat.items()
+    }
+    for _ in range(50):
+        syms_list = [e["symbol"] for e in selected_items]
+        sub = corr_mat.loc[syms_list, syms_list].to_numpy(dtype="float64")
+        np.fill_diagonal(sub, 0.0)
+        max_idx = np.unravel_index(np.nanargmax(np.abs(sub)), sub.shape)
+        max_val = abs(float(sub[max_idx]))
+        if max_val < hard_corr_cap:
+            break
+
+        i, j = max_idx
+        drop_idx = i if selected_items[i]["turnover_wan"] < selected_items[j]["turnover_wan"] else j
+        dropped = selected_items[drop_idx]
+        cat = dropped["category"]
+        other_syms = [e["symbol"] for idx_e, e in enumerate(selected_items) if idx_e != drop_idx]
+
+        # Find best replacement in same category with lowest max_corr to existing selected
+        best_rep = None
+        best_score = 999.0
+        for cand in pool_by_cat.get(cat, []):
+            csym = cand["symbol"]
+            if csym in selected_syms:
+                continue
+            if cat == "商品" and cand["sub_category"] in {e["sub_category"] for e in selected_items if e["category"] == "商品" and e["symbol"] != dropped["symbol"]}:
+                continue
+            c_corrs = [
+                abs(float(corr_mat.loc[csym, osym]))
+                for osym in other_syms
+                if not np.isnan(corr_mat.loc[csym, osym])
+            ]
+            c_max = max(c_corrs) if c_corrs else 0.0
+            if c_max < hard_corr_cap and c_max < best_score:
+                best_score = c_max
+                best_rep = cand
+
+        if best_rep is None:
+            raise RuntimeError(f"Cannot resolve corr >= {hard_corr_cap} for {dropped['symbol']} ({dropped['name']})")
+
+        selected_syms.remove(dropped["symbol"])
+        selected_syms.add(best_rep["symbol"])
+        selected_items[drop_idx] = best_rep
+
+    selected_items.sort(key=lambda x: x["turnover_wan"], reverse=True)
+    final_syms = [e["symbol"] for e in selected_items]
+    after_stats = _corr_stats(corr_mat, final_syms)
+    if after_stats["max_corr"] >= hard_corr_cap or after_stats["pairs_ge_093"] > 0:
+        raise RuntimeError(f"Hard correlation cap violated: {after_stats}")
+
+    clean_universe = [
+        {
+            "symbol": e["symbol"],
+            "name": e["name"],
+            "exchange": e["exchange"],
+            "category": e["category"],
+            "sub_category": e["sub_category"],
+        }
+        for e in selected_items
+    ]
+
+    return {
+        "selected": clean_universe,
+        "selected_with_turnover": selected_items,
+        "discovered_count": len(discovered),
+        "live_passed_count": live_passed_count,
+        "candidate_count": len(candidates),
+        "active_count": len(active),
+        "before_stats": before_stats,
+        "after_stats": after_stats,
+        "category_counts": validate_universe_counts(clean_universe),
+        "cov_shape": list(cov_mat.shape),
+    }
+
+
+def cleanup_unused_cache(
+    etfs: list[dict[str, str]],
+    cache_dir: Path | str = ROOT_DIR / "data" / "cache",
+) -> dict[str, int]:
+    """Remove cached parquet/csv files for symbols no longer in the active universe."""
+    keep = {e["symbol"] for e in etfs}
+    removed: dict[str, int] = {}
+    base = Path(cache_dir)
+    for tf in ("1d", "1w", "1h"):
+        tf_dir = base / tf
+        count = 0
+        if tf_dir.exists():
+            for fp in tf_dir.iterdir():
+                if fp.is_file() and fp.suffix in (".parquet", ".csv") and fp.stem not in keep:
+                    fp.unlink()
+                    count += 1
+        removed[tf] = count
+    return removed
+
+
 def _check_single_etf(etf: dict[str, str], timeout: int = 12) -> dict[str, Any]:
     """Verify a single ETF against Tencent Finance quote, daily, weekly, and 1h endpoints."""
     sym = etf["symbol"]
     full = f"{etf['exchange']}{sym}"
-    s = requests.Session()
-    s.trust_env = False
+    s = _make_session()
     res: dict[str, Any] = {
         "symbol": sym,
         "full": full,
@@ -258,7 +754,7 @@ def verify_universe(etfs: list[dict[str, str]], max_workers: int = 8) -> list[di
 
 
 def validate_universe_counts(etfs: list[dict[str, str]]) -> dict[str, int]:
-    """Validate exact counts: 120 total, no duplicates, category breakdown."""
+    """Validate exact counts: no duplicates, category breakdown."""
     symbols = [e["symbol"] for e in etfs]
     if len(symbols) != len(set(symbols)):
         dups = [s for s in symbols if symbols.count(s) > 1]
@@ -273,20 +769,40 @@ def validate_universe_counts(etfs: list[dict[str, str]]) -> dict[str, int]:
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="Manage and verify 120-ETF universe")
-    parser.add_argument("--init", action="store_true", help="Write curated universe to config/etf_universe.json")
-    parser.add_argument("--verify", action="store_true", help="Verify all ETFs via Tencent Finance")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
+    parser = argparse.ArgumentParser(description="Discover, index-dedupe, cluster, and verify 120-ETF universe")
+    parser.add_argument("--select", action="store_true", help="Run full-market discovery + hierarchical clustering and save config/etf_universe.json")
+    parser.add_argument("--verify", action="store_true", help="Verify all ETFs in config/etf_universe.json via Tencent Finance")
     args = parser.parse_args()
 
-    counts = validate_universe_counts(CURATED_ETFS)
-    print(f"Curated total={len(CURATED_ETFS)}, breakdown={counts}")
-
-    if args.init:
-        out = save_universe(CURATED_ETFS)
-        print(f"Saved universe to {out}")
+    if args.select:
+        report = select_uncorrelated_universe()
+        out = save_universe(report["selected"])
+        removed = cleanup_unused_cache(report["selected"])
+        print(
+            f"Saved {len(report['selected'])} ETFs to {out} "
+            f"(discovered={report['discovered_count']}, live_passed={report['live_passed_count']}, "
+            f"unique_indices={report['candidate_count']}, active={report['active_count']}, cov_shape={report['cov_shape']})"
+        )
+        print(f"Before (all active): {report['before_stats']}")
+        print(f"After  (120 picked): {report['after_stats']}")
+        print(f"Category breakdown: {report['category_counts']}")
+        print(f"Cleaned unused cache files: {removed}")
+        print("Top 15 selected by live turnover:")
+        for idx, item in enumerate(report["selected_with_turnover"][:15], 1):
+            print(
+                f"  {idx:2d}. {item['symbol']} {item['name']} "
+                f"[{item['category']}/{item['sub_category']}] "
+                f"turnover={item['turnover_wan']:.0f}万"
+            )
+        print("Niche/Classic check:")
+        for kw in ("588170", "豆粕", "能源化工", "有色", "德国", "法国", "沙特", "东南亚", "稀土", "畜牧", "旅游", "影视", "工程机械", "黄金股", "卫星", "工业母机", "通用航空"):
+            hits = [f"{it['symbol']} {it['name']}" for it in report["selected_with_turnover"] if kw in it["symbol"] or kw in it["name"]]
+            if hits:
+                print(f"  [{kw}]: {hits}")
 
     if args.verify:
-        target = load_universe() if DEFAULT_UNIVERSE_PATH.exists() and not args.init else CURATED_ETFS
+        target = load_universe()
         res = verify_universe(target)
         bad = [r for r in res if not r["ok"]]
         low_h = [r for r in res if r["ok"] and r["h_bars"] < 250]

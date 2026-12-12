@@ -30,6 +30,7 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 SETTINGS_PATH = ROOT_DIR / "config" / "settings.json"
 FQKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/fqkline/get"
 FQKLINE_FALLBACK_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
+FQKLINE_PROXY_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 
 _thread_local = threading.local()
@@ -64,7 +65,7 @@ def _request_json(
     last_exc: Exception | None = None
     urls = [url]
     if url == FQKLINE_URL:
-        urls.append(FQKLINE_FALLBACK_URL)
+        urls.extend([FQKLINE_PROXY_URL, FQKLINE_FALLBACK_URL])
     for attempt in range(retries):
         target_url = urls[attempt % len(urls)]
         try:
