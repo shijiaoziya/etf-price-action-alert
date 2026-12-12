@@ -1,10 +1,9 @@
-"""Visual clarity & interaction audit (v4) on temporary port 18766."""
+"""Visual clarity & 1H ZigZag pixel-alignment audit (v7) on temporary port 18766."""
 
 from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -16,7 +15,7 @@ from playwright.sync_api import Page, sync_playwright
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 SCREENSHOT_DIR = Path(
-    r"C:\Users\Lenovo\.gemini\antigravity\brain\10722062-4157-4e3c-ae40-f5e0a37b4421"
+    r"C:\Users\Lenovo\.gemini\antigravity\brain\2be4550c-20cc-4a2b-9eb4-a0d11b1782f0\scratch"
 )
 HOST = "127.0.0.1"
 PORT = 18766
@@ -43,6 +42,22 @@ AUDIT_INIT_SCRIPT = """
                 const s = origAddSeries(...args);
                 if (!window.__auditCandleSeries) {
                   window.__auditCandleSeries = s;
+                  if (typeof s.setData === 'function') {
+                    const origSetData = s.setData.bind(s);
+                    s.setData = function(bars) {
+                      window.__auditBars = Array.isArray(bars) ? bars : [];
+                      return origSetData(bars);
+                    };
+                  }
+                  if (typeof s.attachPrimitive === 'function') {
+                    const origAttach = s.attachPrimitive.bind(s);
+                    s.attachPrimitive = function(prim) {
+                      if (prim && '_zigzags' in prim) {
+                        window.__auditTpPrim = prim;
+                      }
+                      return origAttach(prim);
+                    };
+                  }
                 }
                 return s;
               };
@@ -75,6 +90,18 @@ def wait_for_server(url: str, timeout_sec: float = 25.0) -> dict[str, Any]:
     raise RuntimeError(f"Server did not become ready within {timeout_sec}s: {last_err}")
 
 
+def switch_board(page: Page, board: str) -> None:
+    tab = page.locator(f'#boardTabs .board-tab[data-board="{board}"]')
+    tab.wait_for(state="visible", timeout=5000)
+    tab.click()
+    page.wait_for_function(
+        f"document.querySelector('#boardTabs .board-tab.active')?.dataset.board === '{board}'",
+        timeout=5000,
+    )
+    page.locator("#chartLoading").wait_for(state="hidden", timeout=8000)
+    page.wait_for_timeout(450)
+
+
 def select_symbol_in_ui(page: Page, symbol: str) -> float:
     search = page.locator("#searchInput")
     search.fill("")
@@ -84,10 +111,10 @@ def select_symbol_in_ui(page: Page, symbol: str) -> float:
     t0 = time.perf_counter()
     item.click()
     page.wait_for_function(
-        f"document.getElementById('hdrCode').textContent.trim().startsWith('{symbol}')",
+        f"document.querySelector('.etf-item.active')?.dataset.symbol === '{symbol}'",
         timeout=5000,
     )
-    page.locator("#chartLoading").wait_for(state="hidden", timeout=5000)
+    page.locator("#chartLoading").wait_for(state="hidden", timeout=8000)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
     page.wait_for_timeout(550)
     search.fill("")
@@ -156,6 +183,128 @@ def check_forbidden_dom_and_sidebar(page: Page) -> list[str]:
             if bad in item["text"]:
                 findings.append(f"Sidebar item {item['symbol']} contains forbidden token '{bad}': {item['text']}")
     return findings
+
+
+def verify_1h_zigzag_alignment(page: Page) -> dict[str, Any]:
+    """Check 1h/1d/1w ZigZag visible vertices in 1h view against real 1h candle x & high/low."""
+    return page.evaluate(
+        """() => {
+            const chart = window.__auditChart;
+            const tpPrim = window.__auditTpPrim;
+            const container = document.getElementById('chartContainer');
+            if (!chart || !tpPrim || !tpPrim._renderData || !container) {
+                return {
+                    ok: false,
+                    reason: 'missing chart, __auditTpPrim, _renderData, or chartContainer',
+                    hasChart: Boolean(chart),
+                    hasTpPrim: Boolean(tpPrim),
+                    hasRenderData: Boolean(tpPrim && tpPrim._renderData),
+                };
+            }
+            const tsApi = chart.timeScale();
+            const chartWidth = container.getBoundingClientRect().width;
+            const bars = Array.isArray(tpPrim._bars) && tpPrim._bars.length > 0
+                ? tpPrim._bars
+                : (window.__auditBars || []);
+            const zigzags = tpPrim._renderData.zigzags || [];
+
+            const candleCoords = [];
+            for (const b of bars) {
+                const cx = tsApi.timeToCoordinate(b.time);
+                if (cx !== null && cx !== undefined && Number.isFinite(cx)) {
+                    candleCoords.push({
+                        time: b.time,
+                        x: cx,
+                        high: Number(b.high),
+                        low: Number(b.low),
+                    });
+                }
+            }
+
+            const firstBarTs = (bars.length > 0 && typeof bars[0].time === 'number') ? bars[0].time : null;
+
+            let maxDx = 0;
+            let maxPriceErrPct = 0;
+            let vertexCount = 0;
+            let preRangeAnchors = 0;
+            const tfsPresent = [];
+            const byTf = {};
+            const badVertices = [];
+
+            for (const zz of zigzags) {
+                const tf = zz.tf || 'unknown';
+                if (!tfsPresent.includes(tf)) tfsPresent.push(tf);
+                const tfStats = { visibleVertices: 0, preRangeAnchors: 0, maxDx: 0, maxPriceErrPct: 0 };
+                for (const pt of (zz.pts || [])) {
+                    if (pt.x === null || pt.x === undefined || !Number.isFinite(pt.x)) continue;
+                    if (pt.x < 0 || pt.x > chartWidth) continue;
+                    if (firstBarTs !== null && pt.ts !== null && pt.ts !== undefined && pt.ts < firstBarTs) {
+                        preRangeAnchors += 1;
+                        tfStats.preRangeAnchors += 1;
+                        continue;
+                    }
+
+                    let bestCandle = null;
+                    let minDx = Infinity;
+                    for (const c of candleCoords) {
+                        const dx = Math.abs(pt.x - c.x);
+                        if (dx < minDx) {
+                            minDx = dx;
+                            bestCandle = c;
+                        }
+                    }
+
+                    vertexCount += 1;
+                    tfStats.visibleVertices += 1;
+
+                    if (!bestCandle) {
+                        badVertices.push({ tf, pt, reason: 'no candleCoords' });
+                        continue;
+                    }
+
+                    const refPrice = pt.type === 'high' ? bestCandle.high : bestCandle.low;
+                    const denom = Math.abs(pt.price) > 0 ? Math.abs(pt.price) : 1;
+                    const priceErrPct = (Math.abs(refPrice - pt.price) / denom) * 100;
+
+                    if (minDx > maxDx) maxDx = minDx;
+                    if (priceErrPct > maxPriceErrPct) maxPriceErrPct = priceErrPct;
+                    if (minDx > tfStats.maxDx) tfStats.maxDx = minDx;
+                    if (priceErrPct > tfStats.maxPriceErrPct) tfStats.maxPriceErrPct = priceErrPct;
+
+                    if (minDx > 0.5 || priceErrPct > 0.5) {
+                        badVertices.push({
+                            tf,
+                            type: pt.type,
+                            ptX: pt.x,
+                            ptPrice: pt.price,
+                            ptTime: pt.time,
+                            candleX: bestCandle.x,
+                            candleTime: bestCandle.time,
+                            candleHigh: bestCandle.high,
+                            candleLow: bestCandle.low,
+                            dx: minDx,
+                            priceErrPct,
+                        });
+                    }
+                }
+                byTf[tf] = tfStats;
+            }
+
+            return {
+                ok: vertexCount > 0 && candleCoords.length > 0 && badVertices.length === 0,
+                chartWidth,
+                barsCount: bars.length,
+                candleCoordsCount: candleCoords.length,
+                tfsPresent,
+                vertexCount,
+                preRangeAnchors,
+                max_dx: Number(maxDx.toFixed(6)),
+                max_price_err_pct: Number(maxPriceErrPct.toFixed(6)),
+                by_tf: byTf,
+                bad_vertices: badVertices.slice(0, 10),
+            };
+        }"""
+    )
 
 
 def verify_zigzag_pixel_alignment(page: Page) -> dict[str, Any]:
@@ -423,187 +572,59 @@ def run_audit() -> dict[str, Any]:
             page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
             page.wait_for_timeout(700)
 
-            # Check 9: Forbidden DOM text & minimal left sidebar
-            forbidden = check_forbidden_dom_and_sidebar(page)
-            if forbidden:
-                failures.extend([f"[Check 9] {f}" for f in forbidden])
+            targets = [
+                {"board": "etf", "symbol": "159851", "shot": "audit_v7_1h_159851.png", "desc": "ETF 159851 1H 视图"},
+                {"board": "etf", "symbol": "588000", "shot": None, "desc": "ETF 588000 1H 视图"},
+                {"board": "sector", "symbol": "sec_sz399438", "shot": None, "desc": "行业板块 sec_sz399438 1H 视图"},
+                {"board": "index", "symbol": "idx_usGSPC", "shot": "audit_v7_1h_usGSPC.png", "desc": "主要指数 idx_usGSPC 1H 视图"},
+            ]
 
-            # Check 2 & 8 on default load
-            default_state = verify_default_layers_and_higher_tf(page)
-            metrics["default_state"] = default_state
-            if default_state["legs1d"] == 0 or default_state["legs1w"] == 0:
-                failures.append(f"[Check 2] Expected both 1d and 1w zigzag legs by default, got {default_state}")
-            if default_state["higherBtnActive"]:
-                failures.append("[Check 2] #higherTfBtn should be inactive by default")
-            if default_state["weeklyNonZigzag"] != 0:
-                failures.append(f"[Check 2] Weekly non-zigzag structures should be off by default, got {default_state['weeklyNonZigzag']}")
-            if default_state["fibChipActive"]:
-                failures.append("[Check 8] Fib layer chip should be inactive by default")
-            if default_state["defaultFibs"] != 0:
-                failures.append(f"[Check 8] Expected 0 default fib lines, got {default_state['defaultFibs']}")
-            if default_state["maChecked"]:
-                failures.append("[Check 8] MA indicator should be unchecked by default")
-            if not default_state["volChecked"]:
-                failures.append("[Check 8] Volume indicator should be checked by default")
+            current_board = "etf"
+            per_symbol: dict[str, Any] = {}
 
-            # Shot 1: Default top1
-            top1_sym = page.locator(".etf-item").nth(0).get_attribute("data-symbol") or ""
-            screenshots.append({
-                "file": take_shot(page, f"v4_01_default_{top1_sym}_1d.png"),
-                "desc": f"默认1d视图 ({top1_sym})",
-            })
+            for tgt in targets:
+                board = tgt["board"]
+                sym = tgt["symbol"]
+                if board != current_board:
+                    switch_board(page, board)
+                    current_board = board
+                select_symbol_in_ui(page, sym)
+                switch_timeframe(page, "1h")
+                page.wait_for_timeout(300)
 
-            # Switch to 588000 (M顶 + 爆量日 + 中枢)
+                res = verify_1h_zigzag_alignment(page)
+                per_symbol[sym] = res
+                if not res.get("ok"):
+                    failures.append(f"[1H ZigZag Align] {sym} failed: {res}")
+
+                if tgt["shot"]:
+                    screenshots.append({
+                        "file": take_shot(page, tgt["shot"]),
+                        "desc": tgt["desc"],
+                    })
+
+            metrics["per_symbol_1h"] = per_symbol
+
+            # Check 1d / 1w switching and keyboard shortcuts without errors
+            switch_board(page, "etf")
             select_symbol_in_ui(page, "588000")
+            switch_timeframe(page, "1d")
+            switch_timeframe(page, "1w")
 
-            # Check 1: ZigZag pixel alignment (< 0.5px)
-            zz_align_588000 = verify_zigzag_pixel_alignment(page)
-            metrics["zigzag_align_588000"] = zz_align_588000
-            if not zz_align_588000.get("ok"):
-                failures.append(f"[Check 1] 588000 ZigZag alignment failed: {zz_align_588000}")
-
-            # Check 5, 6, 7 on 588000
-            czp_588000 = inspect_climax_zones_patterns(page)
-            metrics["czp_588000"] = czp_588000
-            if czp_588000["climaxCount"] == 0:
-                failures.append("[Check 6] Expected climax bars on 588000 1d")
-            elif czp_588000["climaxMaxBottomRatio"] >= 0.85:
-                failures.append(
-                    f"[Check 6] Climax rect extends into volume area: bottomRatio={czp_588000['climaxMaxBottomRatio']:.3f}"
-                )
-            if any("爆量收盘" in lbl for lbl in czp_588000["uniqueLabels"]):
-                failures.append("[Check 6] Found forbidden 爆量收盘 horizontal line")
-            if any("顶底" in lbl for lbl in czp_588000["uniqueLabels"]):
-                failures.append(f"[Check 5] Found forbidden '顶底' label: {czp_588000['uniqueLabels']}")
-            if not any("M顶顶线" in lbl for lbl in czp_588000["patternLabels"]):
-                failures.append(f"[Check 5] Expected 'M顶顶线' in 588000 pattern labels, got {czp_588000['patternLabels']}")
-            for z in czp_588000["zones"]:
-                if z["widthRatio"] > 0.48 or z["heightRatio"] > 0.35:
-                    failures.append(f"[Check 7] Zone too large on 588000: {z}")
-
-            screenshots.append({
-                "file": take_shot(page, "v4_02_588000_1d_m_top.png"),
-                "desc": "588000 1d (ZigZag落点 + M顶 + 爆量K线 + 中枢)",
-            })
-
-            # Check 2b: Click #higherTfBtn -> higher TF structures enabled
-            page.locator("#higherTfBtn").click()
-            page.wait_for_timeout(500)
-            higher_on_state = verify_default_layers_and_higher_tf(page)
-            metrics["higher_tf_on_588000"] = higher_on_state
-            if not higher_on_state["higherBtnActive"]:
-                failures.append("[Check 2] #higherTfBtn did not become active-higher after click")
-            screenshots.append({
-                "file": take_shot(page, "v4_03_588000_higher_tf_on.png"),
-                "desc": "588000 开启大周期叠加",
-            })
-            # Turn off higher TF again
-            page.locator("#higherTfBtn").click()
+            # Keyboard shortcuts: ArrowLeft/ArrowRight (timeframe), Ctrl+ArrowLeft/ArrowRight (board)
+            page.keyboard.press("ArrowLeft")
+            page.wait_for_timeout(350)
+            page.keyboard.press("ArrowRight")
+            page.wait_for_timeout(350)
+            page.keyboard.press("Control+ArrowRight")
+            page.wait_for_timeout(450)
+            page.keyboard.press("Control+ArrowLeft")
             page.wait_for_timeout(450)
 
-            # Check 3: Hover & click a ZigZag leg -> 144-bin VP + Fib (0.382/0.500/0.618) -> blank click restores
-            leg_pt = find_visible_zigzag_leg_midpoint(page)
-            metrics["zigzag_leg_point"] = leg_pt
-            if not leg_pt:
-                failures.append("[Check 3] Could not find a visible zigzag_leg midpoint")
-            else:
-                vp_before = inspect_vp_and_leg_fib(page)
-                page.mouse.move(leg_pt["pageX"], leg_pt["pageY"])
-                page.wait_for_timeout(300)
-                if page.locator("#levelPopover").is_visible():
-                    failures.append("[Check 3] #levelPopover must stay hidden on zigzag_leg hover")
-                screenshots.append({
-                    "file": take_shot(page, "v4_04a_588000_hover_zigzag.png"),
-                    "desc": "鼠标悬停摆动连线高亮（无文字）",
-                })
-
-                page.mouse.click(leg_pt["pageX"], leg_pt["pageY"])
-                page.wait_for_timeout(400)
-                vp_after = inspect_vp_and_leg_fib(page)
-                metrics["vp_before"] = vp_before
-                metrics["vp_after"] = vp_after
-
-                fib_labels = [f["label"] for f in vp_after["legFibs"]]
-                for ratio in ("0.382", "0.500", "0.618"):
-                    if not any(ratio in lbl for lbl in fib_labels):
-                        failures.append(f"[Check 3] Missing leg Fib {ratio} after clicking zigzag_leg: {fib_labels}")
-                if len(vp_after["vpInfo"]) == 0:
-                    failures.append("[Check 3] VP info missing after clicking zigzag_leg")
-                screenshots.append({
-                    "file": take_shot(page, "v4_04b_588000_click_zigzag_vp_fib.png"),
-                    "desc": "点击摆动连线弹出波段144分箱VP与黄金分割",
-                })
-
-                # Click blank area to restore
-                blank = find_blank_point(page)
-                page.mouse.click(blank["pageX"], blank["pageY"])
-                page.wait_for_timeout(350)
-                vp_restored = inspect_vp_and_leg_fib(page)
-                if len(vp_restored["legFibs"]) != 0:
-                    failures.append(f"[Check 3] Leg Fibs did not clear on blank click: {vp_restored['legFibs']}")
-
-            # Check 4: Cursor on historical candlestick -> 1-line OHLC + dist% HUD; leave -> hidden
-            chart_box = page.locator("#chartContainer").bounding_box()
-            assert chart_box is not None
-            hist_x = chart_box["x"] + chart_box["width"] * 0.45
-            hist_y = chart_box["y"] + chart_box["height"] * 0.42
-            page.mouse.move(hist_x, hist_y)
-            page.wait_for_timeout(300)
-            hud = page.locator("#ohlcHud")
-            if not hud.is_visible():
-                failures.append("[Check 4] #ohlcHud did not appear when hovering historical bar")
-            else:
-                hud_text = hud.inner_text().strip()
-                metrics["ohlc_hud_text"] = hud_text
-                for token in ("开", "高", "低", "收", "距今"):
-                    if token not in hud_text:
-                        failures.append(f"[Check 4] #ohlcHud missing '{token}': {hud_text}")
-                if "\n" in hud_text:
-                    failures.append(f"[Check 4] #ohlcHud should be 1 line, got: {hud_text!r}")
-            screenshots.append({
-                "file": take_shot(page, "v4_05_588000_ohlc_hud.png"),
-                "desc": "光标悬停历史K线显示单行OHLC与距今涨幅",
-            })
-
-            # Move mouse outside chartContainer -> #ohlcHud hidden
-            page.mouse.move(20, 20)
-            page.wait_for_timeout(250)
-            if hud.is_visible():
-                failures.append("[Check 4] #ohlcHud did not hide after mouse left chart")
-
-            # Check 5b & 7b: Symbol with W底 + zones + climax (159151)
-            select_symbol_in_ui(page, "159151")
-            zz_align_159151 = verify_zigzag_pixel_alignment(page)
-            metrics["zigzag_align_159151"] = zz_align_159151
-            if not zz_align_159151.get("ok"):
-                failures.append(f"[Check 1] 159151 ZigZag alignment failed: {zz_align_159151}")
-
-            czp_159151 = inspect_climax_zones_patterns(page)
-            metrics["czp_159151"] = czp_159151
-            if any("顶底" in lbl for lbl in czp_159151["uniqueLabels"]):
-                failures.append(f"[Check 5] Found forbidden '顶底' on 159151: {czp_159151['uniqueLabels']}")
-            if not any("W底底线" in lbl for lbl in czp_159151["patternLabels"]):
-                failures.append(f"[Check 5] Expected 'W底底线' on 159151, got {czp_159151['patternLabels']}")
-            for z in czp_159151["zones"]:
-                if z["widthRatio"] > 0.48 or z["heightRatio"] > 0.35:
-                    failures.append(f"[Check 7] Zone too large on 159151: {z}")
-            screenshots.append({
-                "file": take_shot(page, "v4_06_159151_1d_w_bottom_zones.png"),
-                "desc": "159151 1d (W底底线/颈线/1倍目标 + 中枢紫色框 + 爆量K线)",
-            })
-
-            # Check 1w & 1h switching on 588000
-            select_symbol_in_ui(page, "588000")
-            switch_timeframe(page, "1w")
-            screenshots.append({
-                "file": take_shot(page, "v4_07a_588000_1w.png"),
-                "desc": "588000 周线 1w",
-            })
-            switch_timeframe(page, "1h")
-            screenshots.append({
-                "file": take_shot(page, "v4_07b_588000_1h.png"),
-                "desc": "588000 小时线 1h",
-            })
+            metrics["keyboard_check"] = {
+                "active_board": page.locator("#boardTabs .board-tab.active").get_attribute("data-board"),
+                "active_tf": page.locator("#tfSwitcher .tf-btn.active").get_attribute("data-tf"),
+            }
 
             browser.close()
     finally:

@@ -200,16 +200,137 @@
       bars._timeMap = timeMap;
     },
 
+    resolveDailyPointToIntradayBar(bars, tsOrTime, kind, price) {
+      if (!bars || bars.length === 0 || typeof bars[0].time !== 'number') return null;
+      if (tsOrTime === undefined || tsOrTime === null) return null;
+
+      let dayTs = null;
+      if (typeof tsOrTime === 'string') {
+        dayTs = parseTimeToTs(tsOrTime);
+      } else if (typeof tsOrTime === 'number' && Number.isFinite(tsOrTime)) {
+        dayTs = Math.floor((tsOrTime + 8 * 3600) / 86400) * 86400 - 8 * 3600;
+      } else {
+        dayTs = parseTimeToTs(tsOrTime);
+      }
+      if (dayTs === null || !Number.isFinite(dayTs)) return null;
+
+      this.prepareBarsIndex(bars);
+      const tsArr = bars._tsIndex;
+      const dayEnd = dayTs + 86400;
+
+      let lo = 0;
+      let hi = tsArr.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tsArr[mid] < dayTs) lo = mid + 1;
+        else hi = mid;
+      }
+      const startIdx = lo;
+
+      hi = tsArr.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (tsArr[mid] < dayEnd) lo = mid + 1;
+        else hi = mid;
+      }
+      const endIdx = lo;
+      if (startIdx >= endIdx) return null;
+
+      const kStr = typeof kind === 'string' ? kind.trim() : '';
+      const normKind =
+        kStr === 'high' || kStr === 'H' ? 'high' : kStr === 'low' || kStr === 'L' ? 'low' : null;
+      const hasPrice = Number.isFinite(price);
+
+      let bestIdx = startIdx;
+      if (normKind === 'high') {
+        if (hasPrice) {
+          let bestDiff = Infinity;
+          let bestHigh = -Infinity;
+          for (let i = startIdx; i < endIdx; i++) {
+            const h = Number(bars[i].high);
+            const diff = Math.abs(h - price);
+            if (diff < bestDiff || (diff === bestDiff && h > bestHigh)) {
+              bestDiff = diff;
+              bestHigh = h;
+              bestIdx = i;
+            }
+          }
+        } else {
+          let bestHigh = -Infinity;
+          for (let i = startIdx; i < endIdx; i++) {
+            const h = Number(bars[i].high);
+            if (h > bestHigh) {
+              bestHigh = h;
+              bestIdx = i;
+            }
+          }
+        }
+      } else if (normKind === 'low') {
+        if (hasPrice) {
+          let bestDiff = Infinity;
+          let bestLow = Infinity;
+          for (let i = startIdx; i < endIdx; i++) {
+            const l = Number(bars[i].low);
+            const diff = Math.abs(l - price);
+            if (diff < bestDiff || (diff === bestDiff && l < bestLow)) {
+              bestDiff = diff;
+              bestLow = l;
+              bestIdx = i;
+            }
+          }
+        } else {
+          let bestLow = Infinity;
+          for (let i = startIdx; i < endIdx; i++) {
+            const l = Number(bars[i].low);
+            if (l < bestLow) {
+              bestLow = l;
+              bestIdx = i;
+            }
+          }
+        }
+      } else if (hasPrice) {
+        let bestDist = Infinity;
+        for (let i = startIdx; i < endIdx; i++) {
+          const l = Number(bars[i].low);
+          const h = Number(bars[i].high);
+          const dist = price < l ? l - price : price > h ? price - h : 0;
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = i;
+          }
+        }
+      } else {
+        bestIdx = (startIdx + endIdx - 1) >> 1;
+      }
+
+      return { index: bestIdx, bar: bars[bestIdx], ts: getBarTs(bars[bestIdx]) };
+    },
+
+    indexToX(timeScale, idx, bars) {
+      if (!timeScale || !bars || idx < 0 || idx >= bars.length) return null;
+      const x = timeScale.timeToCoordinate(bars[idx].time);
+      if (x !== null && Number.isFinite(x)) return x;
+      const lx = timeScale.logicalToCoordinate ? timeScale.logicalToCoordinate(idx) : null;
+      if (lx !== null && Number.isFinite(lx)) return lx;
+      return null;
+    },
+
     resolveTimeToX(timeScale, tsOrTime, bars, chartWidth) {
       if (tsOrTime === undefined || tsOrTime === null) return null;
+      const isIntraday = Boolean(bars && bars.length > 0 && typeof bars[0].time === 'number');
       if (typeof tsOrTime === 'string') {
         if (bars && bars._timeMap && bars._timeMap.has(tsOrTime)) {
           const idxExact = bars._timeMap.get(tsOrTime);
-          const xExact = timeScale.timeToCoordinate(bars[idxExact].time);
-          if (xExact !== null && Number.isFinite(xExact)) return xExact;
+          const xExact = this.indexToX(timeScale, idxExact, bars);
+          if (xExact !== null) return xExact;
         }
-        const directStr = timeScale.timeToCoordinate(tsOrTime);
-        if (directStr !== null && Number.isFinite(directStr)) return directStr;
+        if (!isIntraday) {
+          const directStr = timeScale.timeToCoordinate(tsOrTime);
+          if (directStr !== null && Number.isFinite(directStr)) return directStr;
+        }
+      } else if (typeof tsOrTime === 'number') {
+        const direct = timeScale.timeToCoordinate(tsOrTime);
+        if (direct !== null && Number.isFinite(direct)) return direct;
       } else {
         const direct = timeScale.timeToCoordinate(tsOrTime);
         if (direct !== null && Number.isFinite(direct)) return direct;
@@ -222,26 +343,26 @@
       const firstTs = getBarTs(bars[0]);
       const lastTs = getBarTs(bars[bars.length - 1]);
 
-      if (firstTs !== null && targetTs <= firstTs) {
-        const x0 = timeScale.timeToCoordinate(bars[0].time);
-        return x0 !== null && Number.isFinite(x0) ? x0 : -16;
+      if (firstTs !== null && targetTs < firstTs) {
+        if (timeScale.logicalToCoordinate) {
+          const spanSec = Math.max(3600, (lastTs !== null ? lastTs : firstTs) - firstTs);
+          const avgSecPerBar = spanSec / Math.max(1, bars.length - 1);
+          const extIdx = Math.max((targetTs - firstTs) / avgSecPerBar, -bars.length * 10);
+          const extX = timeScale.logicalToCoordinate(extIdx);
+          if (extX !== null && Number.isFinite(extX)) return extX;
+        }
+        return this.indexToX(timeScale, 0, bars);
+      }
+      if (firstTs !== null && targetTs === firstTs) {
+        return this.indexToX(timeScale, 0, bars);
       }
       if (lastTs !== null && targetTs >= lastTs) {
-        const xLast = timeScale.timeToCoordinate(bars[bars.length - 1].time);
-        return xLast !== null && Number.isFinite(xLast) ? xLast : chartWidth - 10;
+        return this.indexToX(timeScale, bars.length - 1, bars);
       }
 
       const idx = findNearestBarIndex(bars, targetTs);
       if (idx < 0) return null;
-      const x = timeScale.timeToCoordinate(bars[idx].time);
-      if (x !== null && Number.isFinite(x)) return x;
-
-      const visRange = timeScale.getVisibleLogicalRange ? timeScale.getVisibleLogicalRange() : null;
-      if (visRange) {
-        if (idx < visRange.from) return -16;
-        if (idx > visRange.to) return chartWidth + 16;
-      }
-      return null;
+      return this.indexToX(timeScale, idx, bars);
     },
 
     tfLineWidth(tf) {

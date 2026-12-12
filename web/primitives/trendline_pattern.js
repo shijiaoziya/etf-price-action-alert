@@ -41,20 +41,66 @@
     return out;
   }
 
-  function resolveVertexX(reg, timeScale, pt, bars, chartWidth, currentTf) {
+  function resolveVertexInfo(reg, timeScale, pt, bars, chartWidth, currentTf, sourceTf, fallbackKind) {
     if (!pt) return null;
+    if (
+      currentTf === '1h' &&
+      (sourceTf === '1d' || sourceTf === '1w' || typeof pt.exact_1d_time === 'string' || typeof pt.time === 'string')
+    ) {
+      const dateTarget =
+        pt.exact_1d_time !== undefined && pt.exact_1d_time !== null
+          ? pt.exact_1d_time
+          : pt.time !== undefined && pt.time !== null
+            ? pt.time
+            : (pt.exact_1d_ts || pt.ts);
+      const kind = pt.type || pt.touch_kind || pt.kind || fallbackKind || null;
+      const hit = reg.resolveDailyPointToIntradayBar(bars, dateTarget, kind, Number(pt.price));
+      if (hit) {
+        return {
+          x: reg.indexToX(timeScale, hit.index, bars),
+          ts: hit.ts,
+          time: hit.bar.time,
+          barIndex: hit.index,
+        };
+      }
+    }
     if (currentTf !== '1w') {
       if (pt.exact_1d_time !== undefined && pt.exact_1d_time !== null) {
         const x = reg.resolveTimeToX(timeScale, pt.exact_1d_time, bars, chartWidth);
-        if (x !== null) return x;
+        if (x !== null) {
+          const ts =
+            pt.exact_1d_ts !== undefined && pt.exact_1d_ts !== null
+              ? pt.exact_1d_ts
+              : reg.parseTimeToTs(pt.exact_1d_time);
+          return { x, ts, time: pt.exact_1d_time, barIndex: null };
+        }
       }
       if (pt.exact_1d_ts !== undefined && pt.exact_1d_ts !== null) {
         const x = reg.resolveTimeToX(timeScale, pt.exact_1d_ts, bars, chartWidth);
-        if (x !== null) return x;
+        if (x !== null) {
+          return {
+            x,
+            ts: pt.exact_1d_ts,
+            time: pt.exact_1d_time !== undefined && pt.exact_1d_time !== null ? pt.exact_1d_time : pt.time,
+            barIndex: null,
+          };
+        }
       }
     }
     const target = pt.time !== undefined && pt.time !== null ? pt.time : pt.ts;
-    return reg.resolveTimeToX(timeScale, target, bars, chartWidth);
+    const x = reg.resolveTimeToX(timeScale, target, bars, chartWidth);
+    if (x === null) return null;
+    return {
+      x,
+      ts: pt.ts || reg.parseTimeToTs(pt.time),
+      time: pt.time,
+      barIndex: null,
+    };
+  }
+
+  function resolveVertexX(reg, timeScale, pt, bars, chartWidth, currentTf, sourceTf, fallbackKind) {
+    const info = resolveVertexInfo(reg, timeScale, pt, bars, chartWidth, currentTf, sourceTf, fallbackKind);
+    return info ? info.x : null;
   }
 
   function resolveVertexTs(reg, pt, currentTf) {
@@ -481,6 +527,9 @@
         ? reg.resolveTimeToX(timeScale, this._calcWindowStart, this._bars, chartWidth)
         : null;
 
+      const firstBar = this._bars.length > 0 ? this._bars[0] : null;
+      const firstBarTs = firstBar ? reg.getBarTs(firstBar) : null;
+
       // 1. ZigZag solid swing polylines (multi-timeframe: 1h -> 1d -> 1w)
       const zigzagsOut = [];
       const selectedLeg = this._opts.selectedLeg || null;
@@ -492,14 +541,37 @@
         for (const series of sortedSeries) {
           if (!series || !Array.isArray(series.points)) continue;
           const tf = series.tf || this._currentTf;
+          let rawPoints = series.points;
+          if (this._currentTf === '1h' && (tf === '1d' || tf === '1w') && firstBarTs !== null) {
+            let firstInRangeIdx = -1;
+            for (let i = 0; i < rawPoints.length; i++) {
+              const pTs = resolveVertexTs(reg, rawPoints[i], this._currentTf);
+              if (pTs !== null && pTs >= firstBarTs) {
+                firstInRangeIdx = i;
+                break;
+              }
+            }
+            if (firstInRangeIdx < 0) {
+              rawPoints = [];
+            } else if (firstInRangeIdx > 0) {
+              rawPoints = rawPoints.slice(firstInRangeIdx - 1);
+            }
+          }
+          if (rawPoints.length < 2) continue;
+
           const pts = [];
-          for (const z of series.points) {
-            const x = resolveVertexX(reg, timeScale, z, this._bars, chartWidth, this._currentTf);
+          for (const z of rawPoints) {
+            const vInfo = resolveVertexInfo(reg, timeScale, z, this._bars, chartWidth, this._currentTf, tf, z.type);
             const y = this._series.priceToCoordinate(z.price);
-            if (x !== null && y !== null) {
-              const ts = resolveVertexTs(reg, z, this._currentTf);
-              const time = (this._currentTf !== '1w' && z.exact_1d_time) ? z.exact_1d_time : z.time;
-              pts.push({ x, y, type: z.type, ts, time, price: Number(z.price) });
+            if (vInfo && vInfo.x !== null && y !== null) {
+              const ts = vInfo.ts !== null && vInfo.ts !== undefined ? vInfo.ts : resolveVertexTs(reg, z, this._currentTf);
+              const time =
+                vInfo.time !== undefined && vInfo.time !== null
+                  ? vInfo.time
+                  : this._currentTf !== '1w' && z.exact_1d_time
+                    ? z.exact_1d_time
+                    : z.time;
+              pts.push({ x: vInfo.x, y, type: z.type, ts, time, price: Number(z.price) });
             }
           }
           if (pts.length >= 2) {
@@ -595,9 +667,6 @@
       const fibLegsOut = [];
       const maLines = [];
 
-      const firstBar = this._bars.length > 0 ? this._bars[0] : null;
-      const firstBarTs = firstBar ? reg.getBarTs(firstBar) : null;
-
       for (const lv of this._keyLevels) {
         const tf = lv.timeframe || '1d';
         const baseWidth = reg.tfLineWidth(tf);
@@ -660,7 +729,7 @@
           const touchPts = [];
           if (Array.isArray(lv.points)) {
             for (const pt of lv.points) {
-              const px = resolveVertexX(reg, timeScale, pt, this._bars, chartWidth, this._currentTf);
+              const px = resolveVertexX(reg, timeScale, pt, this._bars, chartWidth, this._currentTf, lv.timeframe, pt.touch_kind);
               const ptPrice = pt && pt.price !== undefined && pt.price !== null ? Number(pt.price) : NaN;
               const py = Number.isFinite(ptPrice) ? this._series.priceToCoordinate(ptPrice) : y;
               if (px !== null && py !== null) {
@@ -735,7 +804,16 @@
           }
           for (const pt of rawPts) {
             if (firstBarTs !== null && pt.ts !== null && pt.ts < firstBarTs) continue;
-            const x = resolveVertexX(reg, timeScale, pt.raw, this._bars, chartWidth, this._currentTf);
+            const x = resolveVertexX(
+              reg,
+              timeScale,
+              pt.raw,
+              this._bars,
+              chartWidth,
+              this._currentTf,
+              lv.timeframe,
+              lv.direction === 'down' ? 'high' : 'low'
+            );
             const y = this._series.priceToCoordinate(pt.price);
             if (x !== null && y !== null) pts.push({ x, y });
           }
@@ -760,7 +838,16 @@
           if (lv.type === 'pattern_neckline' && Array.isArray(lv.points)) {
             pts = [];
             for (const pt of lv.points) {
-              const x = resolveVertexX(reg, timeScale, pt, this._bars, chartWidth, this._currentTf);
+              const x = resolveVertexX(
+                reg,
+                timeScale,
+                pt,
+                this._bars,
+                chartWidth,
+                this._currentTf,
+                lv.timeframe,
+                lv.bias === 'bearish' ? 'low' : 'high'
+              );
               const py = this._series.priceToCoordinate(pt.price);
               if (x !== null && py !== null) pts.push({ x, y: py });
             }
@@ -810,7 +897,16 @@
         for (const pat of latestByTf.values()) {
           const pts = [];
           for (const pt of pat.points) {
-            const x = resolveVertexX(reg, timeScale, pt, this._bars, chartWidth, this._currentTf);
+            const x = resolveVertexX(
+              reg,
+              timeScale,
+              pt,
+              this._bars,
+              chartWidth,
+              this._currentTf,
+              pat.timeframe,
+              pt.type || pt.kind || (pat.bias === 'bearish' ? 'high' : 'low')
+            );
             const y = this._series.priceToCoordinate(pt.price);
             if (x !== null && y !== null) pts.push({ x, y });
           }
