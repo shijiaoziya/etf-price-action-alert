@@ -36,10 +36,13 @@ FQKLINE_FALLBACK_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 FQKLINE_PROXY_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+THS_KLINE_LAST_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/last.js"
+THS_KLINE_YEAR_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/{year}.js"
 DEFAULT_HISTORY_START = "1990-01-01"
 
 _thread_local = threading.local()
 _backfill_lock = threading.Lock()
+_ths_v_lock = threading.Lock()
 _BACKFILL_DONE_CACHE: dict[Path, set[str]] = {}
 
 
@@ -482,6 +485,320 @@ def _fetch_tencent_hourly_incremental(
     return clean_ohlcv(combined, cache_id, timeframe="1h")
 
 
+def _get_ths_v_cookie() -> str | None:
+    """Generate THS 'v' cookie via py_mini_racer + akshare ths.js, or return None on fallback."""
+    try:
+        import akshare as ak
+        from py_mini_racer import MiniRacer
+
+        ths_js_path = Path(ak.__file__).resolve().parent / "data" / "ths.js"
+        if not ths_js_path.exists():
+            return None
+        js_code = ths_js_path.read_text(encoding="utf-8")
+        with _ths_v_lock:
+            ctx = MiniRacer()
+            ctx.eval(js_code)
+            token = ctx.call("v")
+        return str(token) if token else None
+    except Exception as exc:
+        logger.debug("THS v-cookie generation unavailable, falling back to standard headers: %s", exc)
+        return None
+
+
+def _get_ths_headers() -> dict[str, str]:
+    """Build HTTP headers for 10jqka requests, attaching dynamic 'v' cookie when available."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://q.10jqka.com.cn/",
+    }
+    v_cookie = _get_ths_v_cookie()
+    if v_cookie:
+        headers["Cookie"] = f"v={v_cookie}"
+    return headers
+
+
+def _request_ths_jsonp(url: str, timeout: int = 15, retries: int = 3) -> dict[str, Any]:
+    """GET 10jqka JSONP endpoint with retries and return parsed JSON dict (empty dict on 404)."""
+    sess = _get_session()
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            resp = sess.get(url, headers=_get_ths_headers(), timeout=timeout)
+            if resp.status_code == 404:
+                return {}
+            resp.raise_for_status()
+            text = resp.text.strip()
+            l_idx = text.find("(")
+            r_idx = text.rfind(")")
+            if l_idx == -1 or r_idx == -1 or r_idx <= l_idx:
+                raise ValueError(f"Unexpected JSONP payload from {url}: {text[:120]!r}")
+            return json.loads(text[l_idx + 1 : r_idx])
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries - 1:
+                time.sleep(0.5 * (2**attempt))
+    raise RuntimeError(f"THS request failed after {retries} attempts: {url} -> {last_exc}")
+
+
+def _parse_ths_kline_data(data_str: str, cache_id: str) -> list[dict[str, Any]]:
+    """Parse THS semicolon-separated kline string 'YYYYMMDD,o,h,l,c,vol,amt,...' into records."""
+    records: list[dict[str, Any]] = []
+    if not data_str:
+        return records
+    for raw_row in str(data_str).split(";"):
+        row = raw_row.strip()
+        if not row:
+            continue
+        parts = row.split(",")
+        if len(parts) < 6:
+            continue
+        dt_str = parts[0].strip()
+        ts = pd.to_datetime(dt_str, format="%Y%m%d", errors="coerce")
+        if pd.isna(ts):
+            ts = pd.to_datetime(dt_str, errors="coerce")
+        if pd.isna(ts):
+            continue
+        amt_val: Any = parts[6].strip() if len(parts) >= 7 and parts[6].strip() else 0.0
+        records.append(
+            {
+                "timestamp": ts,
+                "symbol": cache_id,
+                "open": parts[1],
+                "high": parts[2],
+                "low": parts[3],
+                "close": parts[4],
+                "volume": parts[5],
+                "amount": amt_val,
+            }
+        )
+    return records
+
+
+def fetch_ths_industry_daily(
+    ths_code: str,
+    cache_id: str,
+    timeout: int = 15,
+    retries: int = 3,
+) -> pd.DataFrame:
+    """Fetch full-history daily OHLCV + amount for a THS industry index from d.10jqka.com.cn."""
+    last_payload = _request_ths_jsonp(
+        THS_KLINE_LAST_URL.format(ths_code=ths_code),
+        timeout=timeout,
+        retries=retries,
+    )
+    years_raw = last_payload.get("year")
+    if isinstance(years_raw, dict):
+        years = sorted(str(y) for y in years_raw.keys())
+    elif isinstance(years_raw, list):
+        years = sorted(str(y) for y in years_raw)
+    else:
+        years = []
+
+    records: list[dict[str, Any]] = []
+    for yr in years:
+        yr_payload = _request_ths_jsonp(
+            THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
+            timeout=timeout,
+            retries=retries,
+        )
+        if yr_payload.get("data"):
+            records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
+
+    if last_payload.get("data"):
+        records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
+
+    cols_with_amt = CANONICAL_COLUMNS + ["amount"]
+    if not records:
+        return pd.DataFrame(columns=cols_with_amt)
+
+    raw_df = pd.DataFrame(records)
+    raw_df["amount"] = pd.to_numeric(raw_df["amount"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0).astype("float64")
+    clean_df = clean_ohlcv(raw_df[CANONICAL_COLUMNS], cache_id, timeframe="1d")
+    if clean_df.empty:
+        return pd.DataFrame(columns=cols_with_amt)
+
+    amt_df = (
+        raw_df[["timestamp", "amount"]]
+        .dropna(subset=["timestamp"])
+        .sort_values("timestamp", kind="mergesort")
+        .drop_duplicates(subset=["timestamp"], keep="last")
+    )
+    merged = pd.merge(clean_df, amt_df, on="timestamp", how="left")
+    merged["amount"] = merged["amount"].fillna(0.0).astype("float64")
+    return merged[cols_with_amt].reset_index(drop=True)
+
+
+def _parse_cn_amount_yi(val: Any) -> float | None:
+    """Convert Chinese monetary string (e.g. '12.34亿', '-5600万') or number into float in 亿元."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float, np.number)):
+        fval = float(val)
+        return None if not np.isfinite(fval) else fval
+    text = str(val).strip().replace(",", "")
+    if not text or text in {"-", "--", "nan", "NaN", "None"}:
+        return None
+    mult = 1.0
+    if text.endswith("亿元"):
+        text = text[:-2].strip()
+    elif text.endswith("亿"):
+        text = text[:-1].strip()
+    elif text.endswith("万元"):
+        text = text[:-2].strip()
+        mult = 1e-4
+    elif text.endswith("万"):
+        text = text[:-1].strip()
+        mult = 1e-4
+    elif text.endswith("元"):
+        text = text[:-1].strip()
+        mult = 1e-8
+    try:
+        fval = float(text) * mult
+        return None if not np.isfinite(fval) else round(fval, 6)
+    except ValueError:
+        return None
+
+
+def _parse_pct_float(val: Any) -> float | None:
+    """Parse percentage string like '+3.45%' or numeric value into float."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float, np.number)):
+        fval = float(val)
+        return None if not np.isfinite(fval) else fval
+    text = str(val).strip().rstrip("%").strip()
+    if not text or text in {"-", "--", "nan", "NaN", "None"}:
+        return None
+    try:
+        fval = float(text)
+        return None if not np.isfinite(fval) else fval
+    except ValueError:
+        return None
+
+
+def _find_col(columns: list[str], *candidates: str) -> str | None:
+    """Return first matching column name by exact match or substring priority."""
+    for cand in candidates:
+        if cand in columns:
+            return cand
+    for cand in candidates:
+        for col in columns:
+            if cand in col:
+                return col
+    return None
+
+
+def fetch_ths_industry_fund_flow(cache_dir: Path | None = None) -> dict[str, Any]:
+    """Fetch 5-period THS industry fund flows via akshare and persist data/cache/ths_fund_flow.json."""
+    import akshare as ak
+
+    if cache_dir is None:
+        settings = _load_settings()
+        rel_dir = settings.get("data_source", {}).get("cache", {}).get("dir", "data/cache")
+        resolved_dir = ROOT_DIR / rel_dir
+    else:
+        resolved_dir = Path(cache_dir)
+
+    name_to_code: dict[str, str] = {}
+    sector_path = ROOT_DIR / "config" / "sector_universe.json"
+    if sector_path.exists():
+        try:
+            items = json.loads(sector_path.read_text(encoding="utf-8"))
+            for it in items:
+                if it.get("source") == "ths" and it.get("name") and it.get("code"):
+                    name_to_code[str(it["name"]).strip()] = str(it["code"]).strip()
+        except Exception:
+            pass
+
+    if not name_to_code:
+        df_names = ak.stock_board_industry_name_ths()
+        if df_names is not None and not df_names.empty:
+            for _, row in df_names.iterrows():
+                nm = str(row.get("name", "")).strip()
+                cd = str(row.get("code", "")).strip()
+                if nm and cd:
+                    name_to_code[nm] = cd
+
+    periods: tuple[tuple[str, str], ...] = (
+        ("即时", "net_1d"),
+        ("3日排行", "net_3d"),
+        ("5日排行", "net_5d"),
+        ("10日排行", "net_10d"),
+        ("20日排行", "net_20d"),
+    )
+
+    by_name: dict[str, dict[str, Any]] = {}
+
+    def _ensure_entry(ind_name: str) -> dict[str, Any]:
+        if ind_name not in by_name:
+            by_name[ind_name] = {
+                "name": ind_name,
+                "code": name_to_code.get(ind_name, ""),
+                "net_1d": None,
+                "inflow_1d": None,
+                "outflow_1d": None,
+                "net_3d": None,
+                "net_5d": None,
+                "net_10d": None,
+                "net_20d": None,
+                "lead_stock": None,
+                "lead_pct": None,
+            }
+        return by_name[ind_name]
+
+    for sym_label, net_key in periods:
+        df = ak.stock_fund_flow_industry_ths(symbol=sym_label)
+        if df is None or df.empty:
+            raise RuntimeError(f"ak.stock_fund_flow_industry_ths(symbol={sym_label!r}) returned empty DataFrame")
+        cols = [str(c) for c in df.columns]
+        name_col = _find_col(cols, "行业", "行业名称", "板块名称", "名称")
+        net_col = _find_col(cols, "净额", "净流入", "资金净流入")
+        if name_col is None or net_col is None:
+            raise RuntimeError(
+                f"Unexpected columns for symbol={sym_label!r}: {cols}"
+            )
+        inflow_col = _find_col(cols, "流入资金", "流入") if sym_label == "即时" else None
+        outflow_col = _find_col(cols, "流出资金", "流出") if sym_label == "即时" else None
+        lead_stock_col = _find_col(cols, "领涨股") if sym_label == "即时" else None
+        lead_pct_col = _find_col(cols, "领涨股-涨跌幅", "领涨股涨跌幅") if sym_label == "即时" else None
+
+        for _, row in df.iterrows():
+            ind_name = str(row[name_col]).strip()
+            if not ind_name:
+                continue
+            entry = _ensure_entry(ind_name)
+            entry[net_key] = _parse_cn_amount_yi(row[net_col])
+            if sym_label == "即时":
+                if inflow_col:
+                    entry["inflow_1d"] = _parse_cn_amount_yi(row[inflow_col])
+                if outflow_col:
+                    entry["outflow_1d"] = _parse_cn_amount_yi(row[outflow_col])
+                if lead_stock_col:
+                    ls = str(row[lead_stock_col]).strip()
+                    entry["lead_stock"] = ls if ls and ls not in {"-", "nan", "None"} else None
+                if lead_pct_col:
+                    entry["lead_pct"] = _parse_pct_float(row[lead_pct_col])
+
+    by_code: dict[str, dict[str, Any]] = {}
+    for entry in by_name.values():
+        code = entry.get("code")
+        if code:
+            by_code[str(code)] = entry
+
+    result: dict[str, Any] = {
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "by_name": by_name,
+        "by_code": by_code,
+    }
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    out_path = resolved_dir / "ths_fund_flow.json"
+    out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
 def fetch_hourly_incremental(
     symbol: str,
     exchange: str,
@@ -633,6 +950,320 @@ def fetch_yahoo_hourly_incremental(
     return clean_ohlcv(combined, cache_id, timeframe="1h")
 
 
+def _get_ths_v_cookie() -> str | None:
+    """Generate THS 'v' cookie via py_mini_racer + akshare ths.js, or return None on fallback."""
+    try:
+        import akshare as ak
+        from py_mini_racer import MiniRacer
+
+        ths_js_path = Path(ak.__file__).resolve().parent / "data" / "ths.js"
+        if not ths_js_path.exists():
+            return None
+        js_code = ths_js_path.read_text(encoding="utf-8")
+        with _ths_v_lock:
+            ctx = MiniRacer()
+            ctx.eval(js_code)
+            token = ctx.call("v")
+        return str(token) if token else None
+    except Exception as exc:
+        logger.debug("THS v-cookie generation unavailable, falling back to standard headers: %s", exc)
+        return None
+
+
+def _get_ths_headers() -> dict[str, str]:
+    """Build HTTP headers for 10jqka requests, attaching dynamic 'v' cookie when available."""
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Referer": "https://q.10jqka.com.cn/",
+    }
+    v_cookie = _get_ths_v_cookie()
+    if v_cookie:
+        headers["Cookie"] = f"v={v_cookie}"
+    return headers
+
+
+def _request_ths_jsonp(url: str, timeout: int = 15, retries: int = 3) -> dict[str, Any]:
+    """GET 10jqka JSONP endpoint with retries and return parsed JSON dict (empty dict on 404)."""
+    sess = _get_session()
+    last_exc: Exception | None = None
+    for attempt in range(retries):
+        try:
+            resp = sess.get(url, headers=_get_ths_headers(), timeout=timeout)
+            if resp.status_code == 404:
+                return {}
+            resp.raise_for_status()
+            text = resp.text.strip()
+            l_idx = text.find("(")
+            r_idx = text.rfind(")")
+            if l_idx == -1 or r_idx == -1 or r_idx <= l_idx:
+                raise ValueError(f"Unexpected JSONP payload from {url}: {text[:120]!r}")
+            return json.loads(text[l_idx + 1 : r_idx])
+        except Exception as exc:
+            last_exc = exc
+            if attempt < retries - 1:
+                time.sleep(0.5 * (2**attempt))
+    raise RuntimeError(f"THS request failed after {retries} attempts: {url} -> {last_exc}")
+
+
+def _parse_ths_kline_data(data_str: str, cache_id: str) -> list[dict[str, Any]]:
+    """Parse THS semicolon-separated kline string 'YYYYMMDD,o,h,l,c,vol,amt,...' into records."""
+    records: list[dict[str, Any]] = []
+    if not data_str:
+        return records
+    for raw_row in str(data_str).split(";"):
+        row = raw_row.strip()
+        if not row:
+            continue
+        parts = row.split(",")
+        if len(parts) < 6:
+            continue
+        dt_str = parts[0].strip()
+        ts = pd.to_datetime(dt_str, format="%Y%m%d", errors="coerce")
+        if pd.isna(ts):
+            ts = pd.to_datetime(dt_str, errors="coerce")
+        if pd.isna(ts):
+            continue
+        amt_val: Any = parts[6].strip() if len(parts) >= 7 and parts[6].strip() else 0.0
+        records.append(
+            {
+                "timestamp": ts,
+                "symbol": cache_id,
+                "open": parts[1],
+                "high": parts[2],
+                "low": parts[3],
+                "close": parts[4],
+                "volume": parts[5],
+                "amount": amt_val,
+            }
+        )
+    return records
+
+
+def fetch_ths_industry_daily(
+    ths_code: str,
+    cache_id: str,
+    timeout: int = 15,
+    retries: int = 3,
+) -> pd.DataFrame:
+    """Fetch full-history daily OHLCV + amount for a THS industry index from d.10jqka.com.cn."""
+    last_payload = _request_ths_jsonp(
+        THS_KLINE_LAST_URL.format(ths_code=ths_code),
+        timeout=timeout,
+        retries=retries,
+    )
+    years_raw = last_payload.get("year")
+    if isinstance(years_raw, dict):
+        years = sorted(str(y) for y in years_raw.keys())
+    elif isinstance(years_raw, list):
+        years = sorted(str(y) for y in years_raw)
+    else:
+        years = []
+
+    records: list[dict[str, Any]] = []
+    for yr in years:
+        yr_payload = _request_ths_jsonp(
+            THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
+            timeout=timeout,
+            retries=retries,
+        )
+        if yr_payload.get("data"):
+            records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
+
+    if last_payload.get("data"):
+        records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
+
+    cols_with_amt = CANONICAL_COLUMNS + ["amount"]
+    if not records:
+        return pd.DataFrame(columns=cols_with_amt)
+
+    raw_df = pd.DataFrame(records)
+    raw_df["amount"] = pd.to_numeric(raw_df["amount"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0).astype("float64")
+    clean_df = clean_ohlcv(raw_df[CANONICAL_COLUMNS], cache_id, timeframe="1d")
+    if clean_df.empty:
+        return pd.DataFrame(columns=cols_with_amt)
+
+    amt_df = (
+        raw_df[["timestamp", "amount"]]
+        .dropna(subset=["timestamp"])
+        .sort_values("timestamp", kind="mergesort")
+        .drop_duplicates(subset=["timestamp"], keep="last")
+    )
+    merged = pd.merge(clean_df, amt_df, on="timestamp", how="left")
+    merged["amount"] = merged["amount"].fillna(0.0).astype("float64")
+    return merged[cols_with_amt].reset_index(drop=True)
+
+
+def _parse_cn_amount_yi(val: Any) -> float | None:
+    """Convert Chinese monetary string (e.g. '12.34亿', '-5600万') or number into float in 亿元."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float, np.number)):
+        fval = float(val)
+        return None if not np.isfinite(fval) else fval
+    text = str(val).strip().replace(",", "")
+    if not text or text in {"-", "--", "nan", "NaN", "None"}:
+        return None
+    mult = 1.0
+    if text.endswith("亿元"):
+        text = text[:-2].strip()
+    elif text.endswith("亿"):
+        text = text[:-1].strip()
+    elif text.endswith("万元"):
+        text = text[:-2].strip()
+        mult = 1e-4
+    elif text.endswith("万"):
+        text = text[:-1].strip()
+        mult = 1e-4
+    elif text.endswith("元"):
+        text = text[:-1].strip()
+        mult = 1e-8
+    try:
+        fval = float(text) * mult
+        return None if not np.isfinite(fval) else round(fval, 6)
+    except ValueError:
+        return None
+
+
+def _parse_pct_float(val: Any) -> float | None:
+    """Parse percentage string like '+3.45%' or numeric value into float."""
+    if val is None:
+        return None
+    if isinstance(val, (int, float, np.number)):
+        fval = float(val)
+        return None if not np.isfinite(fval) else fval
+    text = str(val).strip().rstrip("%").strip()
+    if not text or text in {"-", "--", "nan", "NaN", "None"}:
+        return None
+    try:
+        fval = float(text)
+        return None if not np.isfinite(fval) else fval
+    except ValueError:
+        return None
+
+
+def _find_col(columns: list[str], *candidates: str) -> str | None:
+    """Return first matching column name by exact match or substring priority."""
+    for cand in candidates:
+        if cand in columns:
+            return cand
+    for cand in candidates:
+        for col in columns:
+            if cand in col:
+                return col
+    return None
+
+
+def fetch_ths_industry_fund_flow(cache_dir: Path | None = None) -> dict[str, Any]:
+    """Fetch 5-period THS industry fund flows via akshare and persist data/cache/ths_fund_flow.json."""
+    import akshare as ak
+
+    if cache_dir is None:
+        settings = _load_settings()
+        rel_dir = settings.get("data_source", {}).get("cache", {}).get("dir", "data/cache")
+        resolved_dir = ROOT_DIR / rel_dir
+    else:
+        resolved_dir = Path(cache_dir)
+
+    name_to_code: dict[str, str] = {}
+    sector_path = ROOT_DIR / "config" / "sector_universe.json"
+    if sector_path.exists():
+        try:
+            items = json.loads(sector_path.read_text(encoding="utf-8"))
+            for it in items:
+                if it.get("source") == "ths" and it.get("name") and it.get("code"):
+                    name_to_code[str(it["name"]).strip()] = str(it["code"]).strip()
+        except Exception:
+            pass
+
+    if not name_to_code:
+        df_names = ak.stock_board_industry_name_ths()
+        if df_names is not None and not df_names.empty:
+            for _, row in df_names.iterrows():
+                nm = str(row.get("name", "")).strip()
+                cd = str(row.get("code", "")).strip()
+                if nm and cd:
+                    name_to_code[nm] = cd
+
+    periods: tuple[tuple[str, str], ...] = (
+        ("即时", "net_1d"),
+        ("3日排行", "net_3d"),
+        ("5日排行", "net_5d"),
+        ("10日排行", "net_10d"),
+        ("20日排行", "net_20d"),
+    )
+
+    by_name: dict[str, dict[str, Any]] = {}
+
+    def _ensure_entry(ind_name: str) -> dict[str, Any]:
+        if ind_name not in by_name:
+            by_name[ind_name] = {
+                "name": ind_name,
+                "code": name_to_code.get(ind_name, ""),
+                "net_1d": None,
+                "inflow_1d": None,
+                "outflow_1d": None,
+                "net_3d": None,
+                "net_5d": None,
+                "net_10d": None,
+                "net_20d": None,
+                "lead_stock": None,
+                "lead_pct": None,
+            }
+        return by_name[ind_name]
+
+    for sym_label, net_key in periods:
+        df = ak.stock_fund_flow_industry_ths(symbol=sym_label)
+        if df is None or df.empty:
+            raise RuntimeError(f"ak.stock_fund_flow_industry_ths(symbol={sym_label!r}) returned empty DataFrame")
+        cols = [str(c) for c in df.columns]
+        name_col = _find_col(cols, "行业", "行业名称", "板块名称", "名称")
+        net_col = _find_col(cols, "净额", "净流入", "资金净流入")
+        if name_col is None or net_col is None:
+            raise RuntimeError(
+                f"Unexpected columns for symbol={sym_label!r}: {cols}"
+            )
+        inflow_col = _find_col(cols, "流入资金", "流入") if sym_label == "即时" else None
+        outflow_col = _find_col(cols, "流出资金", "流出") if sym_label == "即时" else None
+        lead_stock_col = _find_col(cols, "领涨股") if sym_label == "即时" else None
+        lead_pct_col = _find_col(cols, "领涨股-涨跌幅", "领涨股涨跌幅") if sym_label == "即时" else None
+
+        for _, row in df.iterrows():
+            ind_name = str(row[name_col]).strip()
+            if not ind_name:
+                continue
+            entry = _ensure_entry(ind_name)
+            entry[net_key] = _parse_cn_amount_yi(row[net_col])
+            if sym_label == "即时":
+                if inflow_col:
+                    entry["inflow_1d"] = _parse_cn_amount_yi(row[inflow_col])
+                if outflow_col:
+                    entry["outflow_1d"] = _parse_cn_amount_yi(row[outflow_col])
+                if lead_stock_col:
+                    ls = str(row[lead_stock_col]).strip()
+                    entry["lead_stock"] = ls if ls and ls not in {"-", "nan", "None"} else None
+                if lead_pct_col:
+                    entry["lead_pct"] = _parse_pct_float(row[lead_pct_col])
+
+    by_code: dict[str, dict[str, Any]] = {}
+    for entry in by_name.values():
+        code = entry.get("code")
+        if code:
+            by_code[str(code)] = entry
+
+    result: dict[str, Any] = {
+        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "by_name": by_name,
+        "by_code": by_code,
+    }
+    resolved_dir.mkdir(parents=True, exist_ok=True)
+    out_path = resolved_dir / "ths_fund_flow.json"
+    out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    return result
+
+
 def process_one_item(
     item: dict[str, Any],
     start_date: str = DEFAULT_HISTORY_START,
@@ -688,7 +1319,27 @@ def process_one_item(
         df_1h = pd.DataFrame(columns=CANONICAL_COLUMNS)
         adj_series = pd.Series(dtype="float64")
 
-        if source == "yahoo":
+        if source == "ths":
+            ths_code = str(
+                item.get("code")
+                or item.get("ths_code")
+                or str(cache_id).removeprefix("sec_ths")
+            )
+            df_1d_full = fetch_ths_industry_daily(
+                ths_code,
+                cache_id,
+                timeout=timeout,
+                retries=retries,
+            )
+            df_1d = df_1d_full[CANONICAL_COLUMNS].copy()
+            save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
+            df_1M = resample_monthly(df_1d)
+            if not df_1M.empty:
+                save_ohlcv(df_1M, cache_id, "1M", cache_dir=cache_dir)
+            df_1w = _resample_daily_to_weekly(df_1d, cache_id)
+            save_ohlcv(df_1w, cache_id, "1w", cache_dir=cache_dir)
+            df_1h = pd.DataFrame(columns=CANONICAL_COLUMNS)
+        elif source == "yahoo":
             yahoo_sym = str(item["yahoo_symbol"])
             try:
                 df_1d = fetch_yahoo_daily(

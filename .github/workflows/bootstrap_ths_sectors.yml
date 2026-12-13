@@ -1,0 +1,262 @@
+name: Bootstrap THS 90 Sectors
+
+on:
+  workflow_dispatch:
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run THS fund flow check, 90-sector fetch, correlation dedup, and categorization
+        run: |
+          python - << 'EOF'
+          import json
+          import sys
+          import traceback
+          from concurrent.futures import ThreadPoolExecutor, as_completed
+          from pathlib import Path
+
+          import akshare as ak
+          import numpy as np
+          import pandas as pd
+
+          from src.data.cleaner import CANONICAL_COLUMNS, save_ohlcv
+          from src.data.fetcher import (
+              _resample_daily_to_weekly,
+              fetch_ths_industry_daily,
+              fetch_ths_industry_fund_flow,
+          )
+
+          out_dir = Path("bootstrap_out")
+          out_dir.mkdir(parents=True, exist_ok=True)
+
+          # 1. Test 5-period THS fund flow first (stop immediately if any period fails or is empty)
+          print("=" * 70)
+          print("[STEP 1] Testing fetch_ths_industry_fund_flow() across all 5 periods...")
+          try:
+              ff_data = fetch_ths_industry_fund_flow(cache_dir=out_dir)
+          except Exception:
+              print("FUND_FLOW_ERROR:")
+              print(traceback.format_exc())
+              sys.exit(1)
+
+          by_name = ff_data.get("by_name", {})
+          print(f"Fund flow updated_at={ff_data.get('updated_at')} | total_industries={len(by_name)}")
+          for key in ("net_1d", "inflow_1d", "outflow_1d", "net_3d", "net_5d", "net_10d", "net_20d"):
+              non_null = sum(1 for v in by_name.values() if v.get(key) is not None)
+              print(f"  period field {key}: non_null={non_null}/{len(by_name)}")
+              if non_null == 0:
+                  print(f"ERROR: period field {key} is completely empty!")
+                  sys.exit(1)
+
+          sample_items = list(by_name.values())[:3]
+          print("Fund flow sample (first 3):")
+          print(json.dumps(sample_items, ensure_ascii=False, indent=2))
+
+          # 2. Fetch all 90 THS industry names & codes
+          print("=" * 70)
+          print("[STEP 2] Fetching THS industry list & full-history 1d + 1w...")
+          df_names = ak.stock_board_industry_name_ths()
+          if df_names is None or df_names.empty:
+              raise RuntimeError("ak.stock_board_industry_name_ths() returned empty")
+          print(f"THS industry list count: {len(df_names)}")
+
+          industries = [
+              {"name": str(r["name"]).strip(), "code": str(r["code"]).strip()}
+              for _, r in df_names.iterrows()
+          ]
+
+          daily_full_map: dict[str, pd.DataFrame] = {}
+          errors: list[str] = []
+
+          def _fetch_one(ind: dict[str, str]) -> tuple[str, str, pd.DataFrame]:
+              code = ind["code"]
+              cache_id = f"sec_ths{code}"
+              df_full = fetch_ths_industry_daily(code, cache_id, timeout=20, retries=4)
+              if df_full.empty:
+                  raise RuntimeError(f"Empty 1d DataFrame for {cache_id} ({ind['name']})")
+              df_1d = df_full[CANONICAL_COLUMNS].copy()
+              save_ohlcv(df_1d, cache_id, "1d", cache_dir=out_dir)
+              df_1w = _resample_daily_to_weekly(df_1d, cache_id)
+              save_ohlcv(df_1w, cache_id, "1w", cache_dir=out_dir)
+              return cache_id, ind["name"], df_full
+
+          with ThreadPoolExecutor(max_workers=6) as pool:
+              futs = {pool.submit(_fetch_one, ind): ind for ind in industries}
+              for fut in as_completed(futs):
+                  ind = futs[fut]
+                  try:
+                      cid, nm, df_full = fut.result()
+                      daily_full_map[cid] = df_full
+                  except Exception as exc:
+                      errors.append(f"{ind['code']} {ind['name']}: {exc}")
+
+          if errors:
+              print("DAILY_FETCH_ERRORS:")
+              for e in errors:
+                  print(" ", e)
+              sys.exit(1)
+
+          print(f"Fetched & saved 1d + 1w for {len(daily_full_map)}/{len(industries)} industries.")
+
+          # Re-run fund flow with complete name->code mapping if any code was missing
+          # (already populated via ak.stock_board_industry_name_ths() inside fetch_ths_industry_fund_flow)
+          print(f"by_code count in ths_fund_flow.json: {len(ff_data.get('by_code', {}))}")
+
+          # 3. 90x90 recent 250-day log return Pearson correlation & greedy dedup (corr >= 0.92)
+          print("=" * 70)
+          print("[STEP 3] Computing 250-day log return correlation & greedy dedup (corr >= 0.92)...")
+          close_series: dict[str, pd.Series] = {}
+          avg_amt_20d: dict[str, float] = {}
+          for ind in industries:
+              cid = f"sec_ths{ind['code']}"
+              df_f = daily_full_map[cid].sort_values("timestamp")
+              s_close = df_f.set_index("timestamp")["close"].tail(251)
+              close_series[cid] = np.log(s_close / s_close.shift(1)).dropna()
+              avg_amt_20d[cid] = float(df_f["amount"].tail(20).mean()) if not df_f.empty else 0.0
+
+          ret_df = pd.DataFrame(close_series).tail(250)
+          corr_mat = ret_df.corr(method="pearson")
+
+          sorted_ids = sorted(
+              [f"sec_ths{ind['code']}" for ind in industries],
+              key=lambda cid: avg_amt_20d[cid],
+              reverse=True,
+          )
+
+          dedup_keep: dict[str, bool] = {}
+          dedup_similar_to: dict[str, str | None] = {}
+          dedup_corr: dict[str, float | None] = {}
+          dropped: set[str] = set()
+
+          for i, cid_i in enumerate(sorted_ids):
+              if cid_i in dropped:
+                  continue
+              dedup_keep[cid_i] = True
+              dedup_similar_to[cid_i] = None
+              dedup_corr[cid_i] = None
+              for cid_j in sorted_ids[i + 1 :]:
+                  if cid_j in dropped:
+                      continue
+                  c_val = float(corr_mat.loc[cid_i, cid_j])
+                  if np.isfinite(c_val) and c_val >= 0.92:
+                      dropped.add(cid_j)
+                      dedup_keep[cid_j] = False
+                      dedup_similar_to[cid_j] = cid_i
+                      dedup_corr[cid_j] = round(c_val, 4)
+
+          kept_ids = [cid for cid in sorted_ids if dedup_keep.get(cid, False)]
+          kept_corr = corr_mat.loc[kept_ids, kept_ids].to_numpy().copy()
+          np.fill_diagonal(kept_corr, -1.0)
+          max_kept_corr = float(np.nanmax(kept_corr)) if len(kept_ids) > 1 else 0.0
+          print(f"Total={len(industries)} | dedup_keep=True: {len(kept_ids)} | dropped: {len(dropped)} | max_kept_pairwise_corr={max_kept_corr:.4f}")
+
+          # 4. Categorize all 90 industries into 5 categories
+          EXACT_CATEGORY: dict[str, str] = {
+              # 科技
+              "半导体": "科技", "消费电子": "科技", "光学光电子": "科技", "元件": "科技",
+              "电子化学品": "科技", "其他电子": "科技", "计算机设备": "科技", "软件开发": "科技",
+              "IT服务": "科技", "通信设备": "科技", "通信服务": "科技", "游戏": "科技",
+              "影视院线": "科技", "广告营销": "科技", "出版": "科技", "数字媒体": "科技",
+              "文化传媒": "科技", "自动化设备": "科技", "军工电子": "科技",
+              # 医药
+              "化学制药": "医药", "中药": "医药", "生物制品": "医药", "医疗器械": "医药",
+              "医疗服务": "医药", "医药商业": "医药",
+              # 周期
+              "煤炭开采加工": "周期", "石油加工贸易": "周期", "油气开采及服务": "周期",
+              "燃气": "周期", "电力": "周期", "贵金属": "周期", "工业金属": "周期",
+              "能源金属": "周期", "小金属": "周期", "金属新材料": "周期", "钢铁": "周期",
+              "化学原料": "周期", "化学制品": "周期", "化学纤维": "周期", "农化制品": "周期",
+              "塑料制品": "周期", "橡胶制品": "周期", "非金属材料": "周期", "建筑材料": "周期",
+              "水泥": "周期", "玻璃玻纤": "周期", "装修建材": "周期", "造纸": "周期",
+              "包装印刷": "周期", "环境治理": "周期", "环保设备": "周期", "航空机场": "周期",
+              "航运港口": "周期", "铁路公路": "周期", "物流": "周期",
+              # 消费
+              "白酒": "消费", "饮料制造": "消费", "食品加工制造": "消费", "农产品加工": "消费",
+              "种植业与林业": "消费", "养殖业": "消费", "渔业": "消费", "饲料": "消费",
+              "零售": "消费", "贸易": "消费", "旅游及酒店": "消费", "景点及旅游": "消费",
+              "酒店及餐饮": "消费", "白色家电": "消费", "黑色家电": "消费", "小家电": "消费",
+              "厨卫电器": "消费", "照明设备": "消费", "家居用品": "消费", "纺织制造": "消费",
+              "服装家纺": "消费", "饰品": "消费", "美容护理": "消费", "教育": "消费",
+              "汽车整车": "消费", "汽车零部件": "消费", "汽车服务": "消费", "摩托车及其他": "消费",
+              "互联网电商": "消费", "综合": "消费",
+              # 金融制造
+              "银行": "金融制造", "证券": "金融制造", "保险": "金融制造", "多元金融": "金融制造",
+              "房地产": "金融制造", "房地产开发": "金融制造", "房地产服务": "金融制造",
+              "通用设备": "金融制造", "专用设备": "金融制造", "工程机械": "金融制造",
+              "轨交设备": "金融制造", "电机": "金融制造", "电网设备": "金融制造",
+              "电池": "金融制造", "光伏设备": "金融制造", "风电设备": "金融制造",
+              "其他电源设备": "金融制造", "仪器仪表": "金融制造", "金属制品": "金融制造",
+              "国防军工": "金融制造", "航空装备": "金融制造", "航天装备": "金融制造",
+              "航海装备": "金融制造", "地面兵装": "金融制造", "建筑装饰": "金融制造",
+              "房屋建设": "金融制造", "专业工程": "金融制造", "装修装饰": "金融制造",
+              "基础建设": "金融制造",
+          }
+
+          def _classify(name: str) -> str:
+              if name in EXACT_CATEGORY:
+                  return EXACT_CATEGORY[name]
+              if any(k in name for k in ("药", "医疗", "生物")):
+                  return "医药"
+              if any(k in name for k in ("半导体", "电子", "通信", "计算机", "软件", "IT", "传媒", "游戏", "影视", "出版", "广告", "数字")):
+                  return "科技"
+              if any(k in name for k in ("银行", "证券", "保险", "金融", "地产", "军工", "装备", "设备", "机械", "电网", "电池", "光伏", "风电", "电源", "工程", "建筑", "建设", "装饰", "仪器", "电机")):
+                  return "金融制造"
+              if any(k in name for k in ("煤", "油", "气", "电", "金属", "钢", "化", "材料", "建材", "水泥", "玻璃", "造纸", "包装", "环保", "环境", "航", "铁", "物流", "塑料", "橡胶")):
+                  return "周期"
+              if any(k in name for k in ("酒", "饮", "食品", "农", "林", "牧", "渔", "饲", "零售", "贸易", "旅游", "酒店", "餐饮", "家电", "家居", "纺织", "服装", "饰品", "美容", "教育", "汽车", "摩托", "电商", "综合")):
+                  return "消费"
+              raise ValueError(f"Unclassified THS industry: {name!r}")
+
+          universe_records: list[dict] = []
+          cat_counts: dict[str, int] = {}
+          for ind in industries:
+              code = ind["code"]
+              name = ind["name"]
+              cid = f"sec_ths{code}"
+              cat = _classify(name)
+              cat_counts[cat] = cat_counts.get(cat, 0) + 1
+              rec = {
+                  "id": cid,
+                  "symbol": cid,
+                  "code": code,
+                  "name": name,
+                  "board": "sector",
+                  "category": cat,
+                  "source": "ths",
+                  "avg_amount_20d": round(avg_amt_20d[cid], 2),
+                  "dedup_keep": bool(dedup_keep[cid]),
+                  "dedup_similar_to": dedup_similar_to[cid],
+                  "dedup_corr": dedup_corr[cid],
+              }
+              universe_records.append(rec)
+
+          print(f"Category counts: {cat_counts}")
+          (out_dir / "sector_universe.json").write_text(
+              json.dumps(universe_records, ensure_ascii=False, indent=2),
+              encoding="utf-8",
+          )
+          p1d = len(list((out_dir / "1d").glob("*.parquet")))
+          p1w = len(list((out_dir / "1w").glob("*.parquet")))
+          print(f"Saved sector_universe.json ({len(universe_records)} items), 1d parquets={p1d}, 1w parquets={p1w}")
+          EOF
+
+      - name: Upload bootstrap artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ths-sectors-bootstrap
+          path: bootstrap_out/
+          retention-days: 3
