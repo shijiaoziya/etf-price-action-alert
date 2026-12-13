@@ -659,6 +659,51 @@ def run_audit() -> dict[str, Any]:
             page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
             metrics["first_paint_list_s"] = round(time.perf_counter() - t_load0, 3)
 
+            # Cold-start notice check (fresh empty IndexedDB, before 5.5s auto-hide)
+            notice_loc = page.locator("#coldStartNotice")
+            notice_loc.wait_for(state="visible", timeout=5000)
+            two_raf(page)
+            cold_notice = page.evaluate(
+                """() => {
+                    const el = document.getElementById('coldStartNotice');
+                    const txt = document.getElementById('coldStartNoticeText')?.textContent?.trim() || '';
+                    if (!el) return { exists: false };
+                    const r = el.getBoundingClientRect();
+                    const cs = getComputedStyle(el);
+                    return {
+                        exists: true,
+                        hiddenClass: el.classList.contains('hidden'),
+                        fadingClass: el.classList.contains('is-fading'),
+                        display: cs.display,
+                        opacity: Number(cs.opacity),
+                        top: Math.round(r.top * 10) / 10,
+                        left: Math.round(r.left * 10) / 10,
+                        width: Math.round(r.width * 10) / 10,
+                        centerX: Math.round((r.left + r.width / 2) * 10) / 10,
+                        viewportCenterX: Math.round((window.innerWidth / 2) * 10) / 10,
+                        text: txt,
+                    };
+                }"""
+            )
+            cold_notice_shot = take_docs_shot(page, "audit_v16_cold_start_notice.png")
+            page.locator("#coldStartNoticeClose").click()
+            notice_loc.wait_for(state="hidden", timeout=3000)
+            closed_after_click = notice_loc.is_hidden()
+            cold_notice["screenshot"] = cold_notice_shot
+            cold_notice["closed_after_click"] = closed_after_click
+            metrics["cold_start_notice"] = cold_notice
+            center_diff = abs((cold_notice.get("centerX") or 0) - (cold_notice.get("viewportCenterX") or 0))
+            if (
+                not cold_notice.get("exists")
+                or cold_notice.get("hiddenClass")
+                or cold_notice.get("display") == "none"
+                or not (45 <= (cold_notice.get("top") or 0) <= 95)
+                or center_diff > 10
+                or "首次打开正在本地缓存" not in (cold_notice.get("text") or "")
+                or not closed_after_click
+            ):
+                fail("ColdStartNotice", cold_notice)
+
             # Wait for all 3 boards (index, sector, etf) preload -> IndexedDB, extra index meta, and #cacheStatusPill hidden
             idb: dict[str, Any] = {}
             pill_hidden = False
@@ -2013,8 +2058,10 @@ def run_audit() -> dict[str, Any]:
             page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
             page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
             reload_first_paint_s = round(time.perf_counter() - t_reload0, 3)
+            reload_cold_notice_hidden = page.locator("#coldStartNotice").is_hidden()
             page.wait_for_timeout(1500)
             reload_pill_hidden = page.locator("#cacheStatusPill").is_hidden()
+            reload_cold_notice_hidden = reload_cold_notice_hidden and page.locator("#coldStartNotice").is_hidden()
             for sym in ["159309", "159131", "512170"]:
                 select_symbol(page, sym)
             switch_board(page, "index")
@@ -2030,12 +2077,13 @@ def run_audit() -> dict[str, Any]:
             metrics["reload_idb"] = {
                 "reload_first_paint_s": reload_first_paint_s,
                 "cache_pill_hidden": reload_pill_hidden,
+                "cold_start_notice_hidden": reload_cold_notice_hidden,
                 "bundle_requests": len(bundle_reqs),
                 "symbols_requests": len(sym_reqs),
                 "etf_extra_index_requests": len(extra_idx_reqs),
                 "data_requests": sorted({u for u in reload_reqs if u.startswith("/data/")}),
             }
-            if bundle_reqs or sym_reqs or not reload_pill_hidden:
+            if bundle_reqs or sym_reqs or not reload_pill_hidden or not reload_cold_notice_hidden:
                 fail("ReloadIDB", metrics["reload_idb"])
 
             # ---------- 11. PWA manifest + Mobile Landscape & Portrait ----------

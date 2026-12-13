@@ -948,6 +948,69 @@ html, body {
   z-index: 100;
 }
 
+.cold-start-notice {
+  position: fixed;
+  top: 52px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 14px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.92);
+  border: 1px solid rgba(56, 189, 248, 0.38);
+  color: #e2e8f0;
+  font-size: 12px;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 8px 24px rgba(2, 6, 23, 0.45);
+  max-width: calc(100vw - 24px);
+  transition: opacity 0.28s ease;
+}
+
+.cold-start-notice.is-fading {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.cold-start-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #38bdf8;
+  box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.55);
+  animation: coldStartPulse 1.6s ease-in-out infinite;
+}
+
+@keyframes coldStartPulse {
+  0%, 100% {
+    opacity: 0.75;
+    box-shadow: 0 0 0 0 rgba(56, 189, 248, 0.55);
+  }
+  50% {
+    opacity: 1;
+    box-shadow: 0 0 0 5px rgba(56, 189, 248, 0);
+  }
+}
+
+.cold-start-close {
+  border: none;
+  background: transparent;
+  color: #94a3b8;
+  font-size: 14px;
+  line-height: 1;
+  padding: 0 2px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.15s ease;
+}
+
+.cold-start-close:hover {
+  color: #f8fafc;
+}
+
 /* 关键度拆分排序按钮与级别多选下拉 */
 .score-sort-wrap {
   position: relative;
@@ -1596,5 +1659,9 @@ html, body {
   .catalog-drawer {
     width: 240px;
     max-width: 78vw;
+  }
+
+  .cold-start-notice {
+    top: 84px;
   }
 }

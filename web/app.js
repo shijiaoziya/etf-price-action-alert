@@ -683,6 +683,9 @@
     catalogSummary: document.getElementById('catalogSummary'),
     catalogCloseBtn: document.getElementById('catalogCloseBtn'),
     catalogList: document.getElementById('catalogList'),
+    coldStartNotice: document.getElementById('coldStartNotice'),
+    coldStartNoticeText: document.getElementById('coldStartNoticeText'),
+    coldStartNoticeClose: document.getElementById('coldStartNoticeClose'),
     toast: document.getElementById('toast'),
   };
 
@@ -905,6 +908,50 @@
     toastTimer = setTimeout(() => {
       els.toast.classList.add('hidden');
     }, durationMs || 2800);
+  }
+
+  let coldStartTimer = null;
+  let coldStartFadeTimer = null;
+  function hideColdStartNotice() {
+    if (coldStartTimer) {
+      clearTimeout(coldStartTimer);
+      coldStartTimer = null;
+    }
+    if (coldStartFadeTimer) {
+      clearTimeout(coldStartFadeTimer);
+      coldStartFadeTimer = null;
+    }
+    if (!els.coldStartNotice || els.coldStartNotice.classList.contains('hidden')) return;
+    els.coldStartNotice.classList.add('is-fading');
+    coldStartFadeTimer = setTimeout(() => {
+      if (els.coldStartNotice) {
+        els.coldStartNotice.classList.add('hidden');
+        els.coldStartNotice.classList.remove('is-fading');
+      }
+      coldStartFadeTimer = null;
+    }, 280);
+  }
+
+  function showColdStartNotice(text, autoHideMs) {
+    if (!els.coldStartNotice) return;
+    if (coldStartTimer) {
+      clearTimeout(coldStartTimer);
+      coldStartTimer = null;
+    }
+    if (coldStartFadeTimer) {
+      clearTimeout(coldStartFadeTimer);
+      coldStartFadeTimer = null;
+    }
+    if (els.coldStartNoticeText && text) {
+      els.coldStartNoticeText.textContent = text;
+    }
+    els.coldStartNotice.classList.remove('is-fading', 'hidden');
+    if (autoHideMs > 0) {
+      coldStartTimer = setTimeout(() => {
+        coldStartTimer = null;
+        hideColdStartNotice();
+      }, autoHideMs);
+    }
   }
 
   function isCoarsePointer() {
@@ -1793,6 +1840,15 @@
       state.activePreloadBoard = null;
       state.preloadRunning = false;
       updateCacheStatusPill();
+      const allDone = BOARD_PRELOAD_ORDER.every((b) => state.loadedBoards.has(b));
+      if (
+        allDone &&
+        els.coldStartNotice &&
+        !els.coldStartNotice.classList.contains('hidden') &&
+        !els.coldStartNotice.classList.contains('is-fading')
+      ) {
+        showColdStartNotice('本地缓存已完成，后续切换与重开即可秒开', 1500);
+      }
     }
   }
 
@@ -1961,6 +2017,8 @@
         if (cachedReport && typeof cachedReport === 'object') {
           renderedFromCache = true;
           await applyReportData(cachedReport, false);
+        } else {
+          showColdStartNotice('首次打开正在本地缓存全部标的与关键位（需几秒），后续打开即可秒开', 5500);
         }
       }
 
@@ -3277,6 +3335,10 @@
         if (is1hAllowed()) setTimeframe('1h');
       }
     });
+
+    if (els.coldStartNoticeClose) {
+      els.coldStartNoticeClose.addEventListener('click', () => hideColdStartNotice());
+    }
 
     els.refreshBtn.addEventListener('click', async () => {
       if (els.refreshBtn.disabled) return;
