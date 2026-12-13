@@ -35,6 +35,7 @@ DATA_DIR = WEB_DIR / "data"
 SCREENSHOT_DIR = Path(
     r"C:\Users\Lenovo\.gemini\antigravity\brain\2be4550c-20cc-4a2b-9eb4-a0d11b1782f0\scratch"
 )
+DOCS_SCREENSHOT_DIR = ROOT_DIR / "docs" / "screenshots"
 HOST = "127.0.0.1"
 PORT = 18767
 BASE_URL = f"http://{HOST}:{PORT}"
@@ -76,6 +77,9 @@ AUDIT_INIT_SCRIPT = """
                       }
                       if (prim && '_binsRaw' in prim) {
                         window.__auditVpPrim = prim;
+                      }
+                      if (prim && '_candlePatterns' in prim) {
+                        window.__auditClimaxPrim = prim;
                       }
                       return origAttach(prim);
                     };
@@ -292,6 +296,13 @@ def park_mouse(page: Page) -> None:
 def take_shot(page: Page, filename: str) -> str:
     SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
     out = SCREENSHOT_DIR / filename
+    page.screenshot(path=str(out), full_page=False)
+    return str(out)
+
+
+def take_docs_shot(page: Page, filename: str) -> str:
+    DOCS_SCREENSHOT_DIR.mkdir(parents=True, exist_ok=True)
+    out = DOCS_SCREENSHOT_DIR / filename
     page.screenshot(path=str(out), full_page=False)
     return str(out)
 
@@ -904,6 +915,113 @@ def run_audit() -> dict[str, Any]:
             switch_board(page, "etf")
             metrics["best_etf_jump"] = best_etf_jumps
 
+            # ---------- 5d. Cross-border/commodity ETF skip candle_patterns & #underlyingBtn guide ----------
+            switch_board(page, "etf")
+            switch_timeframe(page, "1d")
+            ub_checks: dict[str, Any] = {}
+            for sym, exp_text, exp_idx in (
+                ("159941", "原K线 · 纳斯达克100 (NDX)", "idx_usNDX"),
+                ("518880", "原K线 · COMEX黄金 (GC=F)", "idx_cmdGC"),
+            ):
+                select_symbol(page, sym)
+                two_raf(page)
+                page.wait_for_timeout(200)
+                st = page.evaluate(
+                    """() => {
+                        const btn = document.getElementById('underlyingBtn');
+                        const climax = window.__auditClimaxPrim;
+                        const cps = climax && Array.isArray(climax._candlePatterns) ? climax._candlePatterns : null;
+                        return {
+                            btnVisible: Boolean(btn && !btn.classList.contains('hidden')),
+                            btnText: btn ? btn.textContent.trim() : '',
+                            candlePatternsCount: cps ? cps.length : -1,
+                        };
+                    }"""
+                )
+                ub_checks[sym] = st
+                if not st["btnVisible"] or exp_text not in st["btnText"] or st["candlePatternsCount"] != 0:
+                    fail("UnderlyingGuide", f"{sym}: {st}, expected text={exp_text!r}, candlePatternsCount=0")
+                if sym == "518880":
+                    park_mouse(page)
+                    screenshots.append({
+                        "file": take_docs_shot(page, "audit_v10_gold_etf_guide.png"),
+                        "desc": "518880 黄金ETF华安跳过形态与原K线导引",
+                    })
+                    page.locator("#underlyingBtn").click()
+                    page.wait_for_function(
+                        "document.querySelector('#boardTabs .board-tab.active')?.dataset.board === 'index'",
+                        timeout=8000,
+                    )
+                    page.wait_for_function(
+                        f"document.querySelector('.etf-item.active')?.dataset.symbol === '{exp_idx}'",
+                        timeout=10000,
+                    )
+                    page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+                    two_raf(page)
+                    page.wait_for_timeout(450)
+                    idx_st = page.evaluate(
+                        """() => {
+                            const climax = window.__auditClimaxPrim;
+                            const cps = climax && Array.isArray(climax._candlePatterns) ? climax._candlePatterns : [];
+                            const chip = document.querySelector('.layer-chip[data-layer="candle_patterns"]');
+                            return {
+                                board: document.querySelector('#boardTabs .board-tab.active')?.dataset.board,
+                                activeSymbol: document.querySelector('.etf-item.active')?.dataset.symbol,
+                                candlePatternsCount: cps.length,
+                                candlePatternChipActive: Boolean(chip && chip.classList.contains('active')),
+                            };
+                        }"""
+                    )
+                    ub_checks["518880_jump_to_idx_cmdGC"] = idx_st
+                    if (
+                        idx_st["board"] != "index"
+                        or idx_st["activeSymbol"] != exp_idx
+                        or idx_st["candlePatternsCount"] <= 0
+                        or not idx_st["candlePatternChipActive"]
+                    ):
+                        fail("UnderlyingGuide", f"518880 -> {exp_idx}: {idx_st}")
+                    park_mouse(page)
+                    screenshots.append({
+                        "file": take_docs_shot(page, "audit_v10_gold_native_candles.png"),
+                        "desc": "idx_cmdGC COMEX黄金原生K线与极端K线形态高亮",
+                    })
+            metrics["underlying_guide"] = ub_checks
+
+            # ---------- 5e. Index board 商品/海外 pill & 31 indices real 1d/1w bars ----------
+            switch_board(page, "index")
+            page.locator('#categoryFilters .pill[data-cat="商品/海外"]').click()
+            page.wait_for_timeout(200)
+            comm_items = [d["id"] for d in list_dom_items(page)]
+            page.locator('#categoryFilters .pill[data-cat="all"]').click()
+            page.wait_for_timeout(200)
+            all_idx_items = [d["id"] for d in list_dom_items(page)]
+            bundle_idx = load_json(DATA_DIR / "bundle_index.json").get("symbols") or {}
+            from datetime import date as _date
+            bad_idx_bars = []
+            for idx_id in all_idx_items:
+                sym_d = bundle_idx.get(idx_id) or {}
+                tfs = sym_d.get("timeframes") or {}
+                b1d = (tfs.get("1d") or {}).get("bars") or []
+                b1w = (tfs.get("1w") or {}).get("bars") or []
+                if len(b1d) < 50 or len(b1w) < 10:
+                    bad_idx_bars.append({"id": idx_id, "1d": len(b1d), "1w": len(b1w), "reason": "too_few_bars"})
+                    continue
+                d1d = [_date.fromisoformat(str(x[0] if isinstance(x, list) else (x.get("time") or x.get("date")))[:10]) for x in b1d[-5:]]
+                d1w = [_date.fromisoformat(str(x[0] if isinstance(x, list) else (x.get("time") or x.get("date")))[:10]) for x in b1w[-5:]]
+                g1d = [(d1d[i + 1] - d1d[i]).days for i in range(len(d1d) - 1)]
+                g1w = [(d1w[i + 1] - d1w[i]).days for i in range(len(d1w) - 1)]
+                if any(g <= 0 or g > 6 for g in g1d) or any(g < 5 for g in g1w):
+                    bad_idx_bars.append({"id": idx_id, "g1d": g1d, "g1w": g1w})
+            metrics["index_commodity_overseas"] = {
+                "commodity_overseas_count": len(comm_items),
+                "commodity_overseas_ids": comm_items,
+                "total_index_count": len(all_idx_items),
+                "bad_idx_bars": bad_idx_bars,
+            }
+            if len(comm_items) != 10 or len(all_idx_items) != 31 or bad_idx_bars:
+                fail("IndexCategory", metrics["index_commodity_overseas"])
+            switch_board(page, "etf")
+
             # ---------- 6. Extra-pool ETF search ----------
             clear_search(page)
             empty = list_dom_items(page)
@@ -1030,6 +1148,76 @@ def run_audit() -> dict[str, Any]:
                     fail("Hover", f"{sym}@{tf}: no hoverable pattern line found")
             metrics["volume_profile"] = vp_checks
             metrics["hover_linkage"] = hover_all
+
+            # ---------- 9b. W底/M顶 click interaction (popover + Fib + 波段VP, no conflict) ----------
+            bundle_etf = load_json(DATA_DIR / "bundle_etf.json").get("symbols") or {}
+            mw_candidates = []
+            for it in pool_etf:
+                sid = str(it["id"])
+                td1d = ((bundle_etf.get(sid) or {}).get("timeframes") or {}).get("1d") or {}
+                for pat in td1d.get("patterns") or []:
+                    if pat.get("pattern_type") in ("double_bottom", "double_top") and pat.get("id"):
+                        mw_candidates.append((sid, pat["id"], pat.get("pattern_type")))
+                        break
+            mw_result: dict[str, Any] = {"checked": False}
+            for mw_sym, mw_pat_id, mw_ptype in mw_candidates[:8]:
+                select_symbol(page, mw_sym)
+                switch_timeframe(page, "1d")
+                park_mouse(page)
+                two_raf(page)
+                page.wait_for_timeout(300)
+                cands = page.evaluate(JS_PATTERN_HIT_CANDIDATES)
+                target = next(
+                    (c for c in cands if c.get("pattern_id") == mw_pat_id or mw_pat_id in str(c.get("id") or "")),
+                    None,
+                )
+                if not target:
+                    continue
+                page.mouse.click(target["pageX"], target["pageY"])
+                page.wait_for_timeout(200)
+                two_raf(page)
+                page.wait_for_timeout(200)
+                click_st = page.evaluate(
+                    """() => {
+                        const pop = document.getElementById('levelPopover');
+                        const tp = window.__auditTpPrim;
+                        const vp = window.__auditVpPrim;
+                        const focused = tp && tp._opts && tp._opts.focusedIds ? Array.from(tp._opts.focusedIds) : [];
+                        const legFibs = tp && tp._renderData && Array.isArray(tp._renderData.legFibs) ? tp._renderData.legFibs : [];
+                        const selectedLeg = tp && tp._opts ? tp._opts.selectedLeg : null;
+                        const pocLabel = vp && vp._pocLevel ? vp._pocLevel.label : null;
+                        return {
+                            popoverVisible: Boolean(pop && !pop.classList.contains('hidden') && pop.innerHTML.trim().length > 0),
+                            focusedIds: focused,
+                            selectedLegId: selectedLeg ? selectedLeg.id : null,
+                            legFibsCount: legFibs.length,
+                            pocLabel: pocLabel,
+                        };
+                    }"""
+                )
+                mw_result = {
+                    "checked": True,
+                    "symbol": mw_sym,
+                    "pattern_id": mw_pat_id,
+                    "pattern_type": mw_ptype,
+                    "hit": {"cat": target["cat"], "id": target["id"]},
+                    **click_st,
+                }
+                if (
+                    not click_st["popoverVisible"]
+                    or not click_st["focusedIds"]
+                    or not click_st["selectedLegId"]
+                    or click_st["legFibsCount"] != 3
+                    or click_st["pocLabel"] != "波段VP · POC"
+                ):
+                    fail("MWClick", mw_result)
+                # Click empty area to clear selection before reload test
+                page.mouse.click(80, 80)
+                page.wait_for_timeout(150)
+                break
+            if not mw_result["checked"]:
+                fail("MWClick", "No clickable double_bottom/double_top candidate found in viewport")
+            metrics["mw_click_interaction"] = mw_result
 
             # ---------- 10. Reload -> SWR + IndexedDB hit across all 3 boards ----------
             mark = len(net)

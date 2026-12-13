@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 from numpy.lib.stride_tricks import sliding_window_view
 
-from src.price_action.swings import SwingPoint, format_bar_time, to_unix_ts
+from src.price_action.swings import SwingPoint, compute_atr, format_bar_time, to_unix_ts
 
 # 2026-12-12 (#179): max consolidation box height / mid price per timeframe.
 ZONE_MAX_HEIGHT_PCT = {"1h": 0.05, "1d": 0.08, "1w": 0.14, "1M": 0.20}
@@ -426,3 +426,207 @@ def detect_climax_days(
         lv.pop("_bar_idx", None)
 
     return levels, climax_bars
+
+
+def _infer_timeframe_from_df(df: pd.DataFrame) -> str:
+    """Infer '1h' vs '1d' when timeframe is not explicitly passed."""
+    if len(df) >= 2:
+        ts_s = pd.to_datetime(df["timestamp"])
+        diffs = ts_s.diff().dropna()
+        if not diffs.empty and diffs.median() < pd.Timedelta(hours=12):
+            return "1h"
+        if any(t.hour != 0 or t.minute != 0 for t in ts_s.iloc[: min(10, len(ts_s))]):
+            return "1h"
+    return "1d"
+
+
+def detect_extreme_candle_patterns(
+    df: pd.DataFrame,
+    swings: dict | list | None = None,
+    max_bars: int = 8,
+    timeframe: str | None = None,
+) -> list[dict]:
+    """Detect extreme Price Action candlestick patterns over the recent 250 bars.
+
+    Recognizes Pin Bar (bull/bear), Extreme Engulfing (bull/bear),
+    Outside Reversal (bull/bear), and Extreme Doji. At most one highest-strength
+    pattern is kept per bar, returning up to ``max_bars`` most recent matches.
+    """
+    if df is None or df.empty or len(df) < 2 or max_bars <= 0:
+        return []
+
+    work_df = df.tail(250).reset_index(drop=True)
+    tf = timeframe if timeframe is not None else _infer_timeframe_from_df(work_df)
+
+    atr_series = compute_atr(work_df, period=14)
+    opens = work_df["open"].to_numpy(dtype=np.float64)
+    highs = work_df["high"].to_numpy(dtype=np.float64)
+    lows = work_df["low"].to_numpy(dtype=np.float64)
+    closes = work_df["close"].to_numpy(dtype=np.float64)
+    atr_arr = atr_series.to_numpy(dtype=np.float64)
+    rng_series = pd.Series(highs - lows, dtype="float64")
+    med_rng_arr = rng_series.rolling(window=20, min_periods=1).median().to_numpy(dtype=np.float64)
+    times = [format_bar_time(ts, tf) for ts in work_df["timestamp"]]
+
+    results: list[tuple[int, dict]] = []
+    n = len(work_df)
+
+    for i in range(1, n):
+        o = float(opens[i])
+        h = float(highs[i])
+        l = float(lows[i])
+        c = float(closes[i])
+        rng = h - l
+        atr14 = float(atr_arr[i])
+        med_rng = float(med_rng_arr[i])
+
+        if rng <= 1e-12 or atr14 <= 1e-12:
+            continue
+        # Noise filter: ignore bars with range smaller than 0.7 * max(atr14, med_rng)
+        if rng < 0.7 * max(atr14, med_rng):
+            continue
+
+        body_high = max(o, c)
+        body_low = min(o, c)
+        body = body_high - body_low
+        upper_wick = max(0.0, h - body_high)
+        lower_wick = max(0.0, body_low - l)
+        close_pos = (c - l) / rng
+        is_bull = c > o
+        is_bear = c < o
+
+        po = float(opens[i - 1])
+        ph = float(highs[i - 1])
+        pl = float(lows[i - 1])
+        pc = float(closes[i - 1])
+        p_body_high = max(po, pc)
+        p_body_low = min(po, pc)
+        p_body = p_body_high - p_body_low
+        prev_is_bull = pc > po
+        prev_is_bear = pc < po
+
+        candidates: list[dict] = []
+
+        # 1. Pin Bar (锤子 / 流星)
+        if rng >= 1.15 * atr14:
+            if lower_wick >= 2.2 * body and lower_wick >= 0.62 * rng and upper_wick <= 0.18 * rng:
+                wick_ratio = lower_wick / max(body, 0.05 * rng)
+                strength = (rng / atr14) * (lower_wick / rng) * 1.5
+                candidates.append(
+                    {
+                        "pattern": "pin_bar_bull",
+                        "label": "看涨PinBar",
+                        "direction": "bull",
+                        "strength": strength,
+                        "wick_ratio": wick_ratio,
+                        "desc": f"下影占全幅{lower_wick / rng * 100:.0f}%，影线/实体{wick_ratio:.1f}x，振幅{rng / atr14:.2f}×ATR",
+                    }
+                )
+            elif upper_wick >= 2.2 * body and upper_wick >= 0.62 * rng and lower_wick <= 0.18 * rng:
+                wick_ratio = upper_wick / max(body, 0.05 * rng)
+                strength = (rng / atr14) * (upper_wick / rng) * 1.5
+                candidates.append(
+                    {
+                        "pattern": "pin_bar_bear",
+                        "label": "看跌PinBar",
+                        "direction": "bear",
+                        "strength": strength,
+                        "wick_ratio": wick_ratio,
+                        "desc": f"上影占全幅{upper_wick / rng * 100:.0f}%，影线/实体{wick_ratio:.1f}x，振幅{rng / atr14:.2f}×ATR",
+                    }
+                )
+
+        # 2. Extreme Engulfing (极端吞没)
+        if body >= 1.25 * atr14 and body_high >= p_body_high and body_low <= p_body_low and body >= 1.5 * p_body:
+            if is_bull and prev_is_bear:
+                body_mult = body / max(p_body, 1e-9)
+                strength = (body / atr14) * 1.55
+                candidates.append(
+                    {
+                        "pattern": "engulfing_bull",
+                        "label": "看涨吞没",
+                        "direction": "bull",
+                        "strength": strength,
+                        "wick_ratio": body / rng,
+                        "desc": f"阳实体{body / atr14:.2f}×ATR，完全吞没前阴实体{body_mult:.1f}x",
+                    }
+                )
+            elif is_bear and prev_is_bull:
+                body_mult = body / max(p_body, 1e-9)
+                strength = (body / atr14) * 1.55
+                candidates.append(
+                    {
+                        "pattern": "engulfing_bear",
+                        "label": "看跌吞没",
+                        "direction": "bear",
+                        "strength": strength,
+                        "wick_ratio": body / rng,
+                        "desc": f"阴实体{body / atr14:.2f}×ATR，完全吞没前阳实体{body_mult:.1f}x",
+                    }
+                )
+
+        # 3. Outside Reversal (外包反转)
+        if h > ph and l < pl and rng >= 1.35 * atr14:
+            if close_pos >= 0.75 and (prev_is_bear or lower_wick >= 0.30 * rng):
+                strength = (rng / atr14) * 1.35
+                candidates.append(
+                    {
+                        "pattern": "outside_bull",
+                        "label": "看涨外包反转",
+                        "direction": "bull",
+                        "strength": strength,
+                        "wick_ratio": max(lower_wick, body) / rng,
+                        "desc": f"外包前高前低，振幅{rng / atr14:.2f}×ATR，收于全幅上{100 - close_pos * 100:.0f}%",
+                    }
+                )
+            elif close_pos <= 0.25 and (prev_is_bull or upper_wick >= 0.30 * rng):
+                strength = (rng / atr14) * 1.35
+                candidates.append(
+                    {
+                        "pattern": "outside_bear",
+                        "label": "看跌外包反转",
+                        "direction": "bear",
+                        "strength": strength,
+                        "wick_ratio": max(upper_wick, body) / rng,
+                        "desc": f"外包前高前低，振幅{rng / atr14:.2f}×ATR，收于全幅下{close_pos * 100:.0f}%",
+                    }
+                )
+
+        # 4. Extreme Doji (极端十字星)
+        if rng >= 1.45 * atr14 and body <= 0.12 * rng and upper_wick >= 0.25 * rng and lower_wick >= 0.25 * rng:
+            wick_ratio = (upper_wick + lower_wick) / max(body, 0.05 * rng)
+            strength = (rng / atr14) * (1.0 - body / rng) * 1.25
+            candidates.append(
+                {
+                    "pattern": "extreme_doji",
+                    "label": "极端十字星",
+                    "direction": "neutral",
+                    "strength": strength,
+                    "wick_ratio": wick_ratio,
+                    "desc": f"长上下影十字星，振幅{rng / atr14:.2f}×ATR，实体仅占{body / rng * 100:.0f}%",
+                }
+            )
+
+        if candidates:
+            best = max(candidates, key=lambda x: x["strength"])
+            results.append(
+                (
+                    i,
+                    {
+                        "time": times[i],
+                        "pattern": best["pattern"],
+                        "label": best["label"],
+                        "direction": best["direction"],
+                        "strength": round(float(best["strength"]), 3),
+                        "wick_ratio": round(float(best["wick_ratio"]), 2),
+                        "high": round(h, 4),
+                        "low": round(l, 4),
+                        "open": round(o, 4),
+                        "close": round(c, 4),
+                        "desc": best["desc"],
+                    },
+                )
+            )
+
+    results.sort(key=lambda x: x[0], reverse=True)
+    return [item for _, item in results[:max_bars]]

@@ -1,11 +1,43 @@
 /**
  * climax_highlighter.js
  * Lightweight Charts v5 Canvas Primitive (pure geometry, zero permanent text):
- * - Strictly 1d climax bars (>=3x MA20): highlight only the candlestick itself within [yHigh, yLow]
- * - Registers climax candlestick rects into PAHitRegistry for hover highlight & click popup
+ * - Strictly 1d climax bars (>=2x/3x MA20): amber-gold (#facc15) candlestick highlight
+ * - Extreme candle patterns (bull/bear/neutral): cyan/magenta/silver highlight + diamond marker
+ * - Registers into PAHitRegistry for hover highlight & click popup
  */
 (function (global) {
   'use strict';
+
+  const PATTERN_STYLE = {
+    bull: {
+      stroke: '#22d3ee',
+      fill: 'rgba(34, 211, 238, 0.16)',
+      fillFocused: 'rgba(34, 211, 238, 0.28)',
+      diamondTop: false,
+    },
+    bear: {
+      stroke: '#e879f9',
+      fill: 'rgba(232, 121, 249, 0.16)',
+      fillFocused: 'rgba(232, 121, 249, 0.28)',
+      diamondTop: true,
+    },
+    neutral: {
+      stroke: '#f1f5f9',
+      fill: 'rgba(241, 245, 249, 0.14)',
+      fillFocused: 'rgba(241, 245, 249, 0.26)',
+      diamondTop: true,
+    },
+  };
+
+  function drawDiamond(ctx, cx, cy, r) {
+    ctx.beginPath();
+    ctx.moveTo(cx, cy - r);
+    ctx.lineTo(cx + r, cy);
+    ctx.lineTo(cx, cy + r);
+    ctx.lineTo(cx - r, cy);
+    ctx.closePath();
+    ctx.fill();
+  }
 
   class ClimaxHighlighterRenderer {
     constructor(source) {
@@ -72,6 +104,54 @@
           ctx.restore();
         }
 
+        // Render extreme candle patterns (no permanent text labels on chart)
+        for (const cp of data.patterns || []) {
+          const cx = cp.x * hRatio;
+          if (cx < -barW * 2 || cx > width + barW * 2) continue;
+
+          const padLog = cp.hasClimaxOverlap ? 2 : 0;
+          const topLog = Math.min(cp.yHigh, cp.yLow) - padLog;
+          const botLog = Math.max(cp.yHigh, cp.yLow) + padLog;
+          const halfWLog = barWLog * 0.54 + padLog;
+
+          if (cp.level) {
+            hitEntries.push({
+              kind: 'filled_rect',
+              x1: cp.x - halfWLog,
+              y1: topLog,
+              x2: cp.x + halfWLog,
+              y2: botLog,
+              level: cp.level,
+            });
+          }
+
+          const style = PATTERN_STYLE[cp.direction] || PATTERN_STYLE.neutral;
+          const rectX = (cp.x - halfWLog) * hRatio;
+          const rectW = halfWLog * 2 * hRatio;
+          const rectY = topLog * vRatio;
+          const rectH = Math.max(4 * vRatio, (botLog - topLog) * vRatio);
+
+          ctx.save();
+          ctx.globalAlpha = cp.isFocused ? 1.0 : cp.alpha;
+
+          ctx.fillStyle = cp.isFocused ? style.fillFocused : style.fill;
+          ctx.fillRect(rectX, rectY, rectW, rectH);
+
+          ctx.strokeStyle = style.stroke;
+          ctx.lineWidth = (cp.isFocused ? 2.0 : 1.2) * hRatio;
+          ctx.strokeRect(rectX, rectY, rectW, rectH);
+
+          // Small diamond marker ◆ at top (bear/neutral) or bottom (bull)
+          const rDiamond = Math.max(2.6, Math.min(4.0, barWLog * 0.28)) * hRatio;
+          const diamondY = style.diamondTop
+            ? rectY - rDiamond - 3 * vRatio
+            : rectY + rectH + rDiamond + 3 * vRatio;
+          ctx.fillStyle = style.stroke;
+          drawDiamond(ctx, cx, diamondY, rDiamond);
+
+          ctx.restore();
+        }
+
         ctx.restore();
         if (hitReg) hitReg.setEntries('climax', hitEntries);
       });
@@ -100,11 +180,13 @@
       this._requestUpdate = null;
       this._paneView = new ClimaxHighlighterPaneView(this);
       this._climaxBars = [];
+      this._candlePatterns = [];
       this._climaxLevels = [];
       this._allBars = [];
       this._currentTf = '1d';
       this._opts = {
         showClimax: true,
+        showCandlePatterns: true,
         farMode: 'dim',
         focusedIds: null,
       };
@@ -125,6 +207,7 @@
 
     setData(payload, options) {
       this._climaxBars = (payload && payload.climax_bars) || [];
+      this._candlePatterns = (payload && payload.candle_patterns) || [];
       this._climaxLevels = ((payload && payload.key_levels) || []).filter(
         (lv) => lv.type === 'climax_day'
       );
@@ -137,17 +220,16 @@
     }
 
     updateAllViews() {
-      if (!this._chart || !this._series || !this._opts.showClimax) {
+      const showClimax = Boolean(this._opts.showClimax);
+      const showPatterns = this._opts.showCandlePatterns !== false;
+      if (!this._chart || !this._series || (!showClimax && !showPatterns)) {
         this._renderData = null;
         if (global.PAHitRegistry) global.PAHitRegistry.setEntries('climax', []);
         return;
       }
 
       const timeScale = this._chart.timeScale();
-      const chartWidth = timeScale.width ? timeScale.width() : 900;
-      const reg = global.PALabelRegistry;
       const focusedIds = this._opts.focusedIds;
-      const hideFar = this._opts.farMode === 'hide';
 
       let barWidth = 6;
       if (this._allBars.length >= 2) {
@@ -159,7 +241,8 @@
       }
 
       const barsOut = [];
-      if (this._currentTf === '1d') {
+      const climaxTimeSet = new Set();
+      if (showClimax && this._currentTf === '1d') {
         for (const cb of this._climaxBars) {
           const x = timeScale.timeToCoordinate(cb.time);
           if (x === null) continue;
@@ -168,6 +251,7 @@
           const yLow = this._series.priceToCoordinate(cb.low);
           const yClose = this._series.priceToCoordinate(cb.close);
           if (yOpen === null || yHigh === null || yLow === null || yClose === null) continue;
+          climaxTimeSet.add(String(cb.time));
           const levelId = `climax_bar_${cb.time}`;
           const isFocused = Boolean(focusedIds && focusedIds.has(levelId));
           const alpha = focusedIds && focusedIds.size > 0 ? (isFocused ? 1.0 : 0.25) : 1.0;
@@ -191,9 +275,49 @@
         }
       }
 
+      const patternsOut = [];
+      if (showPatterns) {
+        for (const cp of this._candlePatterns) {
+          const x = timeScale.timeToCoordinate(cp.time);
+          if (x === null) continue;
+          const yHigh = this._series.priceToCoordinate(cp.high);
+          const yLow = this._series.priceToCoordinate(cp.low);
+          if (yHigh === null || yLow === null) continue;
+          const direction = cp.direction === 'bull' || cp.direction === 'bear' ? cp.direction : 'neutral';
+          const levelId = `candle_pattern_${cp.time}_${cp.pattern || direction}`;
+          const isFocused = Boolean(focusedIds && focusedIds.has(levelId));
+          const alpha = focusedIds && focusedIds.size > 0 ? (isFocused ? 1.0 : 0.25) : 1.0;
+          patternsOut.push({
+            x,
+            yHigh,
+            yLow,
+            direction,
+            hasClimaxOverlap: climaxTimeSet.has(String(cp.time)),
+            isFocused,
+            alpha,
+            level: {
+              id: levelId,
+              timeframe: this._currentTf,
+              type: 'candle_pattern',
+              kind: 'candle_pattern',
+              pattern: cp.pattern || '',
+              label: cp.label || cp.pattern || '极端K线形态',
+              direction,
+              strength: cp.strength,
+              wick_ratio: cp.wick_ratio,
+              desc: cp.desc || '',
+              price_ref: cp.close !== undefined ? cp.close : cp.high,
+              high: cp.high,
+              low: cp.low,
+            },
+          });
+        }
+      }
+
       this._renderData = {
         barWidth,
         bars: barsOut,
+        patterns: patternsOut,
       };
     }
 

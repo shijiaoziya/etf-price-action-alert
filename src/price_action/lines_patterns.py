@@ -797,6 +797,75 @@ def _beats_hinge_fit(y: np.ndarray, u_v: float, ext_rel: int, sse_quad: float, r
     return sse_quad <= ratio * best
 
 
+def _resolve_prior_trend_and_origin_arrays(
+    first_pivot_idx: int,
+    extreme_price: float,
+    neck_price: float,
+    height: float,
+    span: int,
+    local_atr: float,
+    bias: str,
+    *,
+    highs: np.ndarray,
+    lows: np.ndarray,
+    pivots: list[SwingPoint],
+) -> tuple[bool, int | None, float | None]:
+    """Check prior trend leg (>= 0.85 * height) and locate a nearby 1x swing origin pivot."""
+    max_lookback = max(60, 2 * max(1, span))
+    look_start = max(0, first_pivot_idx - max_lookback)
+    if first_pivot_idx <= look_start or height <= 0:
+        return False, None, None
+
+    is_bear = bias == "bearish"
+    target_1x = neck_price - height if is_bear else neck_price + height
+    want_kind = "low" if is_bear else "high"
+    tol = max(0.35 * height, 1.0 * local_atr)
+
+    best_p: SwingPoint | None = None
+    best_cost = float("inf")
+    for p in pivots:
+        if p.kind != want_kind or p.index < look_start or p.index >= first_pivot_idx:
+            continue
+        if is_bear:
+            if np.any(highs[p.index:first_pivot_idx] > extreme_price + 0.8 * local_atr):
+                continue
+        else:
+            if np.any(lows[p.index:first_pivot_idx] < extreme_price - 0.8 * local_atr):
+                continue
+        dist = abs(float(p.price) - target_1x)
+        if dist > tol:
+            continue
+        cost = dist / max(height, 1e-6) + 0.15 * ((first_pivot_idx - p.index) / max(1, max_lookback))
+        if cost < best_cost:
+            best_cost = cost
+            best_p = p
+
+    orig_idx = best_p.index if best_p is not None else None
+    orig_price = float(best_p.price) if best_p is not None else None
+
+    if best_p is not None:
+        return True, orig_idx, orig_price
+
+    if is_bear:
+        seg_lows = lows[look_start:first_pivot_idx]
+        rel_idx = int(np.argmin(seg_lows))
+        prior_idx = look_start + rel_idx
+        prior_val = float(seg_lows[rel_idx])
+        ok_prior = (neck_price - prior_val >= 0.85 * height) and not bool(
+            np.any(highs[prior_idx:first_pivot_idx] > extreme_price + 0.8 * local_atr)
+        )
+    else:
+        seg_highs = highs[look_start:first_pivot_idx]
+        rel_idx = int(np.argmax(seg_highs))
+        prior_idx = look_start + rel_idx
+        prior_val = float(seg_highs[rel_idx])
+        ok_prior = (prior_val - neck_price >= 0.85 * height) and not bool(
+            np.any(lows[prior_idx:first_pivot_idx] < extreme_price - 0.8 * local_atr)
+        )
+
+    return ok_prior, None, None
+
+
 def detect_rounding_top_bottom(
     df: pd.DataFrame,
     atr: pd.Series,
@@ -1025,11 +1094,8 @@ def detect_rounding_top_bottom(
             )
         local_atr = r["atr"]
         height = abs(r["ext_price"] - neck)
-        o_idx = r["o_idx"]
-        origin_price = float(lows[o_idx]) if is_top else float(highs[o_idx])
         rim_kind = "low" if is_top else "high"
         ext_kind = "high" if is_top else "low"
-        p_origin = SwingPoint(o_idx, times[o_idx], ts_arr[o_idx], origin_price, rim_kind, height / local_atr)
         p_left = SwingPoint(
             s, times[s], ts_arr[s], float(lows[s] if is_top else highs[s]), rim_kind, r["depth"] / local_atr
         )
@@ -1039,19 +1105,40 @@ def detect_rounding_top_bottom(
         p_right = SwingPoint(
             e, times[e], ts_arr[e], float(lows[e] if is_top else highs[e]), rim_kind, r["depth"] / local_atr
         )
+        _, orig_idx, orig_price = _resolve_prior_trend_and_origin_arrays(
+            s,
+            r["ext_price"],
+            neck,
+            height,
+            L,
+            local_atr,
+            bias,
+            highs=highs,
+            lows=lows,
+            pivots=pivots,
+        )
+        if orig_idx is not None and orig_price is not None:
+            p_origin = SwingPoint(orig_idx, times[orig_idx], ts_arr[orig_idx], orig_price, rim_kind, height / local_atr)
+            origin_fields = {
+                "start_ts": p_origin.ts,
+                "origin_price": round(orig_price, 4),
+                "origin_ts": p_origin.ts,
+                "origin_time": p_origin.time,
+            }
+            pts_list = [p.to_dict() for p in (p_origin, p_left, p_ext, p_right)]
+        else:
+            origin_fields = {"start_ts": p_left.ts}
+            pts_list = [p.to_dict() for p in (p_left, p_ext, p_right)]
         out.append(
             {
                 "pattern_type": "rounding_top" if is_top else "rounding_bottom",
                 "geometry_kind": "rounding",
                 "label": "圆弧顶（看跌）" if is_top else "圆弧底（看涨）",
                 "bias": bias,
-                "start_ts": p_origin.ts,
+                **origin_fields,
                 "start_idx": s,
                 "end_idx": e,
-                "origin_price": round(origin_price, 4),
-                "origin_ts": p_origin.ts,
-                "origin_time": p_origin.time,
-                "points": [p.to_dict() for p in (p_origin, p_left, p_ext, p_right)],
+                "points": pts_list,
                 "curve_points": curve_points,
                 "neckline_points": [
                     {"time": times[s], "ts": ts_arr[s], "price": round(neck, 4)},
@@ -1111,7 +1198,7 @@ def detect_classic_patterns(
     last_ts = ts_arr[-1]
     recency_limit = max(0, n - 90)
 
-    def _has_prior_trend_leg(
+    def _resolve_prior_trend_and_origin(
         first_pivot_idx: int,
         extreme_price: float,
         neck_price: float,
@@ -1119,34 +1206,19 @@ def detect_classic_patterns(
         span: int,
         local_atr: float,
         bias: str,
-    ) -> tuple[bool, int, float]:
-        look_start = max(0, first_pivot_idx - max(80, 2 * max(1, span)))
-        if first_pivot_idx <= look_start or height <= 0:
-            return False, first_pivot_idx, extreme_price
-        if bias == "bearish":
-            seg_lows = lows[look_start:first_pivot_idx]
-            rel_idx = int(np.argmin(seg_lows))
-            prior_low_idx = look_start + rel_idx
-            prior_low = float(seg_lows[rel_idx])
-            if neck_price - prior_low < 0.95 * height:
-                return False, prior_low_idx, prior_low
-            if first_pivot_idx > prior_low_idx and np.any(
-                highs[prior_low_idx:first_pivot_idx] > extreme_price + 0.8 * local_atr
-            ):
-                return False, prior_low_idx, prior_low
-            return True, prior_low_idx, prior_low
-
-        seg_highs = highs[look_start:first_pivot_idx]
-        rel_idx = int(np.argmax(seg_highs))
-        prior_high_idx = look_start + rel_idx
-        prior_high = float(seg_highs[rel_idx])
-        if prior_high - neck_price < 0.95 * height:
-            return False, prior_high_idx, prior_high
-        if first_pivot_idx > prior_high_idx and np.any(
-            lows[prior_high_idx:first_pivot_idx] < extreme_price - 0.8 * local_atr
-        ):
-            return False, prior_high_idx, prior_high
-        return True, prior_high_idx, prior_high
+    ) -> tuple[bool, int | None, float | None]:
+        return _resolve_prior_trend_and_origin_arrays(
+            first_pivot_idx,
+            extreme_price,
+            neck_price,
+            height,
+            span,
+            local_atr,
+            bias,
+            highs=highs,
+            lows=lows,
+            pivots=pivots,
+        )
 
     def _origin_point(origin_idx: int, origin_price: float, bias: str, height: float, local_atr: float) -> SwingPoint:
         return SwingPoint(
@@ -1156,6 +1228,30 @@ def detect_classic_patterns(
             price=round(origin_price, 4),
             kind="low" if bias == "bearish" else "high",
             prominence_atr=height / local_atr,
+        )
+
+    def _build_origin_fields(
+        orig_idx: int | None,
+        orig_price: float | None,
+        bias: str,
+        height: float,
+        local_atr: float,
+        core_points: tuple[SwingPoint, ...],
+    ) -> tuple[dict[str, Any], list[dict]]:
+        if orig_idx is not None and orig_price is not None:
+            p0_orig = _origin_point(orig_idx, orig_price, bias, height, local_atr)
+            return (
+                {
+                    "start_ts": p0_orig.ts,
+                    "origin_price": round(orig_price, 4),
+                    "origin_ts": p0_orig.ts,
+                    "origin_time": p0_orig.time,
+                },
+                [p.to_dict() for p in (p0_orig, *core_points)],
+            )
+        return (
+            {"start_ts": core_points[0].ts},
+            [p.to_dict() for p in core_points],
         )
 
     detected: list[dict] = []
@@ -1183,27 +1279,26 @@ def detect_classic_patterns(
                 neck_at_head = p2.price + slope * (p3.index - p2.index)
                 height = p3.price - neck_at_head
                 ok_leg, orig_idx, orig_price = (
-                    _has_prior_trend_leg(p1.index, p3.price, neck_at_head, height, span_5, local_atr, "bearish")
+                    _resolve_prior_trend_and_origin(p1.index, p3.price, neck_at_head, height, span_5, local_atr, "bearish")
                     if height >= min_height_mult * local_atr
-                    else (False, p1.index, p3.price)
+                    else (False, None, None)
                 )
                 if ok_leg:
                     neck_proj = p2.price + slope * (last_idx - p2.index)
                     measured = neck_proj - height
                     if neck_proj > 0 and measured > 0:
-                        p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
+                        origin_fields, pts_list = _build_origin_fields(
+                            orig_idx, orig_price, "bearish", height, local_atr, (p1, p2, p3, p4, p5)
+                        )
                         detected.append(
                             {
                                 "pattern_type": "head_shoulders_top",
                                 "label": "头肩顶",
                                 "bias": "bearish",
-                                "start_ts": p0_orig.ts,
+                                **origin_fields,
                                 "start_idx": p1.index,
                                 "end_idx": p5.index,
-                                "origin_price": round(orig_price, 4),
-                                "origin_ts": p0_orig.ts,
-                                "origin_time": p0_orig.time,
-                                "points": [p.to_dict() for p in (p0_orig, p1, p2, p3, p4, p5)],
+                                "points": pts_list,
                                 "neckline_points": [
                                     {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                     {"time": p4.time, "ts": p4.ts, "price": round(p4.price, 4)},
@@ -1230,26 +1325,25 @@ def detect_classic_patterns(
                     neck_p = min(p2.price, p4.price)
                     height = max_h - neck_p
                     ok_leg, orig_idx, orig_price = (
-                        _has_prior_trend_leg(p1.index, max_h, neck_p, height, span_5, local_atr, "bearish")
+                        _resolve_prior_trend_and_origin(p1.index, max_h, neck_p, height, span_5, local_atr, "bearish")
                         if height >= min_height_mult * local_atr
-                        else (False, p1.index, max_h)
+                        else (False, None, None)
                     )
                     if ok_leg:
                         measured = neck_p - height
                         if measured > 0:
-                            p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
+                            origin_fields, pts_list = _build_origin_fields(
+                                orig_idx, orig_price, "bearish", height, local_atr, (p1, p2, p3, p4, p5)
+                            )
                             detected.append(
                                 {
                                     "pattern_type": "triple_top",
                                     "label": "三重顶",
                                     "bias": "bearish",
-                                    "start_ts": p0_orig.ts,
+                                    **origin_fields,
                                     "start_idx": p1.index,
                                     "end_idx": p5.index,
-                                    "origin_price": round(orig_price, 4),
-                                    "origin_ts": p0_orig.ts,
-                                    "origin_time": p0_orig.time,
-                                    "points": [p.to_dict() for p in (p0_orig, p1, p2, p3, p4, p5)],
+                                    "points": pts_list,
                                     "neckline_points": [
                                         {"time": p2.time, "ts": p2.ts, "price": round(neck_p, 4)},
                                         {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
@@ -1276,27 +1370,26 @@ def detect_classic_patterns(
                 neck_at_head = p2.price + slope * (p3.index - p2.index)
                 height = neck_at_head - p3.price
                 ok_leg, orig_idx, orig_price = (
-                    _has_prior_trend_leg(p1.index, p3.price, neck_at_head, height, span_5, local_atr, "bullish")
+                    _resolve_prior_trend_and_origin(p1.index, p3.price, neck_at_head, height, span_5, local_atr, "bullish")
                     if height >= min_height_mult * local_atr
-                    else (False, p1.index, p3.price)
+                    else (False, None, None)
                 )
                 if ok_leg:
                     neck_proj = p2.price + slope * (last_idx - p2.index)
                     measured = neck_proj + height
                     if neck_proj > 0:
-                        p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
+                        origin_fields, pts_list = _build_origin_fields(
+                            orig_idx, orig_price, "bullish", height, local_atr, (p1, p2, p3, p4, p5)
+                        )
                         detected.append(
                             {
                                 "pattern_type": "head_shoulders_bottom",
                                 "label": "头肩底",
                                 "bias": "bullish",
-                                "start_ts": p0_orig.ts,
+                                **origin_fields,
                                 "start_idx": p1.index,
                                 "end_idx": p5.index,
-                                "origin_price": round(orig_price, 4),
-                                "origin_ts": p0_orig.ts,
-                                "origin_time": p0_orig.time,
-                                "points": [p.to_dict() for p in (p0_orig, p1, p2, p3, p4, p5)],
+                                "points": pts_list,
                                 "neckline_points": [
                                     {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                     {"time": p4.time, "ts": p4.ts, "price": round(p4.price, 4)},
@@ -1323,25 +1416,24 @@ def detect_classic_patterns(
                     neck_p = max(p2.price, p4.price)
                     height = neck_p - min_l
                     ok_leg, orig_idx, orig_price = (
-                        _has_prior_trend_leg(p1.index, min_l, neck_p, height, span_5, local_atr, "bullish")
+                        _resolve_prior_trend_and_origin(p1.index, min_l, neck_p, height, span_5, local_atr, "bullish")
                         if height >= min_height_mult * local_atr
-                        else (False, p1.index, min_l)
+                        else (False, None, None)
                     )
                     if ok_leg:
                         measured = neck_p + height
-                        p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
+                        origin_fields, pts_list = _build_origin_fields(
+                            orig_idx, orig_price, "bullish", height, local_atr, (p1, p2, p3, p4, p5)
+                        )
                         detected.append(
                             {
                                 "pattern_type": "triple_bottom",
                                 "label": "三重底",
                                 "bias": "bullish",
-                                "start_ts": p0_orig.ts,
+                                **origin_fields,
                                 "start_idx": p1.index,
                                 "end_idx": p5.index,
-                                "origin_price": round(orig_price, 4),
-                                "origin_ts": p0_orig.ts,
-                                "origin_time": p0_orig.time,
-                                "points": [p.to_dict() for p in (p0_orig, p1, p2, p3, p4, p5)],
+                                "points": pts_list,
                                 "neckline_points": [
                                     {"time": p2.time, "ts": p2.ts, "price": round(neck_p, 4)},
                                     {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
@@ -1373,26 +1465,25 @@ def detect_classic_patterns(
                 max_h = max(p1.price, p3.price)
                 height = max_h - p2.price
                 ok_leg, orig_idx, orig_price = (
-                    _has_prior_trend_leg(p1.index, max_h, p2.price, height, p3.index - p1.index, local_atr, "bearish")
+                    _resolve_prior_trend_and_origin(p1.index, max_h, p2.price, height, p3.index - p1.index, local_atr, "bearish")
                     if height >= min_height_mult * local_atr
-                    else (False, p1.index, max_h)
+                    else (False, None, None)
                 )
                 if ok_leg:
                     measured = p2.price - height
                     if measured > 0:
-                        p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
+                        origin_fields, pts_list = _build_origin_fields(
+                            orig_idx, orig_price, "bearish", height, local_atr, (p1, p2, p3)
+                        )
                         detected.append(
                             {
                                 "pattern_type": "double_top",
                                 "label": "M顶",
                                 "bias": "bearish",
-                                "start_ts": p0_orig.ts,
+                                **origin_fields,
                                 "start_idx": p1.index,
                                 "end_idx": p3.index,
-                                "origin_price": round(orig_price, 4),
-                                "origin_ts": p0_orig.ts,
-                                "origin_time": p0_orig.time,
-                                "points": [p.to_dict() for p in (p0_orig, p1, p2, p3)],
+                                "points": pts_list,
                                 "neckline_points": [
                                     {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                     {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -1416,25 +1507,24 @@ def detect_classic_patterns(
                 min_l = min(p1.price, p3.price)
                 height = p2.price - min_l
                 ok_leg, orig_idx, orig_price = (
-                    _has_prior_trend_leg(p1.index, min_l, p2.price, height, p3.index - p1.index, local_atr, "bullish")
+                    _resolve_prior_trend_and_origin(p1.index, min_l, p2.price, height, p3.index - p1.index, local_atr, "bullish")
                     if height >= min_height_mult * local_atr
-                    else (False, p1.index, min_l)
+                    else (False, None, None)
                 )
                 if ok_leg:
                     measured = p2.price + height
-                    p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
+                    origin_fields, pts_list = _build_origin_fields(
+                        orig_idx, orig_price, "bullish", height, local_atr, (p1, p2, p3)
+                    )
                     detected.append(
                         {
                             "pattern_type": "double_bottom",
                             "label": "W底",
                             "bias": "bullish",
-                            "start_ts": p0_orig.ts,
+                            **origin_fields,
                             "start_idx": p1.index,
                             "end_idx": p3.index,
-                            "origin_price": round(orig_price, 4),
-                            "origin_ts": p0_orig.ts,
-                            "origin_time": p0_orig.time,
-                            "points": [p.to_dict() for p in (p0_orig, p1, p2, p3)],
+                            "points": pts_list,
                             "neckline_points": [
                                 {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                 {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -1464,13 +1554,12 @@ def detect_classic_patterns(
             ):
                 max_h = max(p1.price, curr_high)
                 height = max_h - p2.price
-                ok_leg, orig_idx, orig_price = _has_prior_trend_leg(
+                ok_leg, orig_idx, orig_price = _resolve_prior_trend_and_origin(
                     p1.index, max_h, p2.price, height, idx_h2 - p1.index, local_atr, "bearish"
                 )
                 top_p = 0.5 * (p1.price + curr_high)
                 measured = p2.price - height
                 if ok_leg and measured > 0:
-                    p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
                     p3_live = SwingPoint(
                         index=idx_h2,
                         time=times[idx_h2],
@@ -1479,18 +1568,18 @@ def detect_classic_patterns(
                         kind="high",
                         prominence_atr=height / local_atr,
                     )
+                    origin_fields, pts_list = _build_origin_fields(
+                        orig_idx, orig_price, "bearish", height, local_atr, (p1, p2, p3_live)
+                    )
                     detected.append(
                         {
                             "pattern_type": "double_top",
                             "label": "M顶",
                             "bias": "bearish",
-                            "start_ts": p0_orig.ts,
+                            **origin_fields,
                             "start_idx": p1.index,
                             "end_idx": idx_h2,
-                            "origin_price": round(orig_price, 4),
-                            "origin_ts": p0_orig.ts,
-                            "origin_time": p0_orig.time,
-                            "points": [p.to_dict() for p in (p0_orig, p1, p2, p3_live)],
+                            "points": pts_list,
                             "neckline_points": [
                                 {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                 {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -1516,13 +1605,12 @@ def detect_classic_patterns(
             ):
                 min_l = min(p1.price, curr_low)
                 height = p2.price - min_l
-                ok_leg, orig_idx, orig_price = _has_prior_trend_leg(
+                ok_leg, orig_idx, orig_price = _resolve_prior_trend_and_origin(
                     p1.index, min_l, p2.price, height, idx_l2 - p1.index, local_atr, "bullish"
                 )
                 if ok_leg:
                     bot_p = 0.5 * (p1.price + curr_low)
                     measured = p2.price + height
-                    p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
                     p3_live = SwingPoint(
                         index=idx_l2,
                         time=times[idx_l2],
@@ -1531,18 +1619,18 @@ def detect_classic_patterns(
                         kind="low",
                         prominence_atr=height / local_atr,
                     )
+                    origin_fields, pts_list = _build_origin_fields(
+                        orig_idx, orig_price, "bullish", height, local_atr, (p1, p2, p3_live)
+                    )
                     detected.append(
                         {
                             "pattern_type": "double_bottom",
                             "label": "W底",
                             "bias": "bullish",
-                            "start_ts": p0_orig.ts,
+                            **origin_fields,
                             "start_idx": p1.index,
                             "end_idx": idx_l2,
-                            "origin_price": round(orig_price, 4),
-                            "origin_ts": p0_orig.ts,
-                            "origin_time": p0_orig.time,
-                            "points": [p.to_dict() for p in (p0_orig, p1, p2, p3_live)],
+                            "points": pts_list,
                             "neckline_points": [
                                 {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                 {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
@@ -1576,13 +1664,12 @@ def detect_classic_patterns(
                     and latest_close <= max_h + 0.5 * local_atr
                     and (idx_h3 == n - 1 or not np.any(closes[idx_h3 + 1 :] > max_h + 0.5 * local_atr))
                 ):
-                    ok_leg, orig_idx, orig_price = _has_prior_trend_leg(
+                    ok_leg, orig_idx, orig_price = _resolve_prior_trend_and_origin(
                         tp1.index, max_h, neck_p, height, idx_h3 - tp1.index, local_atr, "bearish"
                     )
                     top_p = (tp1.price + tp3.price + curr_high) / 3.0
                     measured = neck_p - height
                     if ok_leg and measured > 0:
-                        p0_orig = _origin_point(orig_idx, orig_price, "bearish", height, local_atr)
                         p5_live = SwingPoint(
                             index=idx_h3,
                             time=times[idx_h3],
@@ -1591,18 +1678,18 @@ def detect_classic_patterns(
                             kind="high",
                             prominence_atr=height / local_atr,
                         )
+                        origin_fields, pts_list = _build_origin_fields(
+                            orig_idx, orig_price, "bearish", height, local_atr, (tp1, tp2, tp3, tp4, p5_live)
+                        )
                         detected.append(
                             {
                                 "pattern_type": "triple_top",
                                 "label": "三重顶",
                                 "bias": "bearish",
-                                "start_ts": p0_orig.ts,
+                                **origin_fields,
                                 "start_idx": tp1.index,
                                 "end_idx": idx_h3,
-                                "origin_price": round(orig_price, 4),
-                                "origin_ts": p0_orig.ts,
-                                "origin_time": p0_orig.time,
-                                "points": [p.to_dict() for p in (p0_orig, tp1, tp2, tp3, tp4, p5_live)],
+                                "points": pts_list,
                                 "neckline_points": [
                                     {"time": tp2.time, "ts": tp2.ts, "price": round(neck_p, 4)},
                                     {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
@@ -1631,13 +1718,12 @@ def detect_classic_patterns(
                     and latest_close >= min_l - 0.5 * local_atr
                     and (idx_l3 == n - 1 or not np.any(closes[idx_l3 + 1 :] < min_l - 0.5 * local_atr))
                 ):
-                    ok_leg, orig_idx, orig_price = _has_prior_trend_leg(
+                    ok_leg, orig_idx, orig_price = _resolve_prior_trend_and_origin(
                         tp1.index, min_l, neck_p, height, idx_l3 - tp1.index, local_atr, "bullish"
                     )
                     if ok_leg:
                         bot_p = (tp1.price + tp3.price + curr_low) / 3.0
                         measured = neck_p + height
-                        p0_orig = _origin_point(orig_idx, orig_price, "bullish", height, local_atr)
                         p5_live = SwingPoint(
                             index=idx_l3,
                             time=times[idx_l3],
@@ -1646,18 +1732,18 @@ def detect_classic_patterns(
                             kind="low",
                             prominence_atr=height / local_atr,
                         )
+                        origin_fields, pts_list = _build_origin_fields(
+                            orig_idx, orig_price, "bullish", height, local_atr, (tp1, tp2, tp3, tp4, p5_live)
+                        )
                         detected.append(
                             {
                                 "pattern_type": "triple_bottom",
                                 "label": "三重底",
                                 "bias": "bullish",
-                                "start_ts": p0_orig.ts,
+                                **origin_fields,
                                 "start_idx": tp1.index,
                                 "end_idx": idx_l3,
-                                "origin_price": round(orig_price, 4),
-                                "origin_ts": p0_orig.ts,
-                                "origin_time": p0_orig.time,
-                                "points": [p.to_dict() for p in (p0_orig, tp1, tp2, tp3, tp4, p5_live)],
+                                "points": pts_list,
                                 "neckline_points": [
                                     {"time": tp2.time, "ts": tp2.ts, "price": round(neck_p, 4)},
                                     {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},

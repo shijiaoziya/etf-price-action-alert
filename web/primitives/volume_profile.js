@@ -82,6 +82,21 @@
     return bins;
   }
 
+  function filterBarsByRange(srcBars, startTs, endTs) {
+    if (!Array.isArray(srcBars) || srcBars.length === 0) return [];
+    const reg = global.PALabelRegistry;
+    const parseTs = reg ? reg.parseTimeToTs : null;
+    const rangeEnd = endTs + 86399;
+    const out = [];
+    for (const b of srcBars) {
+      const ts = parseTs ? parseTs(b.time) : Number(b.time);
+      if (Number.isFinite(ts) && ts >= startTs && ts <= rangeEnd) {
+        out.push(b);
+      }
+    }
+    return out;
+  }
+
   function buildLegRangeBars(bars1d, bars1h, startTs, endTs) {
     const reg = global.PALabelRegistry;
     const parseTs = reg ? reg.parseTimeToTs : null;
@@ -278,12 +293,21 @@
       const selectedLeg = this._opts.selectedLeg || null;
 
       if (selectedLeg && Number.isFinite(selectedLeg.startTs) && Number.isFinite(selectedLeg.endTs)) {
-        const legBars = buildLegRangeBars(
+        let legBars = buildLegRangeBars(
           (payload && payload.dailyBars) || [],
           (payload && payload.hourlyBars) || [],
           selectedLeg.startTs,
           selectedLeg.endTs
         );
+        if (legBars.length === 0) {
+          legBars = filterBarsByRange(weeklyBars, selectedLeg.startTs, selectedLeg.endTs);
+        }
+        if (legBars.length === 0) {
+          legBars = filterBarsByRange((payload && payload.monthlyBars) || [], selectedLeg.startTs, selectedLeg.endTs);
+        }
+        if (legBars.length === 0) {
+          legBars = filterBarsByRange(bars, selectedLeg.startTs, selectedLeg.endTs);
+        }
         this._binsRaw = computeBinsFromBars(legBars, 144, true) || [];
         const pocBin = this._binsRaw.find((b) => b.isPoc);
         if (pocBin) {

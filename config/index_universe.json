@@ -21,5 +21,16 @@
   {"id": "idx_usIXIC", "symbol": "idx_usIXIC", "code": "IXIC", "query_symbol": "^IXIC", "name": "纳斯达克综合", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^IXIC", "tencent_symbol": "us.IXIC"},
   {"id": "idx_usDJI", "symbol": "idx_usDJI", "code": "DJI", "query_symbol": "^DJI", "name": "道琼斯工业", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^DJI", "tencent_symbol": "us.DJI"},
   {"id": "idx_usRUT", "symbol": "idx_usRUT", "code": "RUT", "query_symbol": "^RUT", "name": "罗素2000", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^RUT"},
-  {"id": "idx_usSOX", "symbol": "idx_usSOX", "code": "SOX", "query_symbol": "^SOX", "name": "费城半导体", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^SOX"}
+  {"id": "idx_usSOX", "symbol": "idx_usSOX", "code": "SOX", "query_symbol": "^SOX", "name": "费城半导体", "board": "index", "category": "美股", "source": "yahoo", "yahoo_symbol": "^SOX"},
+
+  {"id": "idx_cmdGC", "symbol": "idx_cmdGC", "code": "GC=F", "query_symbol": "GC=F", "name": "COMEX黄金", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "GC=F"},
+  {"id": "idx_cmdSI", "symbol": "idx_cmdSI", "code": "SI=F", "query_symbol": "SI=F", "name": "COMEX白银", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "SI=F"},
+  {"id": "idx_cmdCL", "symbol": "idx_cmdCL", "code": "CL=F", "query_symbol": "CL=F", "name": "WTI原油", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "CL=F"},
+  {"id": "idx_cmdZM", "symbol": "idx_cmdZM", "code": "ZM=F", "query_symbol": "ZM=F", "name": "CBOT豆粕", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "ZM=F"},
+  {"id": "idx_cmdHG", "symbol": "idx_cmdHG", "code": "HG=F", "query_symbol": "HG=F", "name": "COMEX铜", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "HG=F"},
+  {"id": "idx_glN225", "symbol": "idx_glN225", "code": "N225", "query_symbol": "^N225", "name": "日经225", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "^N225"},
+  {"id": "idx_glGDAXI", "symbol": "idx_glGDAXI", "code": "GDAXI", "query_symbol": "^GDAXI", "name": "德国DAX", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "^GDAXI"},
+  {"id": "idx_glFCHI", "symbol": "idx_glFCHI", "code": "FCHI", "query_symbol": "^FCHI", "name": "法国CAC40", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "^FCHI"},
+  {"id": "idx_glNSEI", "symbol": "idx_glNSEI", "code": "NSEI", "query_symbol": "^NSEI", "name": "印度Nifty50", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "^NSEI"},
+  {"id": "idx_glKWEB", "symbol": "idx_glKWEB", "code": "KWEB", "query_symbol": "KWEB", "name": "中概互联KWEB", "board": "index", "category": "商品/海外", "source": "yahoo", "yahoo_symbol": "KWEB"}
 ]

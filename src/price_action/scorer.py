@@ -9,6 +9,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
+from src.data.boards import is_overseas_or_commodity_etf, resolve_underlying_benchmark
 from src.price_action.lines_patterns import (
     detect_classic_patterns,
     detect_fib_and_leg_poc,
@@ -29,6 +30,7 @@ from src.price_action.volume_profile import compute_weekly_leg_volume_profile, c
 from src.price_action.zones import (
     detect_climax_days,
     detect_consolidation_zones,
+    detect_extreme_candle_patterns,
     detect_significant_gaps,
 )
 
@@ -52,7 +54,7 @@ INTERACTION_LABELS_CN = {
 }
 
 
-NON_SCORING_LEVEL_TYPES = {"climax_day", "pattern_origin"}
+NON_SCORING_LEVEL_TYPES = {"climax_day", "pattern_origin", "candle_pattern"}
 
 # 2026-12-12 定案: 月线(1M)仅展示、权重恒为 0，任何 1M 关键位都不进入 total_score / near_levels。
 DISPLAY_ONLY_TIMEFRAMES = {"1M"}
@@ -102,7 +104,12 @@ def load_settings(settings_path: Path | str | None = None) -> dict[str, Any]:
         return json.load(f)
 
 
-def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]) -> dict[str, Any]:
+def analyze_timeframe(
+    df: pd.DataFrame,
+    timeframe: str,
+    settings: dict[str, Any],
+    skip_candle_patterns: bool = False,
+) -> dict[str, Any]:
     """Run all 7 Price Action structure detectors on a single timeframe (last ``lookback_bars``)."""
     analysis_cfg = settings.get("analysis", {})
     lookback = int(analysis_cfg.get("lookback_bars", 250))
@@ -122,6 +129,7 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
             "latest_time": None,
             "key_levels": [],
             "climax_bars": [],
+            "candle_patterns": [],
             "patterns": [],
             "fib_leg": None,
             "zigzag": [],
@@ -150,6 +158,7 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
             "latest_time": format_bar_time(df_win["timestamp"].iloc[-1], timeframe),
             "key_levels": [],
             "climax_bars": [],
+            "candle_patterns": [],
             "patterns": [],
             "fib_leg": None,
             "zigzag": [],
@@ -209,6 +218,15 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
     trendlines = detect_trendlines(df_win, atr, swing_highs, swing_lows, pivots=pivots, timeframe=timeframe, recent_k=max(recent_k, 8))
     pattern_levels, patterns = detect_classic_patterns(df_win, atr, pivots, timeframe=timeframe)
     zones = _filter_zones_overlapping_patterns(zones, patterns)
+    if skip_candle_patterns:
+        candle_patterns: list[dict[str, Any]] = []
+    else:
+        candle_patterns = detect_extreme_candle_patterns(
+            df_win,
+            swings={"highs": swing_highs, "lows": swing_lows, "pivots": pivots},
+            max_bars=8,
+            timeframe=timeframe,
+        )
 
     key_levels: list[dict[str, Any]] = []
     key_levels.extend(zones)
@@ -229,6 +247,7 @@ def analyze_timeframe(df: pd.DataFrame, timeframe: str, settings: dict[str, Any]
         "latest_time": format_bar_time(df_win["timestamp"].iloc[-1], timeframe),
         "key_levels": key_levels,
         "climax_bars": climax_bars,
+        "candle_patterns": candle_patterns,
         "patterns": patterns,
         "fib_leg": fib_leg,
         "zigzag": [
@@ -574,10 +593,18 @@ def analyze_symbol(
     timeframes = [tf for tf in timeframes if tf not in DISPLAY_ONLY_TIMEFRAMES or tf in data_by_tf]
     vp_bins = int(analysis_cfg.get("vp_bins", 144))
 
+    skip_candle_patterns = bool(is_overseas_or_commodity_etf(symbol_meta))
+    underlying_benchmark = resolve_underlying_benchmark(symbol_meta)
+
     tf_results: dict[str, dict[str, Any]] = {}
     for tf in timeframes:
         df_tf = data_by_tf.get(tf, pd.DataFrame())
-        tf_results[tf] = analyze_timeframe(df_tf, timeframe=tf, settings=settings)
+        tf_results[tf] = analyze_timeframe(
+            df_tf,
+            timeframe=tf,
+            settings=settings,
+            skip_candle_patterns=skip_candle_patterns,
+        )
 
     for htf in HIGHER_TF_ALIGN_ORDER:
         if htf in tf_results:
@@ -705,6 +732,8 @@ def analyze_symbol(
         "primary_interaction_label": INTERACTION_LABELS_CN.get(primary_interaction, primary_interaction),
         "near_levels": sorted_near,
         "confluence_clusters": confluence_clusters,
+        "underlying_benchmark": underlying_benchmark,
+        "skip_candle_patterns": skip_candle_patterns,
         "timeframes": tf_results,
     }
 

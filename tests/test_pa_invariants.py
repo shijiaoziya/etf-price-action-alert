@@ -251,13 +251,15 @@ def test_synthetic_m_top_and_measured_move() -> None:
     assert p["neckline_price"] == pytest.approx(10.47, abs=0.10)
     expected_mm = p["neckline_price"] - (p["top_bottom_price"] - p["neckline_price"])
     assert p["measured_move_price"] == pytest.approx(expected_mm, abs=1e-3)
-    assert p["origin_price"] <= p["neckline_price"] - 0.95 * (p["top_bottom_price"] - p["neckline_price"]) + 1e-4
+    # Bar-0 start at 8.0 is neither a zigzag pivot nor within target_1x (~8.91) tolerance,
+    # so the 1x proximity rule must NOT falsely emit a far-end pattern_origin.
+    assert "origin_price" not in p
     assert {lv["type"] for lv in levels} >= {
         "pattern_top_bottom",
         "pattern_neckline",
         "pattern_measured_move",
-        "pattern_origin",
     }
+    assert not any(lv["type"] == "pattern_origin" for lv in levels)
 
 
 def test_synthetic_fibonacci_and_leg_poc() -> None:
@@ -1159,7 +1161,7 @@ def test_slant_structures_and_triple_top_bottom() -> None:
         types_found = {c["pattern_type"] for c in cands}
         assert types_found == {expected_type}, f"{expected_type}: expected {{{expected_type}}}, got {types_found}"
 
-    # Triple Top WITH 1x prior uptrend -> detected + emits pattern_origin
+    # Triple Top WITH 1x prior uptrend -> detected; bar-0 start (8.0) is outside target_1x (~9.0) tol, so no false pattern_origin
     df_tt_ok = _build_piecewise_df(
         [(0, 8.0), (12, 12.0), (20, 10.5), (28, 12.0), (36, 10.5), (44, 12.0), (50, 10.6)],
         timeframe="1d",
@@ -1167,8 +1169,10 @@ def test_slant_structures_and_triple_top_bottom() -> None:
     atr_tt = compute_atr(df_tt_ok)
     piv_tt = find_zigzag_pivots(df_tt_ok, "1d", atr=atr_tt, atr_mult=1.5, min_bars=3)
     lv_tt, pat_tt = detect_classic_patterns(df_tt_ok, atr_tt, piv_tt, timeframe="1d")
-    assert any(p["pattern_type"] == "triple_top" for p in pat_tt), f"Expected triple_top, got {pat_tt}"
-    assert any(lv["type"] == "pattern_origin" for lv in lv_tt)
+    tt_hits = [p for p in pat_tt if p["pattern_type"] == "triple_top"]
+    assert tt_hits, f"Expected triple_top, got {pat_tt}"
+    assert "origin_price" not in tt_hits[0]
+    assert not any(lv["type"] == "pattern_origin" for lv in lv_tt)
 
     # Triple Top WITHOUT 1x prior uptrend -> rejected by 1x prior trend gate
     df_tt_no = _build_piecewise_df(
@@ -1180,7 +1184,7 @@ def test_slant_structures_and_triple_top_bottom() -> None:
     _, pat_tt_no = detect_classic_patterns(df_tt_no, atr_tt_no, piv_tt_no, timeframe="1d")
     assert not any(p["pattern_type"] == "triple_top" for p in pat_tt_no)
 
-    # Triple Bottom WITH 1x prior downtrend -> detected + emits pattern_origin
+    # Triple Bottom WITH 1x prior downtrend -> detected; bar-0 start (14.0) is outside target_1x (~13.0) tol, so no false pattern_origin
     df_tb_ok = _build_piecewise_df(
         [(0, 14.0), (12, 10.0), (20, 11.5), (28, 10.0), (36, 11.5), (44, 10.0), (50, 11.4)],
         timeframe="1d",
@@ -1188,8 +1192,10 @@ def test_slant_structures_and_triple_top_bottom() -> None:
     atr_tb = compute_atr(df_tb_ok)
     piv_tb = find_zigzag_pivots(df_tb_ok, "1d", atr=atr_tb, atr_mult=1.5, min_bars=3)
     lv_tb, pat_tb = detect_classic_patterns(df_tb_ok, atr_tb, piv_tb, timeframe="1d")
-    assert any(p["pattern_type"] == "triple_bottom" for p in pat_tb), f"Expected triple_bottom, got {pat_tb}"
-    assert any(lv["type"] == "pattern_origin" for lv in lv_tb)
+    tb_hits = [p for p in pat_tb if p["pattern_type"] == "triple_bottom"]
+    assert tb_hits, f"Expected triple_bottom, got {pat_tb}"
+    assert "origin_price" not in tb_hits[0]
+    assert not any(lv["type"] == "pattern_origin" for lv in lv_tb)
 
 
 def test_exported_symbols_pattern_lifecycle_and_tf_independence() -> None:
@@ -1198,7 +1204,7 @@ def test_exported_symbols_pattern_lifecycle_and_tf_independence() -> None:
 
     symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
     sym_files = sorted(symbols_dir.glob("*.json"))
-    assert len(sym_files) == 172, f"Expected 172 exported symbol JSONs, got {len(sym_files)}"
+    assert len(sym_files) == 182, f"Expected 182 exported symbol JSONs, got {len(sym_files)}"
 
     def _pat_ts_range(p: dict) -> tuple[int, int]:
         ts_vals: list[int] = []
@@ -1314,6 +1320,164 @@ def test_factors_causal_truncation_volume_zero_and_bounds() -> None:
         rs = it["reversal_score"]
         assert np.isfinite(ms) and 0.0 <= ms <= 100.0
         assert np.isfinite(rs) and 0.0 <= rs <= 100.0
+
+
+def test_extreme_candle_patterns_and_overseas_commodity_skip() -> None:
+    """Verify overseas/commodity ETFs skip candle_patterns with benchmark, A-share ETFs/indices detect them, and candle_pattern is non-scoring."""
+    import json
+    from src.price_action.scorer import NON_SCORING_LEVEL_TYPES, _is_scored_level
+
+    assert "candle_pattern" in NON_SCORING_LEVEL_TYPES
+    assert _is_scored_level({"type": "candle_pattern"}) is False
+
+    symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
+
+    # 1. Overseas/commodity ETFs: skip_candle_patterns=True, candle_patterns=[], valid underlying_benchmark
+    expected_benchmarks = {
+        "518880": "idx_cmdGC",
+        "159941": "idx_usNDX",
+    }
+    for sym, expected_bench_id in expected_benchmarks.items():
+        fpath = symbols_dir / f"{sym}.json"
+        assert fpath.exists(), f"Missing {fpath}"
+        data = json.loads(fpath.read_text(encoding="utf-8"))
+        assert data.get("skip_candle_patterns") is True, f"{sym}: expected skip_candle_patterns=True"
+        bench = data.get("underlying_benchmark")
+        assert isinstance(bench, dict) and bench.get("id") == expected_bench_id, (
+            f"{sym}: expected underlying_benchmark.id={expected_bench_id}, got {bench}"
+        )
+        for tf_name, tf_obj in data.get("timeframes", {}).items():
+            assert tf_obj.get("candle_patterns") == [], (
+                f"{sym} [{tf_name}]: expected empty candle_patterns when skipped"
+            )
+
+    # 2. A-share ETF (562060 标普A股红利) must NOT be skipped
+    p_562060 = symbols_dir / "562060.json"
+    assert p_562060.exists()
+    d_562060 = json.loads(p_562060.read_text(encoding="utf-8"))
+    assert d_562060.get("skip_candle_patterns") is False
+    assert d_562060.get("underlying_benchmark") is None
+    assert any(
+        len(tf_obj.get("candle_patterns", [])) > 0
+        for tf_obj in d_562060.get("timeframes", {}).values()
+    ), "562060 should detect extreme candle_patterns"
+
+    # 3. Native benchmark & A-share broad ETF (idx_cmdGC, 588000) detect extreme PA candle patterns normally
+    for sym in ("idx_cmdGC", "588000"):
+        fpath = symbols_dir / f"{sym}.json"
+        assert fpath.exists(), f"Missing {fpath}"
+        data = json.loads(fpath.read_text(encoding="utf-8"))
+        assert data.get("skip_candle_patterns") is False
+        total_cp = 0
+        for tf_name, tf_obj in data.get("timeframes", {}).items():
+            cps = tf_obj.get("candle_patterns", [])
+            total_cp += len(cps)
+            for cp in cps:
+                assert {"time", "pattern", "direction", "strength"} <= set(cp.keys())
+                assert cp["direction"] in {"bull", "bear", "neutral"}
+        assert total_cp > 0, f"{sym}: expected >0 extreme candle_patterns"
+
+    # 4. Also verify live analyze_symbol respects skip_candle_patterns & NON_SCORING_LEVEL_TYPES
+    settings = load_settings()
+    data_518880 = {tf: load_ohlcv("518880", tf, cache_dir=CACHE_DIR) for tf in ("1w", "1d", "1h")}
+    res_skip = analyze_symbol(
+        {"symbol": "518880", "name": "黄金ETF", "category": "商品", "board": "etf"},
+        data_518880,
+        settings,
+    )
+    assert res_skip["skip_candle_patterns"] is True
+    assert res_skip["underlying_benchmark"]["id"] == "idx_cmdGC"
+    for tf_obj in res_skip["timeframes"].values():
+        assert tf_obj["candle_patterns"] == []
+
+
+def test_pattern_origin_near_1x_swing_pivot() -> None:
+    """pattern_origin must anchor to a real swing pivot near target_1x, never grabbing a far extreme."""
+    import json
+
+    # 1. Synthetic M-top: far extreme at 6.0 (bar 0), real swing low pivot at 8.90 (bar 14) near target_1x (~8.91)
+    df_m = _build_piecewise_df(
+        [(0, 6.0), (7, 9.6), (14, 8.90), (24, 12.0), (32, 10.45), (40, 12.0), (48, 10.2)],
+        timeframe="1d",
+    )
+    atr_m = compute_atr(df_m)
+    piv_m = find_zigzag_pivots(df_m, "1d", atr=atr_m, atr_mult=1.5, min_bars=3)
+    lv_m, pat_m = detect_classic_patterns(df_m, atr_m, piv_m, timeframe="1d")
+    m_tops = [p for p in pat_m if p["pattern_type"] == "double_top"]
+    assert len(m_tops) >= 1, f"Expected double_top, got {pat_m}"
+    pm = m_tops[0]
+    assert "origin_price" in pm, f"Expected origin_price near 8.90, got {pm}"
+    h_m = pm["top_bottom_price"] - pm["neckline_price"]
+    t1x_m = pm["neckline_price"] - h_m
+    assert pm["origin_price"] == pytest.approx(8.87, abs=0.25)
+    assert abs(pm["origin_price"] - t1x_m) <= max(0.35 * h_m, float(atr_m.mean())) + 1e-4
+    assert pm["origin_price"] > 7.5, "Must not grab far bar-0 extreme 6.0"
+    assert any(lv["type"] == "pattern_origin" and lv["price_ref"] == pytest.approx(pm["origin_price"], abs=1e-4) for lv in lv_m)
+
+    # 2. Synthetic W-bottom: far extreme at 16.0 (bar 0), real swing high pivot at 13.10 (bar 14) near target_1x (~13.09)
+    df_w = _build_piecewise_df(
+        [(0, 16.0), (7, 12.4), (14, 13.10), (24, 10.0), (32, 11.55), (40, 10.0), (48, 11.8)],
+        timeframe="1d",
+    )
+    atr_w = compute_atr(df_w)
+    piv_w = find_zigzag_pivots(df_w, "1d", atr=atr_w, atr_mult=1.5, min_bars=3)
+    lv_w, pat_w = detect_classic_patterns(df_w, atr_w, piv_w, timeframe="1d")
+    w_bots = [p for p in pat_w if p["pattern_type"] == "double_bottom"]
+    assert len(w_bots) >= 1, f"Expected double_bottom, got {pat_w}"
+    pw = w_bots[0]
+    assert "origin_price" in pw, f"Expected origin_price near 13.10, got {pw}"
+    h_w = pw["neckline_price"] - pw["top_bottom_price"]
+    t1x_w = pw["neckline_price"] + h_w
+    assert pw["origin_price"] == pytest.approx(13.13, abs=0.25)
+    assert abs(pw["origin_price"] - t1x_w) <= max(0.35 * h_w, float(atr_w.mean())) + 1e-4
+    assert pw["origin_price"] < 14.5, "Must not grab far bar-0 extreme 16.0"
+    assert any(lv["type"] == "pattern_origin" and lv["price_ref"] == pytest.approx(pw["origin_price"], abs=1e-4) for lv in lv_w)
+
+    # 3. Exported symbols/*.json invariant: every pattern_origin must match a swing pivot near neck ∓ height
+    symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
+    sym_files = sorted(symbols_dir.glob("*.json"))
+    assert len(sym_files) == 182
+    checked_origins = 0
+    for fpath in sym_files:
+        data = json.loads(fpath.read_text(encoding="utf-8"))
+        for tf_name, tf_obj in data.get("timeframes", {}).items():
+            bars = tf_obj.get("bars", [])
+            if len(bars) >= 2:
+                trs = [bars[0][2] - bars[0][3]] + [
+                    max(b[2] - b[3], abs(b[2] - bars[i - 1][4]), abs(b[3] - bars[i - 1][4]))
+                    for i, b in enumerate(bars)
+                    if i > 0
+                ]
+                max_tr = float(np.max(trs))
+            else:
+                max_tr = 0.0
+            origin_levels = {
+                lv.get("pattern_id"): lv
+                for lv in tf_obj.get("key_levels", [])
+                if lv.get("type") == "pattern_origin"
+            }
+            for pat in tf_obj.get("patterns", []):
+                if "origin_price" not in pat:
+                    continue
+                checked_origins += 1
+                orig_p = float(pat["origin_price"])
+                pts = pat.get("points", [])
+                assert pts and pts[0].get("ts") == pat.get("origin_ts")
+                assert pts[0].get("price") == pytest.approx(orig_p, abs=1e-4)
+                lv = origin_levels.get(pat.get("id"))
+                assert lv is not None and lv.get("price_ref") == pytest.approx(orig_p, abs=1e-4)
+                if pat.get("pattern_type") in {"double_top", "double_bottom", "triple_top", "triple_bottom"}:
+                    h = abs(float(pat["top_bottom_price"]) - float(pat["neckline_price"]))
+                    t1x = (
+                        float(pat["neckline_price"]) - h
+                        if pat.get("bias") == "bearish"
+                        else float(pat["neckline_price"]) + h
+                    )
+                    tol = max(0.35 * h, 1.0 * max_tr) + 1e-4
+                    assert abs(orig_p - t1x) <= tol, (
+                        f"{fpath.name} [{tf_name}] {pat['pattern_type']}: origin={orig_p} too far from target_1x={t1x:.4f} (tol={tol:.4f})"
+                    )
+    assert checked_origins > 0, "Expected at least one exported pattern with pattern_origin"
 
 
 

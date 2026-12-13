@@ -199,6 +199,8 @@ def _build_report_entry(item: dict[str, Any], ai_note: Any) -> dict[str, Any]:
         "min_distance_pct": item["min_distance_pct"],
         "primary_interaction": item["primary_interaction"],
         "primary_interaction_label": item["primary_interaction_label"],
+        "skip_candle_patterns": bool(item.get("skip_candle_patterns", False)),
+        "underlying_benchmark": item.get("underlying_benchmark"),
         "ai_note": ai_note,
     }
 
@@ -810,6 +812,8 @@ def _build_extra_shard_entry(item: dict[str, Any]) -> dict[str, Any]:
         "min_distance_pct": item["min_distance_pct"],
         "primary_interaction": item["primary_interaction"],
         "primary_interaction_label": item["primary_interaction_label"],
+        "skip_candle_patterns": bool(item.get("skip_candle_patterns", False)),
+        "underlying_benchmark": item.get("underlying_benchmark"),
         "_raw_factors": item.get("_raw_factors"),
     }
 

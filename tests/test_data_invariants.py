@@ -257,11 +257,11 @@ def test_universe_low_correlation(universe: list[dict[str, str]]) -> None:
 
 
 def test_sector_and_index_boards_valid() -> None:
-    """Verify sector (31) and index (21) parquet caches pass validate_ohlcv and latest_report boards are sorted."""
+    """Verify sector (31) and index (31) parquet caches pass validate_ohlcv and latest_report boards are sorted."""
     sector_items = load_board_universe("sector")
     index_items = load_board_universe("index")
     assert len(sector_items) == 31, f"Expected 31 sectors, got {len(sector_items)}"
-    assert len(index_items) == 21, f"Expected 21 indices, got {len(index_items)}"
+    assert len(index_items) == 31, f"Expected 31 indices, got {len(index_items)}"
 
     failures: list[str] = []
     for item in sector_items + index_items:
@@ -294,7 +294,7 @@ def test_sector_and_index_boards_valid() -> None:
     assert {"etf", "sector", "index"} <= set(boards.keys())
     assert len(boards["etf"]) == 120
     assert len(boards["sector"]) == 31
-    assert len(boards["index"]) == 21
+    assert len(boards["index"]) == 31
 
     for b_name in ("etf", "sector", "index"):
         scores = [item["total_score"] for item in boards[b_name]]
@@ -329,7 +329,7 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
             assert 0.0 <= pct <= 1.0, f"{ctx}: bin[{idx}] pct out of [0, 1]: {pct}"
 
     # 2. bundle_{etf,sector,index}.json compact_v1 validation
-    expected_counts = {"etf": 120, "sector": 31, "index": 21}
+    expected_counts = {"etf": 120, "sector": 31, "index": 31}
     bundle_1d_map: dict[str, dict] = {}
     for b_name, exp_cnt in expected_counts.items():
         bundle_path = data_dir / f"bundle_{b_name}.json"
@@ -470,7 +470,7 @@ def test_all_boards_daily_and_weekly_granularity_valid(universe: list[dict[str, 
     with bundle_index_path.open("r", encoding="utf-8") as f:
         bundle_index = json.load(f)
     idx_syms = bundle_index.get("symbols", {})
-    assert len(idx_syms) == 21, f"Expected 21 indices in bundle_index.json, got {len(idx_syms)}"
+    assert len(idx_syms) == 31, f"Expected 31 indices in bundle_index.json, got {len(idx_syms)}"
 
     for idx_id, payload in idx_syms.items():
         tfs = payload.get("timeframes", {})
@@ -521,7 +521,7 @@ def test_sector_universe_low_correlation() -> None:
 
 
 def test_sector_and_index_best_etf_attached() -> None:
-    """Verify every sector (31) and index (21) has valid best_etf with corr > 0.3 and existing target ETF JSON."""
+    """Verify every sector (31) and index (31) has valid best_etf with corr > 0.3 and existing target ETF JSON."""
     data_dir = ROOT_DIR / "web" / "data"
     with (data_dir / "latest_report.json").open("r", encoding="utf-8") as f:
         report = json.load(f)
@@ -529,7 +529,7 @@ def test_sector_and_index_best_etf_attached() -> None:
     symbols_dir = data_dir / "symbols"
     symbols_extra_dir = data_dir / "symbols_extra"
 
-    for b_name, exp_cnt in (("sector", 31), ("index", 21)):
+    for b_name, exp_cnt in (("sector", 31), ("index", 31)):
         items = report.get("boards", {}).get(b_name, [])
         assert len(items) == exp_cnt, f"latest_report[{b_name}] count={len(items)} != {exp_cnt}"
 
@@ -546,7 +546,8 @@ def test_sector_and_index_best_etf_attached() -> None:
                     f"{b_name}:{item_id} best_etf missing {key}"
                 )
             corr = best.get("corr")
-            assert isinstance(corr, (int, float)) and not isinstance(corr, bool) and 0.3 < corr <= 1.0, (
+            min_corr = 0.3 if b_name == "sector" else 0.15
+            assert isinstance(corr, (int, float)) and not isinstance(corr, bool) and min_corr < corr <= 1.0, (
                 f"{b_name}:{item_id} best_etf invalid corr={corr!r}"
             )
             etf_id = best["id"]

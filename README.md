@@ -6,7 +6,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](requirements.txt)
 [![TradingView Lightweight Charts](https://img.shields.io/badge/Charts-Lightweight%20Charts-131722?logo=tradingview)](https://github.com/tradingview/lightweight-charts)
 
-面向 **A 股全市场 ETF / 去重行业板块 / A·港·美主要指数** 的多周期价格行为学（Price Action）关键位雷达与纯静态极速看盘前端。
+面向 **A 股全市场 ETF / 去重行业板块 / A·港·美及商品·海外主要指数** 的多周期价格行为学（Price Action）关键位雷达与纯静态极速看盘前端。
 
 👉 **在线体验直达**：**<https://shijiaoziya.github.io/etf-price-action-alert/>**（免安装、免开机，每个交易日北京时间 `15:30` 由 GitHub Actions 自动更新并发布）
 
@@ -23,18 +23,24 @@
 ## 核心特性
 
 - **全市场多维度覆盖**：
-  - **120 只低相关高流动性 ETF** + **去重行业板块** + **A/港/美主要指数** 核心三榜；
-  - 支持在 ETF 榜检索 **1486 只库外非货币 ETF**（搜索结果严格保持库内核心 ETF 置顶）。
-- **4 周期 × 13+ 价格行为学结构识别**：
-  - 覆盖月线（`1M`）、周线（`1w`）、日线（`1d`）与小时线（`1h`）四个周期；
-  - 自动识别水平支撑阻力区、筹码分布（POC / VAH / VAL）、高潮 K 线（Climax），以及趋势线、通道、楔形、三角形、矩形/箱体、旗形、双顶/双底、头肩顶/底、圆弧顶/底等 13+ 类价格行为结构，并支持多周期共振评分。
-- **多因子横截面排序**：
-  - 基于全量日线历史计算严格因果的 8 个子因子，经板块内横截面标准化与 `[0, 100]` 校准，输出 **动量评分**（`momentum_score`）与 **反转评分**（`reversal_score`），支持前端按 **关键度 / 涨幅 / 动量 / 反转** 一键排序。
-- **IndexedDB + Service Worker 离线极速加速**：
+  - **120 只**核心低相关高流动性 ETF + **31 个**去重行业板块 + **31 个**主要/商品/海外基准指数（A 股 12 / 港股 3 / 美股 6 / 商品·海外 10），支持板块/指数高相关 ETF 一键跳转；
+  - 支持在 ETF 榜懒加载检索 **1,486 只**库外全 A 股可投资非货币 ETF（搜索结果严格保持库内核心 ETF 置顶）。
+- **4 周期 × 单步大周期叠加**：
+  - 覆盖小时线（`1h`）、日线（`1d`）、周线（`1w`）与月线（`1M`）四个周期（其中 `1M` 月线仅作展示不计入评分）；
+  - 支持顶栏单步**「大周期」**叠加（`1h → 1d → 1w → 1M`），在当前小周期主图上同步透视高一级别周期的关键结构与摆动连线。
+- **价格行为学（Price Action）核心能力**：
+  - **结构识别与生命周期**：自动识别水平支撑阻力区、筹码分布（POC / VAH / VAL），以及趋势线、通道、楔形、三角形、矩形/箱体、旗形、双顶/双底（W底/M顶）、头肩顶/底、圆弧顶/底等价格行为结构；内置形态生命周期管理（同周期 ≤ 2 个互斥结构）与 **1 倍起涨/起跌点**定位（仅抓取 1 倍距离附近的真实摆动高低点）；
+  - **形态与波段区间联动**：点击 W 底 / M 顶等形态线或 ZigZag 波段线，同步高亮形态详情弹窗，并在对应区间自动绘制黄金分割（`0.382` / `0.5` / `0.618`）及 **144-bin 区间成交量分布（VP）**；
+  - **极端 PA K 线高亮（与爆量日严格区分）**：自动标注看涨/看跌 Pin Bar、吞没、外包反转、极端十字星（青 / 品红 / 银白高亮，不计入评分），与 `2×MA20` 琥珀金爆量日严格区分；
+  - **跨境与商品 ETF 保护**：自动跳过因期货溢价或时区跳空导致 K 线失真的跨境/商品 ETF 形态分析，并在顶栏提供 **`原K线` 一键导引按钮**直达原生期货/海外指数（如 `GC=F` COMEX 黄金、`NDX` 纳斯达克 100 等）。
+- **默认排序与多因子横截面评分**：
+  - 列表默认按 **`涨幅 ↓`** 排序，支持前端一键切换 **`涨幅 ↓`** / **`动量`** / **`反转`** / **`关键度(开发中)`**（`关键度(开发中)` 标识清晰，与已落地的涨跌幅及多因子排序明确区分）；
+  - 基于全量日线历史计算严格因果的 8 个子因子，经板块内横截面标准化与 `[0, 100]` 校准，输出 **动量评分**（`momentum_score`）与 **反转评分**（`reversal_score`）。
+- **IndexedDB v2 + Service Worker 离线极速加速**：
   - 后端导出 `compact_v1` 紧凑打包格式（K 线 6 元组压缩 + 筹码分布 `shared_vp` 去重），日线主包保留近 400 根 K 线，更早历史按需从 `history_1d/` 懒加载；
-  - 前端结合 **IndexedDB** 持久化预热与 **Service Worker**（`web/sw.js`）缓存策略，实现标间切换毫秒级响应。
-- **GitHub Actions 15:30 零成本自动化**：
-  - 每个交易日（周一至周五）北京时间 **15:30** 分三阶段自动执行并部署至 GitHub Pages：
+  - 前端结合 **IndexedDB v2** 持久化预热与 **Service Worker**（`web/sw.js`）缓存策略，实现静态托管下的秒开缓存与毫秒级标间切换。
+- **GitHub Pages + GitHub Actions 15:30 零成本自动化**：
+  - 采用 GitHub Pages 纯静态托管，每个交易日（周一至周五）北京时间 **15:30** 由 GitHub Actions 分三阶段自动执行并部署：
     1. `core-boards`：拉取并计算核心三榜与库外非货币 ETF 清单；
     2. `extra-etfs`（4 路矩阵分片并行）：并发分析全市场库外非货币 ETF；
     3. `merge-and-deploy`：合并分片生成 `etf_extra_index.json`，校验体积后自动部署。
@@ -62,9 +68,9 @@
 │   └── daily_1530.yml          # GitHub Actions 交易日 15:30 三阶段自动化流水线
 ├── config/
 │   ├── etf_universe.json       # 120 只核心低相关 ETF 列表
-│   ├── etf_extra_universe.json # 库外全市场非货币 ETF 列表
-│   ├── sector_universe.json    # 去重行业板块列表
-│   ├── index_universe.json     # A/港/美主要指数列表
+│   ├── etf_extra_universe.json # 1,486 只库外全 A 股可投资非货币 ETF 列表
+│   ├── sector_universe.json    # 31 个去重行业板块列表
+│   ├── index_universe.json     # 31 个 A/港/美及商品·海外基准指数列表
 │   └── settings.json           # 周期、评分权重、AI 复核开关等全局配置
 ├── docs/
 │   ├── screenshots/            # README 预览截图
@@ -83,7 +89,7 @@
 │   └── visual_audit.py         # 图形绘制与视觉回归审计脚本
 ├── web/
 │   ├── indicators/             # 离线指标计算
-│   ├── primitives/             # Lightweight Charts 自定义图层（水平区、斜线形态、筹码、高潮等）
+│   ├── primitives/             # Lightweight Charts 自定义图层（水平区、斜线形态、筹码、极端PA高亮、手绘批注等）
 │   ├── vendor/                 # Lightweight Charts 独立运行时
 │   ├── app.js / index.html / styles.css / sw.js
 ├── LICENSE

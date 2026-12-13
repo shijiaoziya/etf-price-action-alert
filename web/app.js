@@ -329,8 +329,14 @@
       }
     }
 
+    raw.skip_candle_patterns = Boolean(raw.skip_candle_patterns);
+    raw.underlying_benchmark = raw.underlying_benchmark || null;
+
     for (const [tfKey, tfData] of Object.entries(tfs)) {
       if (!tfData || typeof tfData !== 'object') continue;
+      if (!Array.isArray(tfData.candle_patterns)) {
+        tfData.candle_patterns = [];
+      }
       if (sharedVp && !tfData.volume_profile) {
         tfData.volume_profile = sharedVp[tfKey] !== undefined ? sharedVp[tfKey] : sharedVp;
       }
@@ -398,6 +404,7 @@
       { cat: 'A股', label: 'A股' },
       { cat: '港股', label: '港股' },
       { cat: '美股', label: '美股' },
+      { cat: '商品/海外', label: '商品/海外' },
     ],
   };
 
@@ -408,6 +415,7 @@
     filteredItems: [],
     selectedSymbol: null,
     currentBestEtf: null,
+    currentUnderlyingBenchmark: null,
     rawDetailCache: new Map(),
     symbolDetailCache: new Map(),
     cacheVersion: '',
@@ -433,6 +441,7 @@
       zones: true,
       gaps: true,
       climax: true,
+      candle_patterns: true,
       vp: true,
       hsr: true,
       trendlines: true,
@@ -469,6 +478,7 @@
     hdrCode: document.getElementById('hdrCode'),
     hdrPrice: document.getElementById('hdrPrice'),
     bestEtfBtn: document.getElementById('bestEtfBtn'),
+    underlyingBtn: document.getElementById('underlyingBtn'),
     tfSwitcher: document.getElementById('tfSwitcher'),
     higherTfBtn: document.getElementById('higherTfBtn'),
     farModeBtn: document.getElementById('farModeBtn'),
@@ -576,12 +586,53 @@
     els.levelPopover.innerHTML = '';
   }
 
+  function escapeHtml(str) {
+    return String(str || '')
+      .replace(/&/g, '&amp;')
+      .replace(/</g, '&lt;')
+      .replace(/>/g, '&gt;')
+      .replace(/"/g, '&quot;');
+  }
+
   function showLevelPopover(x, y, hits) {
     if (!hits || hits.length === 0) {
       hideLevelPopover();
       return;
     }
     const rowsHtml = hits.slice(0, 6).map(({ level: lv }) => {
+      if (lv.kind === 'candle_pattern') {
+        const dirMap = {
+          bull: { cls: 'cp-bull', text: '看涨' },
+          bear: { cls: 'cp-bear', text: '看跌' },
+          neutral: { cls: 'cp-neutral', text: '中性' },
+        };
+        const dirInfo = dirMap[lv.direction] || dirMap.neutral;
+        const name = lv.timeframe
+          ? `${tfLabel(lv.timeframe)} · ${escapeHtml(lv.label || '极端K线形态')}`
+          : escapeHtml(lv.label || '极端K线形态');
+        const metrics = [];
+        if (lv.wick_ratio !== undefined && lv.wick_ratio !== null && Number.isFinite(Number(lv.wick_ratio))) {
+          metrics.push(`影线/实体比 ${Number(lv.wick_ratio).toFixed(2)}`);
+        }
+        if (lv.strength !== undefined && lv.strength !== null && Number.isFinite(Number(lv.strength))) {
+          metrics.push(`强度 ${Number(lv.strength).toFixed(2)}`);
+        }
+        if (lv.price_ref !== undefined && lv.price_ref !== null && Number.isFinite(Number(lv.price_ref))) {
+          metrics.push(`收盘 ${Number(lv.price_ref).toFixed(3)}`);
+        }
+        const descHtml = lv.desc ? `<div class="popover-desc">${escapeHtml(lv.desc)}</div>` : '';
+        return `
+          <div class="popover-row">
+            <div class="popover-top">
+              <span class="popover-name">${name}</span>
+              <span class="inter-badge ${dirInfo.cls}">${dirInfo.text}</span>
+            </div>
+            <div class="popover-price">${metrics.join(' · ')}</div>
+            ${descHtml}
+          </div>
+        `;
+      }
+
       const cleanLbl = cleanLevelLabel(lv.label);
       const name = !lv.timeframe || cleanLbl.startsWith(tfLabel(lv.timeframe))
         ? cleanLbl
@@ -814,6 +865,131 @@
       downY = e.clientY;
     });
 
+    const PATTERN_LEVEL_TYPES = new Set([
+      'pattern_structure',
+      'pattern_top_bottom',
+      'pattern_neckline',
+      'pattern_measured_move',
+      'pattern_origin',
+      'pattern_upper',
+      'pattern_lower',
+    ]);
+
+    function buildPatternLegFromHits(nonLegHits) {
+      const patHit = nonLegHits.find((h) => {
+        const lv = h && h.level;
+        if (!lv) return false;
+        return Boolean(lv.pattern_id || PATTERN_LEVEL_TYPES.has(lv.type) || lv.geometry_kind);
+      });
+      if (!patHit) return null;
+
+      const detail = state.symbolDetailCache.get(state.selectedSymbol);
+      const tfs = detail && detail.timeframes ? detail.timeframes : null;
+      if (!tfs) return null;
+
+      const lv = patHit.level;
+      const tfOrder = [];
+      if (lv.timeframe && tfs[lv.timeframe]) tfOrder.push(lv.timeframe);
+      if (state.timeframe && !tfOrder.includes(state.timeframe) && tfs[state.timeframe]) tfOrder.push(state.timeframe);
+      for (const k of Object.keys(tfs)) {
+        if (!tfOrder.includes(k)) tfOrder.push(k);
+      }
+
+      let matchedPat = null;
+      let matchedTf = lv.timeframe || state.timeframe || '1d';
+      for (const tfKey of tfOrder) {
+        const pats = (tfs[tfKey] && tfs[tfKey].patterns) || [];
+        const found = pats.find((p) => {
+          if (!p || !p.id) return false;
+          if (lv.pattern_id && p.id === lv.pattern_id) return true;
+          return Boolean(lv.id && String(lv.id).includes(String(p.id)));
+        });
+        if (found) {
+          matchedPat = found;
+          matchedTf = tfKey;
+          break;
+        }
+      }
+      if (!matchedPat) return null;
+
+      const reg = window.PALabelRegistry;
+      const parseTs = reg && reg.parseTimeToTs ? reg.parseTimeToTs : (t) => Number(t);
+      const rawPts = []
+        .concat(matchedPat.points || [])
+        .concat(matchedPat.upper_points || [])
+        .concat(matchedPat.lower_points || [])
+        .concat(matchedPat.curve_points || [])
+        .concat(matchedPat.neckline_points || []);
+
+      let startTs = Infinity;
+      let endTs = -Infinity;
+      let startTime = null;
+      let endTime = null;
+      let minPrice = Infinity;
+      let maxPrice = -Infinity;
+      let startPtPrice = null;
+      let endPtPrice = null;
+
+      for (const pt of rawPts) {
+        if (!pt) continue;
+        const tVal = pt.exact_1d_time !== undefined ? pt.exact_1d_time : pt.time;
+        const ts = parseTs(tVal);
+        const px = Number(pt.price);
+        if (Number.isFinite(ts)) {
+          if (ts < startTs) {
+            startTs = ts;
+            startTime = normTimeVal(tVal);
+            if (Number.isFinite(px)) startPtPrice = px;
+          }
+          if (ts > endTs) {
+            endTs = ts;
+            endTime = normTimeVal(tVal);
+            if (Number.isFinite(px)) endPtPrice = px;
+          }
+        }
+        if (Number.isFinite(px)) {
+          if (px < minPrice) minPrice = px;
+          if (px > maxPrice) maxPrice = px;
+        }
+      }
+
+      if (!Number.isFinite(startTs) || !Number.isFinite(endTs)) {
+        const sTs = parseTs(matchedPat.start_ts !== undefined ? matchedPat.start_ts : matchedPat.start_time);
+        const eTs = parseTs(matchedPat.end_ts !== undefined ? matchedPat.end_ts : matchedPat.end_time);
+        if (Number.isFinite(sTs) && Number.isFinite(eTs)) {
+          startTs = Math.min(sTs, eTs);
+          endTs = Math.max(sTs, eTs);
+          startTime = normTimeVal(matchedPat.start_time || startTs);
+          endTime = normTimeVal(matchedPat.end_time || endTs);
+        }
+      }
+
+      if (!Number.isFinite(startTs) || !Number.isFinite(endTs) || !Number.isFinite(minPrice) || !Number.isFinite(maxPrice)) {
+        return null;
+      }
+
+      let startPrice = minPrice;
+      let endPrice = maxPrice;
+      if (matchedPat.bias === 'bearish') {
+        startPrice = maxPrice;
+        endPrice = minPrice;
+      } else if (matchedPat.bias !== 'bullish' && Number.isFinite(startPtPrice) && Number.isFinite(endPtPrice)) {
+        startPrice = startPtPrice;
+        endPrice = endPtPrice;
+      }
+
+      return {
+        id: `pat_leg_${matchedPat.id}`,
+        timeframe: matchedTf,
+        startTime,
+        endTime,
+        startTs,
+        endTs,
+        startPrice,
+        endPrice,
+      };
+    }
+
     els.chartContainer.addEventListener('click', (e) => {
       if (!isPointerMode() || !window.PAHitRegistry) return;
       if (Math.hypot(e.clientX - downX, e.clientY - downY) >= 4) return;
@@ -825,7 +1001,9 @@
 
       if (hits.length > 0) {
         const legHit = hits.find((h) => h.level && h.level.kind === 'zigzag_leg');
-        if (legHit && hits[0].level.kind === 'zigzag_leg') {
+        const nonLegHits = hits.filter((h) => !h.level || h.level.kind !== 'zigzag_leg');
+
+        if (legHit && nonLegHits.length === 0) {
           if (state.selectedLeg && state.selectedLeg.id === legHit.level.id) {
             state.selectedLeg = null;
           } else {
@@ -834,9 +1012,18 @@
           state.selectedLevelIds = null;
           hideLevelPopover();
           refreshPrimitivesOnly();
+        } else if (legHit && nonLegHits.length > 0) {
+          state.selectedLeg = legHit.level;
+          state.selectedLevelIds = new Set(nonLegHits.map((h) => h.level.id));
+          showLevelPopover(x, y, nonLegHits);
+          refreshPrimitivesOnly();
         } else {
-          state.selectedLevelIds = new Set(hits.map((h) => h.level.id));
-          showLevelPopover(x, y, hits);
+          const patLeg = buildPatternLegFromHits(nonLegHits);
+          if (patLeg) {
+            state.selectedLeg = patLeg;
+          }
+          state.selectedLevelIds = new Set(nonLegHits.map((h) => h.level.id));
+          showLevelPopover(x, y, nonLegHits);
           refreshPrimitivesOnly();
         }
       } else if (state.selectedLevelIds || state.selectedLeg || !els.levelPopover.classList.contains('hidden')) {
@@ -1431,6 +1618,23 @@
         els.bestEtfBtn.textContent = '';
       }
     }
+
+    if (els.underlyingBtn) {
+      const itemId = getItemId(detail);
+      const listItem = state.items.find((it) => getItemId(it) === itemId);
+      const ub = (detail && detail.underlying_benchmark) || (listItem && listItem.underlying_benchmark) || null;
+      if (ub && ub.id) {
+        state.currentUnderlyingBenchmark = ub;
+        const codeStr = ub.code ? ` (${ub.code})` : '';
+        els.underlyingBtn.textContent = `原K线 · ${ub.name}${codeStr} ↗`;
+        els.underlyingBtn.title = `点击跳转查看对应原生指数/期货 K 线: ${ub.name}${codeStr}`;
+        els.underlyingBtn.classList.remove('hidden');
+      } else {
+        state.currentUnderlyingBenchmark = null;
+        els.underlyingBtn.classList.add('hidden');
+        els.underlyingBtn.textContent = '';
+      }
+    }
   }
 
   function normTimeVal(v) {
@@ -1511,6 +1715,9 @@
     }
 
     const climaxData = (tfs['1d'] && tfs['1d'].climax_bars) || [];
+    const candlePatternsRaw = Array.isArray(curData.candle_patterns) ? curData.candle_patterns : [];
+    const skipCandlePatterns = Boolean(detail && detail.skip_candle_patterns);
+    const candlePatterns = skipCandlePatterns ? [] : candlePatternsRaw.map(normLevelTimes);
     const weeklyVp = (tfs['1w'] && tfs['1w'].vp) || (tfs['1d'] && tfs['1d'].vp) || curData.vp || null;
     const monthlyBars = (tfs['1M'] && tfs['1M'].bars) || [];
     const weeklyBars = (tfs['1w'] && tfs['1w'].bars) || [];
@@ -1534,6 +1741,9 @@
       patterns: combinedPatterns,
       fib_legs: combinedFibLegs,
       climax_bars: state.overlays['1d'] || currentTf === '1d' ? climaxData : [],
+      candle_patterns: candlePatterns,
+      skip_candle_patterns: skipCandlePatterns,
+      underlying_benchmark: (detail && detail.underlying_benchmark) || null,
     };
   }
 
@@ -1676,6 +1886,7 @@
       showZones: state.layers.zones,
       showGaps: state.layers.gaps,
       showClimax: state.layers.climax,
+      showCandlePatterns: state.layers.candle_patterns,
       showVp: state.layers.vp,
       showHsr: state.layers.hsr,
       showTrendlines: state.layers.trendlines,
@@ -1739,6 +1950,19 @@
         }
         await selectSymbol(best.id);
         showToast(`已跳转至关联ETF: ${best.name} (${best.code})`, 2600);
+      });
+    }
+
+    if (els.underlyingBtn) {
+      els.underlyingBtn.addEventListener('click', async () => {
+        const ub = state.currentUnderlyingBenchmark;
+        if (!ub || !ub.id) return;
+        if (state.board !== 'index') {
+          await switchBoard('index');
+        }
+        await selectSymbol(ub.id);
+        const codeStr = ub.code ? ` (${ub.code})` : '';
+        showToast(`已跳转至原K线: ${ub.name}${codeStr}`, 2600);
       });
     }
 

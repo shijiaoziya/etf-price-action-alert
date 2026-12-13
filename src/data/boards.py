@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -60,3 +61,120 @@ def load_all_boards(boards: list[str] | None = None) -> dict[str, list[dict[str,
     """Load universes for all requested boards (defaults to all supported boards)."""
     selected = boards if boards is not None else get_board_names()
     return {b: load_board_universe(b) for b in selected}
+
+
+_OVERSEAS_COMMODITY_CATEGORIES = frozenset({"跨境", "商品"})
+
+_OVERSEAS_COMMODITY_KEYWORDS: tuple[str, ...] = (
+    "跨境",
+    "海外",
+    "商品",
+    "黄金",
+    "金矿",
+    "白银",
+    "原油",
+    "油气",
+    "能源化工",
+    "豆粕",
+    "有色",
+    "纳指",
+    "纳斯达克",
+    "标普",
+    "道琼斯",
+    "恒生",
+    "港股",
+    "香港",
+    "H股",
+    "日经",
+    "日本",
+    "德国",
+    "法国",
+    "印度",
+    "中概",
+    "东南亚",
+    "沙特",
+    "亚太",
+    "欧美",
+    "全球",
+)
+
+# Ordered from most specific to most general (e.g. 标普油气 -> 油气 before 标普; 恒生科技 before 恒生).
+_BENCHMARK_KEYWORD_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (("黄金", "金矿"), "idx_cmdGC"),
+    (("白银",), "idx_cmdSI"),
+    (("原油", "油气", "能源化工"), "idx_cmdCL"),
+    (("豆粕",), "idx_cmdZM"),
+    (("有色", "铜"), "idx_cmdHG"),
+    (("纳指", "纳斯达克"), "idx_usNDX"),
+    (("道琼斯",), "idx_usDJI"),
+    (("费城半导体", "半导体", "芯片"), "idx_usSOX"),
+    (("标普500", "标普"), "idx_usGSPC"),
+    (("恒生科技",), "idx_hkHSTECH"),
+    (("恒生", "港股", "香港", "国企", "H股"), "idx_hkHSI"),
+    (("中概", "海外中国"), "idx_glKWEB"),
+    (("日经", "日本"), "idx_glN225"),
+    (("德国",), "idx_glGDAXI"),
+    (("法国",), "idx_glFCHI"),
+    (("印度",), "idx_glNSEI"),
+)
+
+_FALLBACK_BENCHMARK_ID = "idx_usGSPC"
+
+
+@lru_cache(maxsize=1)
+def _get_index_benchmark_map() -> dict[str, dict[str, str]]:
+    """Return {id: {id, name, code}} lookup built from index_universe.json."""
+    items = load_board_universe("index")
+    return {
+        str(item["id"]): {
+            "id": str(item["id"]),
+            "name": str(item["name"]),
+            "code": str(item["code"]),
+        }
+        for item in items
+    }
+
+
+def is_overseas_or_commodity_etf(meta: dict[str, Any]) -> bool:
+    """Return True if meta represents an overseas/cross-border or commodity ETF (excluding A-share ETFs)."""
+    if str(meta.get("board") or "") not in ("etf", "etf_extra"):
+        return False
+
+    name = str(meta.get("name") or "")
+    if "A股" in name:
+        return False
+
+    category = str(meta.get("category") or "")
+    if category in _OVERSEAS_COMMODITY_CATEGORIES:
+        return True
+
+    return any(kw in name for kw in _OVERSEAS_COMMODITY_KEYWORDS)
+
+
+def resolve_underlying_benchmark(meta: dict[str, Any]) -> dict[str, str] | None:
+    """Resolve an overseas/commodity ETF to its native underlying benchmark {id, name, code}, else None."""
+    if not is_overseas_or_commodity_etf(meta):
+        return None
+
+    name = str(meta.get("name") or "")
+    benchmarks = _get_index_benchmark_map()
+
+    for keywords, bench_id in _BENCHMARK_KEYWORD_RULES:
+        if any(kw in name for kw in keywords):
+            bench = benchmarks.get(bench_id)
+            if bench is not None:
+                return dict(bench)
+
+    fallback = benchmarks.get(_FALLBACK_BENCHMARK_ID)
+    return dict(fallback) if fallback is not None else None
+
+
+__all__ = [
+    "BOARD_LABELS",
+    "BOARD_PATHS",
+    "get_board_names",
+    "is_overseas_or_commodity_etf",
+    "load_all_boards",
+    "load_board_universe",
+    "resolve_underlying_benchmark",
+]
