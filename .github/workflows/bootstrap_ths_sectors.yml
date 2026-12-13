@@ -195,7 +195,7 @@ jobs:
               "厨卫电器": "消费", "照明设备": "消费", "家居用品": "消费", "纺织制造": "消费",
               "服装家纺": "消费", "饰品": "消费", "美容护理": "消费", "教育": "消费",
               "汽车整车": "消费", "汽车零部件": "消费", "汽车服务": "消费", "摩托车及其他": "消费",
-              "互联网电商": "消费", "综合": "消费",
+              "互联网电商": "消费", "综合": "消费", "其他社会服务": "消费", "社会服务": "消费",
               # 金融制造
               "银行": "金融制造", "证券": "金融制造", "保险": "金融制造", "多元金融": "金融制造",
               "房地产": "金融制造", "房地产开发": "金融制造", "房地产服务": "金融制造",
@@ -220,17 +220,20 @@ jobs:
                   return "金融制造"
               if any(k in name for k in ("煤", "油", "气", "电", "金属", "钢", "化", "材料", "建材", "水泥", "玻璃", "造纸", "包装", "环保", "环境", "航", "铁", "物流", "塑料", "橡胶")):
                   return "周期"
-              if any(k in name for k in ("酒", "饮", "食品", "农", "林", "牧", "渔", "饲", "零售", "贸易", "旅游", "酒店", "餐饮", "家电", "家居", "纺织", "服装", "饰品", "美容", "教育", "汽车", "摩托", "电商", "综合")):
+              if any(k in name for k in ("酒", "饮", "食品", "农", "林", "牧", "渔", "饲", "零售", "贸易", "旅游", "酒店", "餐饮", "家电", "家居", "纺织", "服装", "饰品", "美容", "教育", "汽车", "摩托", "电商", "综合", "社会服务")):
                   return "消费"
-              raise ValueError(f"Unclassified THS industry: {name!r}")
+              return "UNCLASSIFIED"
 
           universe_records: list[dict] = []
           cat_counts: dict[str, int] = {}
+          unclassified: list[str] = []
           for ind in industries:
               code = ind["code"]
               name = ind["name"]
               cid = f"sec_ths{code}"
               cat = _classify(name)
+              if cat == "UNCLASSIFIED":
+                  unclassified.append(name)
               cat_counts[cat] = cat_counts.get(cat, 0) + 1
               rec = {
                   "id": cid,
@@ -246,6 +249,9 @@ jobs:
                   "dedup_corr": dedup_corr[cid],
               }
               universe_records.append(rec)
+
+          if unclassified:
+              raise ValueError(f"Unclassified THS industries: {unclassified}")
 
           print(f"Category counts: {cat_counts}")
           (out_dir / "sector_universe.json").write_text(
