@@ -765,7 +765,8 @@ def run_audit() -> dict[str, Any]:
             sort_layout = page.evaluate(
                 """() => {
                     const bar = document.getElementById('sortBar');
-                    const btns = Array.from(bar ? bar.querySelectorAll('.sort-btn') : []);
+                    const btns = Array.from(bar ? bar.querySelectorAll('.sort-btn') : [])
+                        .filter(b => b.getBoundingClientRect().height > 0);
                     const active = bar ? bar.querySelector('.sort-btn.active') : null;
                     const tops = btns.map(b => Math.round(b.getBoundingClientRect().top));
                     const overflows = btns.map(b => ({
@@ -970,8 +971,13 @@ def run_audit() -> dict[str, Any]:
             best_etf_jumps: dict[str, Any] = {"hidden_on_etf": etf_btn_hidden}
             if not etf_btn_hidden:
                 fail("BestEtf", "#bestEtfBtn should be hidden on etf board")
+            sector_best_sym = next(
+                str(it["id"])
+                for it in pool_sector
+                if (it.get("best_etf") or {}).get("id") and it.get("dedup_keep", True) is not False
+            )
             for src_board, src_sym, src_map in (
-                ("sector", "sec_sz399438", sector_by_id),
+                ("sector", sector_best_sym, sector_by_id),
                 ("index", "idx_usGSPC", index_by_id),
             ):
                 switch_board(page, src_board)
@@ -1009,6 +1015,266 @@ def run_audit() -> dict[str, Any]:
                         fail("BestEtf", best_etf_jumps[f"{src_board}:{src_sym}"])
             switch_board(page, "etf")
             metrics["best_etf_jump"] = best_etf_jumps
+
+            # ---------- 5f. THS 90-sector board (1H hidden, dedup 73/90, fund_flow 1d/3d/5d, acc/dist signals, bestEtfBtn) ----------
+            switch_board(page, "sector")
+            switch_timeframe(page, "1d")
+
+            # 1) 1H hidden/disabled, 1d/1w/1M normal
+            sec_tf_state = page.evaluate(
+                """() => {
+                    const out = {};
+                    for (const tf of ['1M', '1w', '1d', '1h']) {
+                        const btn = document.querySelector(`#tfSwitcher .tf-btn[data-tf="${tf}"]`);
+                        out[tf] = btn ? {
+                            hidden: btn.classList.contains('hidden') || getComputedStyle(btn).display === 'none',
+                            disabled: Boolean(btn.disabled),
+                        } : null;
+                    }
+                    return out;
+                }"""
+            )
+            sec_tf_bars: dict[str, int] = {}
+            for tf in ("1M", "1w", "1d"):
+                switch_timeframe(page, tf)
+                sec_tf_bars[tf] = page.evaluate("() => (window.__auditBars || []).length")
+                if sec_tf_bars[tf] <= 0 or active_tf(page) != tf:
+                    fail("SectorTF", f"{tf}: bars={sec_tf_bars[tf]} active={active_tf(page)}")
+            if (
+                not (sec_tf_state.get("1h") and sec_tf_state["1h"]["hidden"] and sec_tf_state["1h"]["disabled"])
+                or any(
+                    not sec_tf_state.get(tf) or sec_tf_state[tf]["hidden"] or sec_tf_state[tf]["disabled"]
+                    for tf in ("1M", "1w", "1d")
+                )
+            ):
+                fail("SectorTF", {"tf_state": sec_tf_state, "bars": sec_tf_bars})
+
+            # 2) #sectorDedupBtn default active (73 < 90) -> off (90) -> on (73)
+            dedup_btn = page.locator("#sectorDedupBtn")
+            dedup_init_active = "active" in (dedup_btn.get_attribute("class") or "").split()
+            dedup_init_count = len(list_dom_items(page))
+            dedup_btn.click()
+            page.wait_for_timeout(150)
+            dedup_off_active = "active" in (dedup_btn.get_attribute("class") or "").split()
+            dedup_off_count = len(list_dom_items(page))
+            dedup_btn.click()
+            page.wait_for_timeout(150)
+            dedup_on_active = "active" in (dedup_btn.get_attribute("class") or "").split()
+            dedup_on_count = len(list_dom_items(page))
+            if (
+                not dedup_init_active
+                or dedup_init_count != 73
+                or dedup_off_active
+                or dedup_off_count != 90
+                or not dedup_on_active
+                or dedup_on_count != 73
+            ):
+                fail(
+                    "SectorDedup",
+                    {
+                        "init": (dedup_init_active, dedup_init_count),
+                        "off": (dedup_off_active, dedup_off_count),
+                        "on": (dedup_on_active, dedup_on_count),
+                    },
+                )
+
+            # 3) #fundFlowSortBtn (净流入) + #fundFlowPeriodBtn (1d / 3d / 5d)
+            def read_sector_flow_dom() -> list[dict[str, Any]]:
+                return page.evaluate(
+                    """() => Array.from(document.querySelectorAll('#etfList .etf-item')).map(el => {
+                        const ff = el.querySelector('.fund-flow-badge');
+                        const sig = el.querySelector('.signal-badge');
+                        return {
+                            id: el.dataset.symbol,
+                            ffText: ff ? ff.textContent.trim() : null,
+                            ffCls: ff ? Array.from(ff.classList) : [],
+                            sigCls: sig ? Array.from(sig.classList) : [],
+                        };
+                    })"""
+                )
+
+            def check_flow_period(period_key: str) -> dict[str, Any]:
+                dom_rows = read_sector_flow_dom()
+                ids = [r["id"] for r in dom_rows]
+                badges_ok = all(
+                    r["ffText"]
+                    and r["ffText"].endswith("亿")
+                    and any(c in r["ffCls"] for c in ("flow-in", "flow-out", "flow-flat"))
+                    for r in dom_rows
+                )
+                vals = [
+                    float((sector_by_id[i].get("fund_flow") or {}).get(f"net_{period_key}"))
+                    for i in ids
+                    if (sector_by_id.get(i, {}).get("fund_flow") or {}).get(f"net_{period_key}") is not None
+                ]
+                mono = len(vals) == len(dom_rows) and all(vals[i] >= vals[i + 1] for i in range(len(vals) - 1))
+                return {
+                    "count": len(dom_rows),
+                    "badges_ok": badges_ok,
+                    "monotone_desc": mono,
+                    "top3": [(r["id"], r["ffText"]) for r in dom_rows[:3]],
+                    "ids": ids,
+                    "texts": [r["ffText"] for r in dom_rows],
+                }
+
+            page.locator("#fundFlowSortBtn").click()
+            page.wait_for_timeout(150)
+            ff_1d = check_flow_period("1d")
+
+            page.locator("#fundFlowPeriodBtn").click()
+            page.locator('#fundFlowMenu .fund-flow-item[data-period="3d"]').click()
+            page.wait_for_timeout(150)
+            ff_3d = check_flow_period("3d")
+
+            page.locator("#fundFlowPeriodBtn").click()
+            page.locator('#fundFlowMenu .fund-flow-item[data-period="5d"]').click()
+            page.wait_for_timeout(150)
+            ff_5d = check_flow_period("5d")
+
+            # Switch back to 1d for clean screenshot
+            page.locator("#fundFlowPeriodBtn").click()
+            page.locator('#fundFlowMenu .fund-flow-item[data-period="1d"]').click()
+            page.wait_for_timeout(200)
+            two_raf(page)
+            park_mouse(page)
+            screenshots.append({
+                "file": take_docs_shot(page, "audit_v13_ths_sector_dedup_flow.png"),
+                "desc": "同花顺90行业板块：默认去重(73) + 当日净流入排序与红绿亿徽标",
+            })
+
+            if (
+                not ff_1d["badges_ok"]
+                or not ff_1d["monotone_desc"]
+                or not ff_3d["badges_ok"]
+                or not ff_3d["monotone_desc"]
+                or not ff_5d["badges_ok"]
+                or not ff_5d["monotone_desc"]
+                or ff_3d["ids"] == ff_1d["ids"]
+                or ff_5d["ids"] == ff_3d["ids"]
+                or ff_3d["texts"] == ff_1d["texts"]
+                or ff_5d["texts"] == ff_3d["texts"]
+            ):
+                fail(
+                    "SectorFundFlow",
+                    {
+                        "1d": {k: v for k, v in ff_1d.items() if k not in ("ids", "texts")},
+                        "3d": {k: v for k, v in ff_3d.items() if k not in ("ids", "texts")},
+                        "5d": {k: v for k, v in ff_5d.items() if k not in ("ids", "texts")},
+                    },
+                )
+
+            # 4) #sectorAccBtn (建仓) & #sectorDistBtn (出货) + combination with 去重
+            exp_acc_all = sorted(str(it["id"]) for it in pool_sector if it.get("flow_signal") == "accumulation")
+            exp_dist_all = sorted(str(it["id"]) for it in pool_sector if it.get("flow_signal") == "distribution")
+            exp_acc_dedup = sorted(
+                str(it["id"])
+                for it in pool_sector
+                if it.get("dedup_keep", True) is not False and it.get("flow_signal") == "accumulation"
+            )
+            exp_dist_dedup = sorted(
+                str(it["id"])
+                for it in pool_sector
+                if it.get("dedup_keep", True) is not False and it.get("flow_signal") == "distribution"
+            )
+
+            # Dedup ON + 建仓
+            page.locator("#sectorAccBtn").click()
+            page.wait_for_timeout(150)
+            dom_acc_dedup = sorted(d["id"] for d in list_dom_items(page))
+            # Dedup ON + 出货
+            page.locator("#sectorDistBtn").click()
+            page.wait_for_timeout(150)
+            dom_dist_dedup = sorted(d["id"] for d in list_dom_items(page))
+            # Dedup OFF + 出货
+            page.locator("#sectorDedupBtn").click()
+            page.wait_for_timeout(150)
+            dom_dist_all = sorted(d["id"] for d in list_dom_items(page))
+            # Dedup OFF + 建仓
+            page.locator("#sectorAccBtn").click()
+            page.wait_for_timeout(150)
+            dom_acc_all = sorted(d["id"] for d in list_dom_items(page))
+            two_raf(page)
+            park_mouse(page)
+            screenshots.append({
+                "file": take_docs_shot(page, "audit_v13_ths_sector_signals.png"),
+                "desc": "同花顺行业信号筛选：去重关闭 + 建仓过滤 (2个建仓行业)",
+            })
+
+            if (
+                len(exp_acc_all) != 2
+                or len(exp_dist_all) != 2
+                or dom_acc_dedup != exp_acc_dedup
+                or dom_dist_dedup != exp_dist_dedup
+                or dom_dist_all != exp_dist_all
+                or dom_acc_all != exp_acc_all
+            ):
+                fail(
+                    "SectorSignals",
+                    {
+                        "exp_acc_all": exp_acc_all,
+                        "dom_acc_all": dom_acc_all,
+                        "exp_dist_all": exp_dist_all,
+                        "dom_dist_all": dom_dist_all,
+                        "exp_acc_dedup": exp_acc_dedup,
+                        "dom_acc_dedup": dom_acc_dedup,
+                        "exp_dist_dedup": exp_dist_dedup,
+                        "dom_dist_dedup": dom_dist_dedup,
+                    },
+                )
+
+            # Restore: clear signal filter, turn dedup back ON, restore score sort
+            page.locator("#sectorAccBtn").click()
+            page.wait_for_timeout(100)
+            page.locator("#sectorDedupBtn").click()
+            page.wait_for_timeout(100)
+            page.locator("#scoreSortBtn").click()
+            page.wait_for_timeout(100)
+            if "↑" in page.locator("#scoreSortBtn").inner_text():
+                page.locator("#scoreSortBtn").click()
+                page.wait_for_timeout(100)
+
+            # 5) #bestEtfBtn jump from THS sector to ETF
+            select_symbol(page, sector_best_sym)
+            sec_best_btn = page.locator("#bestEtfBtn")
+            sec_best_txt = sec_best_btn.inner_text().strip() if sec_best_btn.is_visible() else ""
+            sec_exp_best = sector_by_id[sector_best_sym].get("best_etf") or {}
+            sec_best_ok = False
+            if sec_best_txt.startswith("关联ETF · ") and sec_best_txt.endswith("↗") and sec_exp_best.get("id"):
+                sec_best_btn.click()
+                page.wait_for_function(
+                    "document.querySelector('#boardTabs .board-tab.active')?.dataset.board === 'etf'",
+                    timeout=8000,
+                )
+                page.wait_for_function(
+                    f"document.querySelector('.etf-item.active')?.dataset.symbol === '{sec_exp_best['id']}'",
+                    timeout=10000,
+                )
+                page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+                page.wait_for_timeout(300)
+                sec_best_hdr = page.locator("#hdrCode").inner_text().strip()
+                sec_best_bars = page.evaluate("() => (window.__auditBars || []).length")
+                sec_best_ok = sec_best_hdr == str(sec_exp_best.get("code")) and sec_best_bars > 0
+            if not sec_best_ok:
+                fail("SectorBestEtf", {"sym": sector_best_sym, "btn": sec_best_txt, "exp": sec_exp_best})
+
+            metrics["ths_sector_board"] = {
+                "tf_state": sec_tf_state,
+                "tf_bars": sec_tf_bars,
+                "dedup_counts": {"init": dedup_init_count, "off": dedup_off_count, "on": dedup_on_count},
+                "fund_flow": {
+                    "1d": {k: v for k, v in ff_1d.items() if k not in ("ids", "texts")},
+                    "3d": {k: v for k, v in ff_3d.items() if k not in ("ids", "texts")},
+                    "5d": {k: v for k, v in ff_5d.items() if k not in ("ids", "texts")},
+                },
+                "signals": {
+                    "acc_all": dom_acc_all,
+                    "dist_all": dom_dist_all,
+                    "acc_dedup": dom_acc_dedup,
+                    "dist_dedup": dom_dist_dedup,
+                },
+                "best_etf_jump": {"src": sector_best_sym, "btn": sec_best_txt, "target": sec_exp_best.get("id"), "ok": sec_best_ok},
+            }
+            switch_board(page, "etf")
 
             # ---------- 5d. Cross-border/commodity ETF skip candle_patterns & #underlyingBtn guide ----------
             switch_board(page, "etf")
@@ -1566,8 +1832,22 @@ def run_audit() -> dict[str, Any]:
                 "file": take_docs_shot(m_land, "audit_v12_mobile_landscape.png"),
                 "desc": "手机横屏 (844x390) 常驻窄榜单 + 紧凑顶栏 + 大视野主图",
             })
+            switch_board(m_land, "sector")
+            two_raf(m_land)
+            m_land.wait_for_timeout(200)
+            land_sector = m_land.evaluate(
+                """() => {
+                    const tb = document.getElementById('sectorToolsBar');
+                    const btn1h = document.querySelector('#tfSwitcher .tf-btn[data-tf="1h"]');
+                    return {
+                        docScrollW: document.documentElement.scrollWidth,
+                        sectorToolsVisible: Boolean(tb && !tb.classList.contains('hidden')),
+                        btn1hHidden: Boolean(btn1h && (btn1h.classList.contains('hidden') || getComputedStyle(btn1h).display === 'none')),
+                    };
+                }"""
+            )
             ctx_land.close()
-            metrics["mobile_landscape"] = {**land_layout, "catalog": land_cat}
+            metrics["mobile_landscape"] = {**land_layout, "catalog": land_cat, "sector": land_sector}
             if (
                 not land_layout["sidebarVisible"]
                 or not (150 <= land_layout["sidebarW"] <= 190)
@@ -1578,6 +1858,9 @@ def run_audit() -> dict[str, Any]:
                 or not land_layout["drawingToolbarHidden"]
                 or not land_cat["pinned"]
                 or not land_cat["catalogDimAll"]
+                or land_sector["docScrollW"] > 844
+                or not land_sector["sectorToolsVisible"]
+                or not land_sector["btn1hHidden"]
             ):
                 fail("MobileLandscape", metrics["mobile_landscape"])
 

@@ -13,6 +13,7 @@ import pytest
 
 from src.data.boards import load_board_universe
 from src.data.cleaner import CANONICAL_COLUMNS, FLOAT_COLS, load_ohlcv, validate_ohlcv
+from src.pipeline.run_daily import compute_sector_flow_signals
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 UNIVERSE_PATH = ROOT_DIR / "config" / "etf_universe.json"
@@ -257,10 +258,11 @@ def test_universe_low_correlation(universe: list[dict[str, str]]) -> None:
 
 
 def test_sector_and_index_boards_valid() -> None:
-    """Verify sector (31) and index (31) parquet caches pass validate_ohlcv and latest_report boards are sorted."""
+    """Verify sector (90 THS, no 1h) and index (31) parquet caches pass validate_ohlcv and latest_report boards are sorted."""
     sector_items = load_board_universe("sector")
     index_items = load_board_universe("index")
-    assert len(sector_items) == 31, f"Expected 31 sectors, got {len(sector_items)}"
+    assert len(sector_items) == 90, f"Expected 90 sectors, got {len(sector_items)}"
+    assert all(it.get("source") == "ths" for it in sector_items), "All 90 sectors must have source=='ths'"
     assert len(index_items) == 31, f"Expected 31 indices, got {len(index_items)}"
 
     failures: list[str] = []
@@ -269,7 +271,7 @@ def test_sector_and_index_boards_valid() -> None:
         for tf in ("1d", "1w", "1h"):
             parquet_path = CACHE_DIR / tf / f"{item_id}.parquet"
             if not parquet_path.exists():
-                if tf == "1h" and item.get("allow_empty_1h"):
+                if tf == "1h" and (item.get("allow_empty_1h") or item.get("source") == "ths"):
                     continue
                 failures.append(f"{item_id} [{tf}]: missing parquet file {parquet_path}")
                 continue
@@ -293,7 +295,7 @@ def test_sector_and_index_boards_valid() -> None:
     assert isinstance(boards, dict), "latest_report.json missing 'boards' dict"
     assert {"etf", "sector", "index"} <= set(boards.keys())
     assert len(boards["etf"]) == 120
-    assert len(boards["sector"]) == 31
+    assert len(boards["sector"]) == 90
     assert len(boards["index"]) == 31
 
     for b_name in ("etf", "sector", "index"):
@@ -304,14 +306,14 @@ def test_sector_and_index_boards_valid() -> None:
 
 
 def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str, str]]) -> None:
-    """Verify latest_report < 250KB, compact_v1 bundles, 0-money/0-overlap extra index, and history_1d ordering."""
+    """Verify latest_report < 400KB, compact_v1 bundles, 0-money/0-overlap extra index, and history_1d ordering."""
     data_dir = ROOT_DIR / "web" / "data"
 
-    # 1. latest_report.json < 250 KB
+    # 1. latest_report.json < 400 KB (120 ETF + 90 THS sector + 31 index)
     report_path = data_dir / "latest_report.json"
     assert report_path.exists(), f"Missing {report_path}"
     report_size = report_path.stat().st_size
-    assert report_size < 250 * 1024, f"latest_report.json too large: {report_size} bytes (>= 250 KB)"
+    assert report_size < 400 * 1024, f"latest_report.json too large: {report_size} bytes (>= 400 KB)"
 
     def _validate_compact_vp(vp: object, ctx: str) -> None:
         assert isinstance(vp, dict), f"{ctx}: vp must be dict"
@@ -329,7 +331,7 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
             assert 0.0 <= pct <= 1.0, f"{ctx}: bin[{idx}] pct out of [0, 1]: {pct}"
 
     # 2. bundle_{etf,sector,index}.json compact_v1 validation
-    expected_counts = {"etf": 120, "sector": 31, "index": 31}
+    expected_counts = {"etf": 120, "sector": 90, "index": 31}
     bundle_1d_map: dict[str, dict] = {}
     for b_name, exp_cnt in expected_counts.items():
         bundle_path = data_dir / f"bundle_{b_name}.json"
@@ -486,19 +488,23 @@ def test_all_boards_daily_and_weekly_granularity_valid(universe: list[dict[str, 
 
 
 def test_sector_universe_low_correlation() -> None:
-    """Verify deduplicated 31-sector universe matches latest_report and has 0 pairs with 500d corr >= 0.92."""
+    """Verify 90-THS-sector universe matches latest_report and dedup_keep==True subset has 0 pairs with corr >= 0.92."""
     sector_items = load_board_universe("sector")
-    assert len(sector_items) == 31, f"Expected 31 sectors in sector_universe.json, got {len(sector_items)}"
+    assert len(sector_items) == 90, f"Expected 90 sectors in sector_universe.json, got {len(sector_items)}"
+    assert all(it.get("source") == "ths" for it in sector_items), "All 90 sectors must have source=='ths'"
 
     report_path = ROOT_DIR / "web" / "data" / "latest_report.json"
     with report_path.open("r", encoding="utf-8") as f:
         report = json.load(f)
     report_sectors = report.get("boards", {}).get("sector", [])
-    assert len(report_sectors) == 31, f"Expected 31 sectors in latest_report.json, got {len(report_sectors)}"
+    assert len(report_sectors) == 90, f"Expected 90 sectors in latest_report.json, got {len(report_sectors)}"
     assert {it["id"] for it in sector_items} == {it["id"] for it in report_sectors}
 
+    dedup_items = [item for item in sector_items if item.get("dedup_keep") is True]
+    assert 0 < len(dedup_items) < 90, f"Expected non-empty dedup_keep==True subset (< 90), got {len(dedup_items)}"
+
     ret_series: dict[str, pd.Series] = {}
-    for item in sector_items:
+    for item in dedup_items:
         sec_id = item["id"]
         df_1d = load_ohlcv(sec_id, "1d", cache_dir=CACHE_DIR)
         assert df_1d is not None and len(df_1d) >= 120, f"{sec_id} [1d]: insufficient data"
@@ -517,19 +523,20 @@ def test_sector_universe_low_correlation() -> None:
         if np.isfinite(c) and c >= 0.92:
             high_pairs.append(f"{ids[i]}-{ids[j]}={c:.4f}")
 
-    assert not high_pairs, f"Found {len(high_pairs)} sector pairs with corr >= 0.92: {high_pairs[:20]}"
+    assert not high_pairs, f"Found {len(high_pairs)} dedup_keep==True sector pairs with corr >= 0.92: {high_pairs[:20]}"
 
 
 def test_sector_and_index_best_etf_attached() -> None:
-    """Verify every sector (31) and index (31) has valid best_etf with corr > 0.3 and existing target ETF JSON."""
+    """Verify every sector (90 THS) and index (31) has valid best_etf, plus THS fund_flow & has_1h==False."""
     data_dir = ROOT_DIR / "web" / "data"
     with (data_dir / "latest_report.json").open("r", encoding="utf-8") as f:
         report = json.load(f)
 
     symbols_dir = data_dir / "symbols"
     symbols_extra_dir = data_dir / "symbols_extra"
+    required_flow_keys = ("net_1d", "net_3d", "net_5d", "net_10d", "net_20d")
 
-    for b_name, exp_cnt in (("sector", 31), ("index", 31)):
+    for b_name, exp_cnt in (("sector", 90), ("index", 31)):
         items = report.get("boards", {}).get(b_name, [])
         assert len(items) == exp_cnt, f"latest_report[{b_name}] count={len(items)} != {exp_cnt}"
 
@@ -558,12 +565,31 @@ def test_sector_and_index_best_etf_attached() -> None:
                 f"{b_name}:{item_id} bundle_{b_name}.json best_etf mismatch"
             )
 
+            if b_name == "sector":
+                assert item_id.startswith("sec_ths"), f"Expected sec_ths* id, got {item_id}"
+                assert it.get("has_1h") is False, f"{item_id}: expected has_1h==False"
+                ff = it.get("fund_flow")
+                assert isinstance(ff, dict), f"{item_id}: missing fund_flow dict"
+                for fk in required_flow_keys:
+                    fv = ff.get(fk)
+                    assert isinstance(fv, (int, float)) and not isinstance(fv, bool) and math.isfinite(fv), (
+                        f"{item_id}: invalid fund_flow[{fk!r}]={fv!r}"
+                    )
+                sym_path = symbols_dir / f"{item_id}.json"
+                assert sym_path.exists(), f"Missing {sym_path}"
+                with sym_path.open("r", encoding="utf-8") as sf:
+                    sym_data = json.load(sf)
+                assert sym_data.get("has_1h") is False, f"{sym_path.name}: expected has_1h==False"
+                assert "1h" not in sym_data.get("timeframes", {}), (
+                    f"{sym_path.name}: THS sector timeframes must not contain '1h'"
+                )
 
-def test_exported_182_symbols_scoring_invariants() -> None:
-    """Validate 6-tier scoring schema, descending order, and anti-spam caps across all 182 web/data/symbols/*.json."""
+
+def test_exported_241_symbols_scoring_invariants() -> None:
+    """Validate 6-tier scoring schema, descending order, and anti-spam caps across all 241 web/data/symbols/*.json."""
     symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
     sym_files = sorted(symbols_dir.glob("*.json"))
-    assert len(sym_files) == 182, f"Expected 182 exported symbol JSONs, got {len(sym_files)}"
+    assert len(sym_files) == 241, f"Expected 241 exported symbol JSONs (120 ETF + 90 THS sector + 31 index), got {len(sym_files)}"
 
     expected_score_keys = {"1M", "1w", "1d", "1h", "total"}
     for fpath in sym_files:
@@ -629,6 +655,109 @@ def test_exported_182_symbols_scoring_invariants() -> None:
         for tf, ma_scores in ma_by_tf.items():
             assert len(ma_scores) <= 2, f"{fpath.name} [{tf}]: ma_* count={len(ma_scores)} > 2"
             assert sum(ma_scores) <= 2.0 + 1e-9, f"{fpath.name} [{tf}]: ma_* sum={sum(ma_scores)} > 2.0"
+
+
+def _make_neutral_90_latest() -> dict[str, dict[str, float | int]]:
+    """Build 90 neutral sector flow records so top25 == 22 and top30 == 27."""
+    return {
+        f"88{i:04d}": {
+            "net_1d": 0.0,
+            "inflow_rank": 45,
+            "outflow_rank": 45,
+            "change_pct": 0.5,
+        }
+        for i in range(1, 91)
+    }
+
+
+def test_compute_sector_flow_signals_rules_and_exclusion() -> None:
+    """Verify Rule A (single-day contrarian), Rule B (5-day persistence), and strict mutual exclusion."""
+    # --- Rule A: single-day contrarian (top25 == 22 for 90 sectors) ---
+    latest_a = _make_neutral_90_latest()
+    # Accumulation positive: change_pct == 0.0 and -0.5 with inflow_rank <= 22 & net_1d > 0
+    latest_a["880001"] = {"net_1d": 5.0, "inflow_rank": 22, "outflow_rank": 69, "change_pct": 0.0}
+    latest_a["880002"] = {"net_1d": 3.0, "inflow_rank": 10, "outflow_rank": 80, "change_pct": -0.5}
+    # Accumulation negative: change_pct == 0.1 (> 0) or inflow_rank == 23 (> 22)
+    latest_a["880003"] = {"net_1d": 5.0, "inflow_rank": 22, "outflow_rank": 69, "change_pct": 0.1}
+    latest_a["880004"] = {"net_1d": 5.0, "inflow_rank": 23, "outflow_rank": 68, "change_pct": -0.5}
+    # Distribution mirror: outflow_rank <= 22 & net_1d < 0 & change_pct >= 0.0
+    latest_a["880005"] = {"net_1d": -4.0, "inflow_rank": 69, "outflow_rank": 22, "change_pct": 0.0}
+    latest_a["880006"] = {"net_1d": -6.0, "inflow_rank": 80, "outflow_rank": 5, "change_pct": 0.5}
+    # Distribution negative: change_pct == -0.1 (< 0) or outflow_rank == 23 (> 22)
+    latest_a["880007"] = {"net_1d": -4.0, "inflow_rank": 69, "outflow_rank": 22, "change_pct": -0.1}
+    latest_a["880008"] = {"net_1d": -4.0, "inflow_rank": 68, "outflow_rank": 23, "change_pct": 0.5}
+
+    sig_a = compute_sector_flow_signals([], latest_a)
+    assert sig_a["880001"]["flow_signal"] == "accumulation"
+    assert sig_a["880002"]["flow_signal"] == "accumulation"
+    assert sig_a["880003"]["flow_signal"] is None
+    assert sig_a["880004"]["flow_signal"] is None
+    assert sig_a["880005"]["flow_signal"] == "distribution"
+    assert sig_a["880006"]["flow_signal"] == "distribution"
+    assert sig_a["880007"]["flow_signal"] is None
+    assert sig_a["880008"]["flow_signal"] is None
+
+    # --- Rule B: 5-day persistence (4/5 days in top 30% == rank <= 27, 5d compound return cap ±2.5%) ---
+    # Daily pct chosen so Rule A is NOT triggered on latest day while 5d compound matches +1.8%, +5.0%, -1.8%, -5.0%
+    r_acc_ok = ((1.018 ** 0.2) - 1.0) * 100.0
+    r_acc_hi = ((1.050 ** 0.2) - 1.0) * 100.0
+    r_dist_ok = ((0.982 ** 0.2) - 1.0) * 100.0
+    r_dist_lo = ((0.950 ** 0.2) - 1.0) * 100.0
+
+    latest_b = _make_neutral_90_latest()
+    # Keep latest day out of Rule A (change_pct > 0 for acc, < 0 for dist)
+    latest_b["880011"] = {"net_1d": 2.0, "inflow_rank": 27, "outflow_rank": 64, "change_pct": r_acc_ok}
+    latest_b["880012"] = {"net_1d": 2.0, "inflow_rank": 27, "outflow_rank": 64, "change_pct": r_acc_hi}
+    latest_b["880013"] = {"net_1d": -2.0, "inflow_rank": 64, "outflow_rank": 27, "change_pct": r_dist_ok}
+    latest_b["880014"] = {"net_1d": -2.0, "inflow_rank": 64, "outflow_rank": 27, "change_pct": r_dist_lo}
+    # Conflict case for strict mutual exclusion: Rule B accumulation (4/5 days top30, +1.8%) + Rule A distribution
+    latest_b["880015"] = {"net_1d": -3.0, "inflow_rank": 70, "outflow_rank": 10, "change_pct": 0.2}
+
+    history_5d: list[dict[str, object]] = []
+    for day_idx in range(5):
+        in_hit = day_idx < 4
+        by_code = {
+            "880011": {
+                "net_1d": 2.0 if in_hit else -0.1,
+                "inflow_rank": 27 if in_hit else 60,
+                "outflow_rank": 64 if in_hit else 40,
+                "change_pct": r_acc_ok,
+            },
+            "880012": {
+                "net_1d": 2.0 if in_hit else -0.1,
+                "inflow_rank": 27 if in_hit else 60,
+                "outflow_rank": 64 if in_hit else 40,
+                "change_pct": r_acc_hi,
+            },
+            "880013": {
+                "net_1d": -2.0 if in_hit else 0.1,
+                "inflow_rank": 64 if in_hit else 40,
+                "outflow_rank": 27 if in_hit else 60,
+                "change_pct": r_dist_ok,
+            },
+            "880014": {
+                "net_1d": -2.0 if in_hit else 0.1,
+                "inflow_rank": 64 if in_hit else 40,
+                "outflow_rank": 27 if in_hit else 60,
+                "change_pct": r_dist_lo,
+            },
+            "880015": (
+                {"net_1d": -3.0, "inflow_rank": 70, "outflow_rank": 10, "change_pct": 0.2}
+                if day_idx == 4
+                else {"net_1d": 2.5, "inflow_rank": 15, "outflow_rank": 75, "change_pct": 0.2}
+            ),
+        }
+        history_5d.append({"date": f"2026-12-0{day_idx + 1}", "by_code": by_code})
+
+    sig_b = compute_sector_flow_signals(history_5d, latest_b)
+    assert sig_b["880011"]["flow_signal"] == "accumulation"
+    assert sig_b["880012"]["flow_signal"] is None
+    assert sig_b["880013"]["flow_signal"] == "distribution"
+    assert sig_b["880014"]["flow_signal"] is None
+    # Strict mutual exclusion: latest net_1d < 0 adjudicates conflict to distribution (single value, never both)
+    assert sig_b["880015"]["flow_signal"] == "distribution"
+    for rec in sig_b.values():
+        assert rec["flow_signal"] in (None, "accumulation", "distribution")
 
 
 

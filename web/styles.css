@@ -421,10 +421,10 @@ html, body {
   overflow: hidden;
 }
 
-/* 左侧极简榜单 (190px, 可折叠至 0px) */
+/* 左侧极简榜单 (204px, 可折叠至 0px) */
 .sidebar-left {
-  width: 190px;
-  min-width: 190px;
+  width: 204px;
+  min-width: 204px;
   background: var(--bg-panel-alt);
   border-right: 1px solid var(--border);
   display: flex;
@@ -531,12 +531,90 @@ html, body {
   font-weight: 600;
 }
 
+.sector-tools-row {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-top: 2px;
+  border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.sector-tools-row::-webkit-scrollbar {
+  display: none;
+}
+
+.sector-tools-row .pill {
+  padding: 2px 5px;
+  font-size: 10.5px;
+  flex-shrink: 0;
+  border-color: rgba(255, 255, 255, 0.08);
+  background: var(--bg-root);
+}
+
+.dedup-toggle-btn.active {
+  background: rgba(59, 130, 246, 0.18);
+  border-color: rgba(59, 130, 246, 0.5);
+  color: #bfdbfe;
+}
+
+.signal-pill.signal-acc.active {
+  background: rgba(249, 115, 22, 0.18);
+  border-color: rgba(249, 115, 22, 0.55);
+  color: #fdba74;
+}
+
+.signal-pill.signal-dist.active {
+  background: rgba(20, 184, 166, 0.18);
+  border-color: rgba(20, 184, 166, 0.55);
+  color: #5eead4;
+}
+
+.sector-snap-meta {
+  margin-left: auto;
+  font-size: 9.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+
 .sort-row {
   display: grid;
   grid-template-columns: auto auto auto 1fr;
   gap: 2px;
   padding-top: 2px;
   border-top: 1px solid rgba(255, 255, 255, 0.05);
+}
+
+.sort-row.has-fund-flow {
+  display: flex;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  gap: 2px;
+}
+
+.sort-row.has-fund-flow > .sort-btn {
+  flex: 0 1 auto;
+  min-width: 0;
+  padding: 3px 3px;
+  font-size: 9.5px;
+}
+
+.sort-row.has-fund-flow .score-sort-wrap,
+.sort-row.has-fund-flow .fund-flow-sort-wrap {
+  flex: 1 1 0;
+  min-width: 0;
+}
+
+.sort-row.has-fund-flow .score-sort-wrap .sort-btn,
+.sort-row.has-fund-flow .fund-flow-sort-wrap .sort-btn {
+  padding: 3px 2px;
+  font-size: 9.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .sort-btn {
@@ -991,6 +1069,132 @@ html, body {
   border-color: rgba(245, 158, 11, 0.35);
 }
 
+.signal-badge {
+  font-size: 9.5px;
+  line-height: 1.3;
+  padding: 0 4px;
+  border-radius: 3px;
+  white-space: nowrap;
+  max-width: 82px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.signal-badge.acc {
+  background: rgba(249, 115, 22, 0.16);
+  border: 1px solid rgba(249, 115, 22, 0.4);
+  color: #fb923c;
+}
+
+.signal-badge.dist {
+  background: rgba(20, 184, 166, 0.16);
+  border: 1px solid rgba(20, 184, 166, 0.4);
+  color: #2dd4bf;
+}
+
+.fund-flow-badge {
+  font-size: 10px;
+  line-height: 1.35;
+  padding: 0 4px;
+  border-radius: 3px;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.fund-flow-badge.flow-in {
+  background: rgba(248, 113, 113, 0.14);
+  color: #f87171;
+}
+
+.fund-flow-badge.flow-out {
+  background: rgba(52, 211, 153, 0.14);
+  color: #34d399;
+}
+
+.fund-flow-badge.flow-flat {
+  background: rgba(148, 163, 184, 0.12);
+  color: var(--text-secondary);
+}
+
+/* 净流入拆分排序按钮与周期下拉 */
+.fund-flow-sort-wrap {
+  position: relative;
+  display: flex;
+  align-items: stretch;
+  min-width: 0;
+}
+
+.fund-flow-sort-wrap .sort-btn {
+  flex: 1;
+  min-width: 0;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  border-right: none;
+  padding: 3px 4px;
+}
+
+.fund-flow-caret {
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: var(--bg-root);
+  color: var(--text-secondary);
+  padding: 0 4px;
+  border-top-right-radius: 4px;
+  border-bottom-right-radius: 4px;
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  transition: all 0.12s ease;
+}
+
+.fund-flow-caret:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.fund-flow-sort-wrap .sort-btn.active + .fund-flow-caret {
+  background: var(--accent-soft);
+  border-color: rgba(41, 98, 255, 0.45);
+  color: #dce7ff;
+}
+
+.fund-flow-menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  width: 112px;
+  background: rgba(24, 28, 39, 0.98);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  padding: 4px;
+  box-shadow: 0 10px 24px rgba(0, 0, 0, 0.55);
+  backdrop-filter: blur(6px);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.fund-flow-item {
+  border: none;
+  background: transparent;
+  text-align: left;
+  padding: 4px 7px;
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--text-primary);
+  cursor: pointer;
+}
+
+.fund-flow-item:hover {
+  background: var(--bg-hover);
+}
+
+.fund-flow-item.active {
+  background: var(--accent-soft);
+  color: #dce7ff;
+  font-weight: 600;
+}
+
 /* 右侧浮动结构目录抽屉 */
 .catalog-drawer {
   position: absolute;
@@ -1276,13 +1480,35 @@ html, body {
   }
 
   .sidebar-left {
-    width: 172px;
-    min-width: 172px;
+    width: 184px;
+    min-width: 184px;
   }
 
   .filter-panel {
     padding: 5px 6px;
     gap: 4px;
+  }
+
+  .sector-tools-row .pill {
+    padding: 1.5px 4px;
+    font-size: 9.5px;
+  }
+
+  .sector-snap-meta {
+    font-size: 9px;
+  }
+
+  .sort-row.has-fund-flow > .sort-btn,
+  .sort-row.has-fund-flow .score-sort-wrap .sort-btn,
+  .sort-row.has-fund-flow .fund-flow-sort-wrap .sort-btn {
+    padding: 2px 1.5px;
+    font-size: 9px;
+  }
+
+  .score-tf-caret,
+  .fund-flow-caret {
+    padding: 0 3px;
+    font-size: 9px;
   }
 
   .board-tab {

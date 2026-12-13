@@ -381,6 +381,7 @@
     change_pct: '涨幅',
     momentum: '动量',
     reversal: '反转',
+    fund_flow: '净流入',
   };
 
   const BOARD_CATEGORIES = {
@@ -454,6 +455,9 @@
     sortBy: 'score',
     sortDir: 'desc',
     scoreTfs: new Set(['1w', '1d']),
+    sectorDedup: true,
+    sectorSignalFilter: null,
+    fundFlowPeriod: '1d',
     catalogOpen: false,
     catalogHoverItem: null,
     catalogPinnedItem: null,
@@ -505,11 +509,20 @@
     boardTabs: document.getElementById('boardTabs'),
     searchInput: document.getElementById('searchInput'),
     categoryFilters: document.getElementById('categoryFilters'),
+    sectorToolsBar: document.getElementById('sectorToolsBar'),
+    sectorDedupBtn: document.getElementById('sectorDedupBtn'),
+    sectorAccBtn: document.getElementById('sectorAccBtn'),
+    sectorDistBtn: document.getElementById('sectorDistBtn'),
+    sectorSnapMeta: document.getElementById('sectorSnapMeta'),
     sortBar: document.getElementById('sortBar'),
     scoreSortWrap: document.getElementById('scoreSortWrap'),
     scoreSortBtn: document.getElementById('scoreSortBtn'),
     scoreTfDropdownBtn: document.getElementById('scoreTfDropdownBtn'),
     scoreTfMenu: document.getElementById('scoreTfMenu'),
+    fundFlowSortWrap: document.getElementById('fundFlowSortWrap'),
+    fundFlowSortBtn: document.getElementById('fundFlowSortBtn'),
+    fundFlowPeriodBtn: document.getElementById('fundFlowPeriodBtn'),
+    fundFlowMenu: document.getElementById('fundFlowMenu'),
     etfList: document.getElementById('etfList'),
     drawingToolbar: document.getElementById('drawingToolbar'),
     chartWrapper: document.getElementById('chartWrapper'),
@@ -1234,10 +1247,88 @@
     }
   }
 
+  function is1hAllowed(detailOverride) {
+    if (state.board === 'sector') return false;
+    const detail = detailOverride || (state.selectedSymbol ? state.symbolDetailCache.get(state.selectedSymbol) : null);
+    if (detail && detail.has_1h === false) return false;
+    const listItem = state.selectedSymbol ? state.items.find((it) => getItemId(it) === state.selectedSymbol) : null;
+    if (listItem && listItem.has_1h === false) return false;
+    return true;
+  }
+
+  function getActiveScoreTfs(detailOverride) {
+    if (is1hAllowed(detailOverride)) return state.scoreTfs;
+    const filtered = new Set();
+    for (const tf of state.scoreTfs) {
+      if (tf !== '1h') filtered.add(tf);
+    }
+    return filtered;
+  }
+
+  function syncTimeframeAvailability(detailOverride) {
+    const allow1h = is1hAllowed(detailOverride);
+    if (els.tfSwitcher) {
+      for (const btn of els.tfSwitcher.querySelectorAll('.tf-btn')) {
+        if (btn.dataset.tf === '1h') {
+          btn.classList.toggle('hidden', !allow1h);
+          btn.disabled = !allow1h;
+        }
+      }
+    }
+    if (els.scoreTfMenu) {
+      const cb1h = els.scoreTfMenu.querySelector('input[type="checkbox"][value="1h"]');
+      const item1h = cb1h ? cb1h.closest('.score-tf-item') : null;
+      if (item1h) item1h.classList.toggle('hidden', !allow1h);
+    }
+    if (els.tfOverlayBar) {
+      const chip1h = els.tfOverlayBar.querySelector('.layer-chip[data-overlay="1h"]');
+      if (chip1h) chip1h.classList.toggle('hidden', !allow1h);
+    }
+    if (!allow1h && state.timeframe === '1h') {
+      state.timeframe = '1d';
+      applyHigherTfToOverlays();
+      if (els.tfSwitcher) {
+        for (const btn of els.tfSwitcher.querySelectorAll('.tf-btn')) {
+          btn.classList.toggle('active', btn.dataset.tf === '1d');
+        }
+      }
+    }
+  }
+
+  function syncSectorUI() {
+    const isSector = state.board === 'sector';
+    if (els.sectorToolsBar) els.sectorToolsBar.classList.toggle('hidden', !isSector);
+    if (els.fundFlowSortWrap) els.fundFlowSortWrap.classList.toggle('hidden', !isSector);
+    if (els.sortBar) els.sortBar.classList.toggle('has-fund-flow', isSector);
+
+    if (!isSector && state.sortBy === 'fund_flow') {
+      state.sortBy = 'score';
+      state.sortDir = 'desc';
+    }
+
+    if (els.sectorDedupBtn) {
+      els.sectorDedupBtn.classList.toggle('active', Boolean(state.sectorDedup));
+    }
+    if (els.sectorAccBtn) {
+      els.sectorAccBtn.classList.toggle('active', state.sectorSignalFilter === 'accumulation');
+    }
+    if (els.sectorDistBtn) {
+      els.sectorDistBtn.classList.toggle('active', state.sectorSignalFilter === 'distribution');
+    }
+    if (els.sectorSnapMeta) {
+      const rawDays = state.report && state.report.fund_flow_history_days;
+      const days = Array.isArray(rawDays) ? rawDays.length : Number(rawDays);
+      els.sectorSnapMeta.textContent = Number.isFinite(days) && days >= 0 ? `快照 ${days} 天` : '';
+      const upd = state.report && state.report.fund_flow_updated_at;
+      els.sectorSnapMeta.title = upd ? `资金流快照 ${days} 天 · 更新于 ${upd}` : '资金流历史快照天数';
+    }
+    updateSortBarUI();
+  }
+
   function getCriticalityScore(item) {
     if (!item || !item.scores) return 0;
     let sum = 0;
-    for (const tf of state.scoreTfs) {
+    for (const tf of getActiveScoreTfs(item)) {
       const v = Number(item.scores[tf]);
       if (Number.isFinite(v)) sum += v;
     }
@@ -1260,6 +1351,9 @@
       val = item.reversal_score !== undefined ? item.reversal_score
         : item.reversal !== undefined ? item.reversal
           : (item.factors && item.factors.reversal_score);
+    } else if (sortBy === 'fund_flow') {
+      const ff = item.fund_flow;
+      val = ff ? ff[`net_${state.fundFlowPeriod}`] : null;
     }
     if (val === undefined || val === null || val === '') return null;
     const num = Number(val);
@@ -1323,9 +1417,12 @@
       }
     }
     state.categoryFilter = 'all';
+    state.sectorSignalFilter = null;
     state.searchQuery = '';
     if (els.searchInput) els.searchInput.value = '';
     renderCategoryFilters();
+    syncSectorUI();
+    syncTimeframeAvailability();
 
     state.items = getBoardItems(state.report, board);
     applyFilters();
@@ -1447,6 +1544,8 @@
     DiskCache.putMeta('latest_report', data);
 
     state.items = getBoardItems(data, state.board);
+    syncSectorUI();
+    syncTimeframeAvailability();
     applyFilters();
 
     const hasSelected = state.selectedSymbol && (
@@ -1503,7 +1602,8 @@
     const q = state.searchQuery.trim().toLowerCase();
     const cat = state.categoryFilter;
 
-    const matchItem = (item) => {
+    const matchBase = (item) => {
+      if (state.board === 'sector' && state.sectorDedup && item.dedup_keep === false) return false;
       if (cat !== 'all' && item.category !== cat) return false;
       if (q) {
         const hay = `${item.symbol || ''} ${item.code || ''} ${item.id || ''} ${item.name || ''} ${item.sub_category || ''}`.toLowerCase();
@@ -1512,13 +1612,28 @@
       return true;
     };
 
-    const filtered = state.items.filter(matchItem);
+    const baseFiltered = state.items.filter(matchBase);
+    if (state.board === 'sector') {
+      let accCount = 0;
+      let distCount = 0;
+      for (const it of baseFiltered) {
+        if (it.flow_signal === 'accumulation') accCount++;
+        else if (it.flow_signal === 'distribution') distCount++;
+      }
+      if (els.sectorAccBtn) els.sectorAccBtn.textContent = `建仓 (${accCount})`;
+      if (els.sectorDistBtn) els.sectorDistBtn.textContent = `出货 (${distCount})`;
+    }
+
+    const filtered = state.board === 'sector' && state.sectorSignalFilter
+      ? baseFiltered.filter((it) => it.flow_signal === state.sectorSignalFilter)
+      : baseFiltered;
+
     if (state.board === 'etf' && q && state.extraEtfs.length > 0) {
       const seenIds = new Set(filtered.map((it) => getItemId(it)));
       for (const extra of state.extraEtfs) {
         const eid = getItemId(extra);
         if (!eid || seenIds.has(eid)) continue;
-        if (matchItem(extra)) {
+        if (matchBase(extra)) {
           filtered.push(extra);
           seenIds.add(eid);
         }
@@ -1584,6 +1699,26 @@
             factorBadgeHtml = `<span class="etf-factor-badge">${badgePrefix} ${fVal.toFixed(1)}</span>`;
           }
         }
+      } else if (state.board === 'sector' && state.sortBy === 'fund_flow') {
+        const ffVal = getSortScore(item, 'fund_flow');
+        if (ffVal !== null) {
+          const cls = ffVal > 0 ? 'flow-in' : ffVal < 0 ? 'flow-out' : 'flow-flat';
+          const absVal = Math.abs(ffVal);
+          const numStr = absVal < 1 && ffVal !== 0 ? ffVal.toFixed(2) : ffVal.toFixed(1);
+          const sign = ffVal > 0 ? '+' : '';
+          factorBadgeHtml = `<span class="fund-flow-badge ${cls}">${sign}${numStr}亿</span>`;
+        }
+      }
+
+      let signalBadgeHtml = '';
+      if (state.board === 'sector' && (item.flow_signal === 'accumulation' || item.flow_signal === 'distribution')) {
+        const isAcc = item.flow_signal === 'accumulation';
+        const prefix = isAcc ? '建仓' : '出货';
+        const reason = String(item.flow_signal_reason || '').trim();
+        const shortReason = reason.startsWith('当日逆势') ? '当日逆势' : reason;
+        const label = shortReason ? `${prefix}·${shortReason}` : prefix;
+        const titleAttr = reason ? ` title="${escapeHtml(reason)}"` : '';
+        signalBadgeHtml = `<span class="signal-badge ${isAcc ? 'acc' : 'dist'}"${titleAttr}>${escapeHtml(label)}</span>`;
       }
       const extraBadgeHtml = item.in_pool === false ? '<span class="extra-badge">库外</span>' : '';
 
@@ -1593,7 +1728,7 @@
           <span class="etf-price ${chgCls}">${priceStr}</span>
         </div>
         <div class="etf-row-bot">
-          <span class="etf-code-wrap"><span class="etf-code">${displayCode}</span>${extraBadgeHtml}${factorBadgeHtml}</span>
+          <span class="etf-code-wrap"><span class="etf-code">${displayCode}</span>${extraBadgeHtml}${signalBadgeHtml}${factorBadgeHtml}</span>
           ${hasChg ? `<span class="etf-chg ${chgCls}">${chgStr}</span>` : '<span class="etf-chg"></span>'}
         </div>
       `;
@@ -1670,6 +1805,7 @@
         state.symbolDetailCache.set(symbol, detail);
       }
       if (seq !== state.selectSeq) return;
+      syncTimeframeAvailability(detail);
       renderTopbarSymbol(detail);
       renderCatalogDrawer();
       renderChartForTimeframe(detail, state.timeframe);
@@ -1859,20 +1995,22 @@
 
   function getCatalogItems(detail) {
     const raw = detail && Array.isArray(detail.triggered_structures) ? detail.triggered_structures : [];
-    const filtered = raw.filter((it) => it && state.scoreTfs.has(it.timeframe));
+    const activeTfs = getActiveScoreTfs(detail);
+    const filtered = raw.filter((it) => it && activeTfs.has(it.timeframe));
     filtered.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
     return filtered;
   }
 
   function renderCatalogDrawer() {
     const detail = state.selectedSymbol ? state.symbolDetailCache.get(state.selectedSymbol) : null;
+    const activeTfs = getActiveScoreTfs(detail);
 
     if (!state.catalogOpen) {
       const raw = detail && Array.isArray(detail.triggered_structures) ? detail.triggered_structures : [];
       let count = 0;
       for (let i = 0; i < raw.length; i++) {
         const it = raw[i];
-        if (it && state.scoreTfs.has(it.timeframe)) count++;
+        if (it && activeTfs.has(it.timeframe)) count++;
       }
       if (els.catalogToggleBtn) {
         els.catalogToggleBtn.textContent = `结构目录 (${count})`;
@@ -1901,8 +2039,8 @@
     els.catalogDrawer.classList.remove('hidden');
 
     if (els.catalogSummary) {
-      const tfOrder = ['1M', '1w', '1d', '1h'];
-      const activeTfNames = tfOrder.filter((tf) => state.scoreTfs.has(tf)).map(tfShortBadge);
+      const tfOrder = is1hAllowed(detail) ? ['1M', '1w', '1d', '1h'] : ['1M', '1w', '1d'];
+      const activeTfNames = tfOrder.filter((tf) => activeTfs.has(tf)).map(tfShortBadge);
       const tfText = activeTfNames.length > 0 ? activeTfNames.join('+') : '未选级别';
       const totalScore = items.reduce((acc, it) => acc + (Number(it.score) || 0), 0);
       els.catalogSummary.textContent = `${tfText} · 总分 ${totalScore.toFixed(1)}`;
@@ -2224,6 +2362,9 @@
   }
 
   function setTimeframe(tf) {
+    if (tf === '1h' && !is1hAllowed()) {
+      tf = '1d';
+    }
     state.timeframe = tf;
     applyHigherTfToOverlays();
     state.selectedLevelIds = null;
@@ -2247,6 +2388,7 @@
     els.layersMenu.classList.add('hidden');
     els.indicatorMenu.classList.add('hidden');
     if (els.scoreTfMenu) els.scoreTfMenu.classList.add('hidden');
+    if (els.fundFlowMenu) els.fundFlowMenu.classList.add('hidden');
   }
 
   function bindEvents() {
@@ -2261,9 +2403,12 @@
           }
         }
         state.categoryFilter = 'all';
+        state.sectorSignalFilter = null;
         state.searchQuery = '';
         if (els.searchInput) els.searchInput.value = '';
         renderCategoryFilters();
+        syncSectorUI();
+        syncTimeframeAvailability();
         state.items = getBoardItems(state.report, 'etf');
         applyFilters();
         scheduleAllBoardsPreload('etf');
@@ -2368,7 +2513,8 @@
       if (
         !e.target.closest('#layersDropdownWrap') &&
         !e.target.closest('#indicatorDropdownWrap') &&
-        !e.target.closest('#scoreSortWrap')
+        !e.target.closest('#scoreSortWrap') &&
+        !e.target.closest('#fundFlowSortWrap')
       ) {
         closeAllDropdowns();
       }
@@ -2407,6 +2553,64 @@
         else state.scoreTfs.delete(cb.value);
         applyFilters();
         renderCatalogDrawer();
+      });
+    }
+
+    if (els.fundFlowPeriodBtn && els.fundFlowMenu) {
+      els.fundFlowPeriodBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const willShow = els.fundFlowMenu.classList.contains('hidden');
+        closeAllDropdowns();
+        if (willShow) {
+          els.fundFlowMenu.style.left = '';
+          els.fundFlowMenu.style.right = '0';
+          els.fundFlowMenu.classList.remove('hidden');
+          const menuRect = els.fundFlowMenu.getBoundingClientRect();
+          if (menuRect.left < 8) {
+            els.fundFlowMenu.style.right = 'auto';
+            els.fundFlowMenu.style.left = '0';
+          }
+          const updatedRect = els.fundFlowMenu.getBoundingClientRect();
+          if (updatedRect.right > window.innerWidth - 8) {
+            els.fundFlowMenu.style.left = 'auto';
+            els.fundFlowMenu.style.right = '0';
+          }
+        }
+      });
+
+      els.fundFlowMenu.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const itemBtn = e.target.closest('.fund-flow-item');
+        if (!itemBtn || !itemBtn.dataset.period) return;
+        state.fundFlowPeriod = itemBtn.dataset.period;
+        for (const node of els.fundFlowMenu.querySelectorAll('.fund-flow-item')) {
+          node.classList.toggle('active', node === itemBtn);
+        }
+        state.sortBy = 'fund_flow';
+        state.sortDir = 'desc';
+        els.fundFlowMenu.classList.add('hidden');
+        updateSortBarUI();
+        applyFilters();
+      });
+    }
+
+    if (els.sectorDedupBtn) {
+      els.sectorDedupBtn.addEventListener('click', () => {
+        state.sectorDedup = !state.sectorDedup;
+        els.sectorDedupBtn.classList.toggle('active', state.sectorDedup);
+        applyFilters();
+      });
+    }
+
+    for (const sigBtn of [els.sectorAccBtn, els.sectorDistBtn]) {
+      if (!sigBtn) continue;
+      sigBtn.addEventListener('click', () => {
+        const sig = sigBtn.dataset.signal;
+        if (!sig) return;
+        state.sectorSignalFilter = state.sectorSignalFilter === sig ? null : sig;
+        if (els.sectorAccBtn) els.sectorAccBtn.classList.toggle('active', state.sectorSignalFilter === 'accumulation');
+        if (els.sectorDistBtn) els.sectorDistBtn.classList.toggle('active', state.sectorSignalFilter === 'distribution');
+        applyFilters();
       });
     }
 
@@ -2598,11 +2802,12 @@
             : BOARD_ORDER[(bIdx - 1 + BOARD_ORDER.length) % BOARD_ORDER.length];
           switchBoard(nextBoard);
         } else {
-          const tfIdx = TF_ORDER.indexOf(state.timeframe);
-          const curIdx = tfIdx >= 0 ? tfIdx : 2;
+          const tfOrder = is1hAllowed() ? TF_ORDER : ['1M', '1w', '1d'];
+          const tfIdx = tfOrder.indexOf(state.timeframe);
+          const curIdx = tfIdx >= 0 ? tfIdx : tfOrder.length - 1;
           const nextTf = isRight
-            ? TF_ORDER[(curIdx + 1) % TF_ORDER.length]
-            : TF_ORDER[(curIdx - 1 + TF_ORDER.length) % TF_ORDER.length];
+            ? tfOrder[(curIdx + 1) % tfOrder.length]
+            : tfOrder[(curIdx - 1 + tfOrder.length) % tfOrder.length];
           setTimeframe(nextTf);
         }
       } else if (isUp || isDown) {
@@ -2623,7 +2828,7 @@
       } else if (!hasMod && e.key === '3') {
         setTimeframe('1d');
       } else if (!hasMod && e.key === '4') {
-        setTimeframe('1h');
+        if (is1hAllowed()) setTimeframe('1h');
       }
     });
 
@@ -2681,6 +2886,8 @@
   }
 
   renderCategoryFilters();
+  syncSectorUI();
+  syncTimeframeAvailability();
   bindEvents();
   initChart();
   applyMobileLayoutState();

@@ -1223,7 +1223,7 @@ def test_exported_symbols_pattern_lifecycle_and_tf_independence() -> None:
 
     symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
     sym_files = sorted(symbols_dir.glob("*.json"))
-    assert len(sym_files) == 182, f"Expected 182 exported symbol JSONs, got {len(sym_files)}"
+    assert len(sym_files) == 241, f"Expected 241 exported symbol JSONs, got {len(sym_files)}"
 
     def _pat_ts_range(p: dict) -> tuple[int, int]:
         ts_vals: list[int] = []
@@ -1455,7 +1455,7 @@ def test_pattern_origin_near_1x_swing_pivot() -> None:
     # 3. Exported symbols/*.json invariant: every pattern_origin must match a swing pivot near neck ∓ height
     symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
     sym_files = sorted(symbols_dir.glob("*.json"))
-    assert len(sym_files) == 182
+    assert len(sym_files) == 241
     checked_origins = 0
     for fpath in sym_files:
         data = json.loads(fpath.read_text(encoding="utf-8"))

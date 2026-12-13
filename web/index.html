@@ -125,6 +125,12 @@
             <button class="pill" data-cat="跨境">跨境</button>
             <button class="pill" data-cat="商品">商品</button>
           </div>
+          <div class="sector-tools-row hidden" id="sectorToolsBar">
+            <button class="pill dedup-toggle-btn active" id="sectorDedupBtn" type="button" title="默认去重：隐藏日收益率相关性≥0.92的同质细分行业">去重</button>
+            <button class="pill signal-pill signal-acc" id="sectorAccBtn" type="button" data-signal="accumulation" title="筛选建仓信号行业">建仓 (0)</button>
+            <button class="pill signal-pill signal-dist" id="sectorDistBtn" type="button" data-signal="distribution" title="筛选出货信号行业">出货 (0)</button>
+            <span class="sector-snap-meta" id="sectorSnapMeta" title="资金流历史快照天数"></span>
+          </div>
           <div class="sort-row" id="sortBar">
             <button class="sort-btn" data-sort="change_pct">涨幅</button>
             <button class="sort-btn" data-sort="momentum">动量</button>
@@ -138,6 +144,17 @@
                 <label class="score-tf-item"><input type="checkbox" value="1d" checked /><span>1d (日线)</span></label>
                 <label class="score-tf-item"><input type="checkbox" value="1h" /><span>1h (1H)</span></label>
                 <div class="score-tf-note">已选级别等权求和</div>
+              </div>
+            </div>
+            <div class="fund-flow-sort-wrap hidden" id="fundFlowSortWrap">
+              <button class="sort-btn" id="fundFlowSortBtn" data-sort="fund_flow" type="button">净流入</button>
+              <button class="fund-flow-caret" id="fundFlowPeriodBtn" type="button" title="选择净流入统计周期">▾</button>
+              <div class="fund-flow-menu hidden" id="fundFlowMenu">
+                <button class="fund-flow-item active" type="button" data-period="1d">当日 (1d)</button>
+                <button class="fund-flow-item" type="button" data-period="3d">3日</button>
+                <button class="fund-flow-item" type="button" data-period="5d">5日</button>
+                <button class="fund-flow-item" type="button" data-period="10d">10日</button>
+                <button class="fund-flow-item" type="button" data-period="20d">20日</button>
               </div>
             </div>
           </div>

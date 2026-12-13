@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import os
 import shutil
 import sys
@@ -16,7 +17,13 @@ from typing import Any
 
 from src.data.boards import get_board_names, load_board_universe
 from src.data.cleaner import load_ohlcv, resample_monthly
-from src.data.fetcher import fetch_all, fetch_all_boards, fetch_board, fetch_extra_etfs
+from src.data.fetcher import (
+    fetch_all,
+    fetch_all_boards,
+    fetch_board,
+    fetch_extra_etfs,
+    fetch_ths_industry_fund_flow,
+)
 from src.data.universe import (
     DEFAULT_EXTRA_UNIVERSE_PATH,
     discover_extra_etfs,
@@ -33,7 +40,9 @@ logger = logging.getLogger(__name__)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DEFAULT_SETTINGS_PATH = ROOT_DIR / "config" / "settings.json"
+DEFAULT_THS_FLOW_HISTORY_PATH = ROOT_DIR / "data" / "ths_fund_flow_history.json"
 RECENT_1D_BARS = 400
+MAX_THS_FLOW_HISTORY_DAYS = 30
 
 
 def _atomic_write_json(path: Path, payload: Any) -> None:
@@ -105,9 +114,12 @@ def _analyze_one_item(
     import pandas as pd
 
     item_id = str(meta.get("id") or meta["symbol"])
+    is_sector_or_ths = meta.get("board") == "sector" or meta.get("source") == "ths"
+    effective_tfs = ["1M", "1w", "1d"] if is_sector_or_ths else list(timeframes)
+
     data_by_tf: dict[str, Any] = {}
     missing_1m = False
-    for tf in timeframes:
+    for tf in effective_tfs:
         df = load_ohlcv(item_id, tf, cache_dir=cache_dir)
         if df is None:
             if tf == "1M":
@@ -129,7 +141,15 @@ def _analyze_one_item(
         else:
             data_by_tf["1M"] = pd.DataFrame()
 
-    result = analyze_symbol(meta, data_by_tf, settings)
+    if is_sector_or_ths:
+        item_settings = dict(settings)
+        item_analysis = dict(settings.get("analysis", {}))
+        item_analysis["timeframes"] = effective_tfs
+        item_settings["analysis"] = item_analysis
+    else:
+        item_settings = settings
+
+    result = analyze_symbol(meta, data_by_tf, item_settings)
     result["id"] = item_id
     result["code"] = str(meta.get("code") or meta["symbol"])
     result["board"] = str(meta.get("board") or "etf")
@@ -137,11 +157,22 @@ def _analyze_one_item(
     result["change_pct"] = _compute_change_pct(data_by_tf.get("1d"))
     result["_raw_factors"] = compute_raw_factors(data_by_tf.get("1d"))
 
+    if is_sector_or_ths:
+        result.setdefault("scores", {})["1h"] = 0.0
+        result["has_1h"] = False
+        result.get("timeframes", {}).pop("1h", None)
+        result["dedup_keep"] = bool(meta.get("dedup_keep", True))
+        result["dedup_similar_to"] = meta.get("dedup_similar_to")
+        result["dedup_corr"] = meta.get("dedup_corr")
+    else:
+        tf_1h = (result.get("timeframes") or {}).get("1h") or {}
+        result["has_1h"] = bool(tf_1h.get("bars"))
+
     # Replace 250-bar window bars with full history for 1w/1M/1h and recent 400 bars for 1d
     # (exporting older 1d bars to history_1d/<id>.json for lazy loading).
     lookback = int(settings.get("analysis", {}).get("lookback_bars", 250))
     tf_map = result.get("timeframes", {})
-    for tf in timeframes:
+    for tf in effective_tfs:
         df_full = data_by_tf.get(tf)
         tf_res = tf_map.get(tf)
         if df_full is None or df_full.empty or tf_res is None:
@@ -174,7 +205,7 @@ def _analyze_one_item(
 def _build_report_entry(item: dict[str, Any], ai_note: Any) -> dict[str, Any]:
     """Build lightweight summary entry for latest_report.json (without near_levels)."""
     item_id = str(item.get("id") or item["symbol"])
-    return {
+    entry: dict[str, Any] = {
         "rank": item["rank"],
         "id": item_id,
         "symbol": item["symbol"],
@@ -201,8 +232,19 @@ def _build_report_entry(item: dict[str, Any], ai_note: Any) -> dict[str, Any]:
         "primary_interaction_label": item["primary_interaction_label"],
         "skip_candle_patterns": bool(item.get("skip_candle_patterns", False)),
         "underlying_benchmark": item.get("underlying_benchmark"),
+        "has_1h": bool(item.get("has_1h", True)),
         "ai_note": ai_note,
     }
+    if item.get("board") == "sector" or "dedup_keep" in item:
+        entry["dedup_keep"] = bool(item.get("dedup_keep", True))
+        entry["dedup_similar_to"] = item.get("dedup_similar_to")
+        entry["dedup_corr"] = item.get("dedup_corr")
+    if "fund_flow" in item:
+        entry["fund_flow"] = item["fund_flow"]
+    if "flow_signal" in item:
+        entry["flow_signal"] = item["flow_signal"]
+        entry["flow_signal_reason"] = item.get("flow_signal_reason")
+    return entry
 
 
 def _compact_vp(vp: Any) -> Any:
@@ -490,259 +532,244 @@ def _attach_best_etf_to_boards(
     )
     return matched_counts
 
-    compact_tfs: dict[str, Any] = {}
-    vp_list: list[Any] = []
-    vp_keys: list[str] = []
 
-    for tf_key, tf_res in tfs.items():
-        if not isinstance(tf_res, dict):
-            compact_tfs[tf_key] = tf_res
-            continue
-        tf_copy = dict(tf_res)
-        tf_copy.pop("swings", None)
-        bars = tf_copy.get("bars")
-        if isinstance(bars, list) and bars and isinstance(bars[0], dict):
-            tf_copy["bars"] = [
-                [
-                    b["time"],
-                    b["open"],
-                    b["high"],
-                    b["low"],
-                    b["close"],
-                    b.get("volume", 0),
-                ]
-                for b in bars
-            ]
-        if tf_copy.get("volume_profile") is not None:
-            vp_list.append(tf_copy["volume_profile"])
-            vp_keys.append(tf_key)
-        compact_tfs[tf_key] = tf_copy
-
-    if vp_list and all(vp == vp_list[0] for vp in vp_list[1:]):
-        compact["shared_vp"] = _compact_vp(vp_list[0])
-        for tf_key in vp_keys:
-            compact_tfs[tf_key].pop("volume_profile", None)
-    else:
-        for tf_key in vp_keys:
-            compact_tfs[tf_key]["volume_profile"] = _compact_vp(compact_tfs[tf_key]["volume_profile"])
-
-    compact["timeframes"] = compact_tfs
-    return compact
-
-
-def _extract_1d_returns(sym_payload: dict[str, Any], max_days: int = 250) -> dict[str, float]:
-    """Extract recent daily close percentage returns {YYYY-MM-DD: ret} from a symbol payload."""
-    bars = ((sym_payload.get("timeframes") or {}).get("1d") or {}).get("bars") or []
-    if len(bars) < 2:
+def compute_sector_flow_signals(
+    history_days: list[dict[str, Any]],
+    latest_by_code: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute mutually-exclusive 'accumulation' / 'distribution' signals for THS sectors."""
+    total = len(latest_by_code)
+    if total == 0:
         return {}
-    tail = bars[-(max_days + 1):]
-    rets: dict[str, float] = {}
-    prev_c: float | None = None
-    for b in tail:
-        if isinstance(b, (list, tuple)):
-            t_str, c_val = str(b[0]), float(b[4])
+
+    top25 = max(1, int(round(0.25 * total)))
+    top30 = max(1, int(round(0.30 * total)))
+
+    recent_days = history_days[-5:] if history_days else []
+    n_days = len(recent_days)
+    code_hist: dict[str, list[dict[str, Any]]] = {}
+    if n_days >= 3:
+        for day in recent_days:
+            day_items = day.get("items")
+            if isinstance(day_items, list):
+                for rec in day_items:
+                    c = str(rec.get("code") or "")
+                    if c:
+                        code_hist.setdefault(c, []).append(rec)
+            elif isinstance(day.get("by_code"), dict):
+                for c, rec in day["by_code"].items():
+                    code_hist.setdefault(str(c), []).append(rec)
+
+    min_hits = math.ceil(0.75 * n_days) if n_days >= 3 else 0
+    signals: dict[str, dict[str, Any]] = {}
+
+    for code, latest in latest_by_code.items():
+        net_1d = latest.get("net_1d")
+        inflow_rank = latest.get("inflow_rank")
+        outflow_rank = latest.get("outflow_rank")
+        change_pct = latest.get("change_pct")
+
+        acc_reason: str | None = None
+        dist_reason: str | None = None
+
+        # Rule A: single-day contrarian
+        if (
+            inflow_rank is not None
+            and net_1d is not None
+            and change_pct is not None
+            and int(inflow_rank) <= top25
+            and float(net_1d) > 0.0
+            and float(change_pct) <= 0.0
+        ):
+            acc_reason = f"当日逆势(流#{int(inflow_rank)})"
+
+        if (
+            outflow_rank is not None
+            and net_1d is not None
+            and change_pct is not None
+            and int(outflow_rank) <= top25
+            and float(net_1d) < 0.0
+            and float(change_pct) >= 0.0
+        ):
+            dist_reason = f"当日逆势(出#{int(outflow_rank)})"
+
+        # Rule B: multi-day persistence (3 <= N <= 5)
+        if n_days >= 3:
+            records = code_hist.get(code, [])
+            cum_factor = 1.0
+            has_chg = False
+            acc_hits = 0
+            dist_hits = 0
+            for rec in records:
+                chg = rec.get("change_pct")
+                if chg is not None:
+                    cum_factor *= 1.0 + float(chg) / 100.0
+                    has_chg = True
+                r_net = rec.get("net_1d")
+                r_in = rec.get("inflow_rank")
+                r_out = rec.get("outflow_rank")
+                if r_in is not None and r_net is not None and int(r_in) <= top30 and float(r_net) > 0.0:
+                    acc_hits += 1
+                if r_out is not None and r_net is not None and int(r_out) <= top30 and float(r_net) < 0.0:
+                    dist_hits += 1
+
+            cum_pct = (cum_factor - 1.0) * 100.0 if has_chg else None
+            if acc_reason is None and acc_hits >= min_hits and cum_pct is not None and cum_pct <= 2.5:
+                acc_reason = f"{n_days}日{acc_hits}天前30%"
+            if dist_reason is None and dist_hits >= min_hits and cum_pct is not None and cum_pct >= -2.5:
+                dist_reason = f"{n_days}日{dist_hits}天前30%"
+
+        # Strict mutual exclusion adjudicated by latest net_1d sign
+        if acc_reason and dist_reason:
+            if net_1d is not None and float(net_1d) > 0.0:
+                sig, reason = "accumulation", acc_reason
+            elif net_1d is not None and float(net_1d) < 0.0:
+                sig, reason = "distribution", dist_reason
+            else:
+                sig, reason = None, None
+        elif acc_reason:
+            sig, reason = "accumulation", acc_reason
+        elif dist_reason:
+            sig, reason = "distribution", dist_reason
         else:
-            t_str, c_val = str(b["time"]), float(b["close"])
-        if prev_c is not None and prev_c > 0 and c_val > 0:
-            rets[t_str] = (c_val - prev_c) / prev_c
-        prev_c = c_val
-    return rets
+            sig, reason = None, None
+
+        signals[code] = {
+            "flow_signal": sig,
+            "flow_signal_reason": reason,
+        }
+
+    return signals
 
 
-def _vec_pearson_corr(M: Any, M_mask: Any, y: Any, min_overlap: int = 60) -> Any:
-    """Compute vectorized Pearson correlation between each row of M (N x D) and 1D vector y (D,)."""
-    import numpy as np
+def _load_or_fetch_ths_fund_flow(cache_dir: Path, skip_fetch: bool) -> dict[str, Any]:
+    """Fetch THS industry fund flow (or read cached data/cache/ths_fund_flow.json when skip_fetch)."""
+    flow_cache_path = cache_dir / "ths_fund_flow.json"
+    if not skip_fetch:
+        try:
+            return fetch_ths_industry_fund_flow(cache_dir)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("fetch_ths_industry_fund_flow failed (%s); falling back to cache", exc)
 
-    valid = M_mask & ~np.isnan(y)
-    cnt = valid.sum(axis=1)
-    X = np.where(valid, M, 0.0)
-    Y = np.where(valid, y, 0.0)
-    n = cnt.astype(np.float64)
-    sx = X.sum(axis=1)
-    sy = Y.sum(axis=1)
-    sxx = (X * X).sum(axis=1)
-    syy = (Y * Y).sum(axis=1)
-    sxy = (X * Y).sum(axis=1)
-    num = n * sxy - sx * sy
-    den_x = np.maximum(0.0, n * sxx - sx * sx)
-    den_y = np.maximum(0.0, n * syy - sy * sy)
-    den = np.sqrt(den_x * den_y)
-    return np.where((cnt >= min_overlap) & (den > 1e-12), num / den, -2.0)
+    if flow_cache_path.exists():
+        try:
+            with flow_cache_path.open("r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to read %s: %s", flow_cache_path, exc)
+    return {}
 
 
-def _attach_best_etf_to_boards(
-    data_dir: Path,
-    symbols_dir: Path | None = None,
-    max_days: int = 250,
-    min_overlap: int = 60,
-    in_pool_tie_tol: float = 0.005,
-) -> dict[str, int]:
-    """Match each sector & index to the highest-correlated investable A-share ETF (core + symbols_extra)."""
-    import numpy as np
+def _attach_sector_fund_flow_and_signals(
+    sector_ranked: list[dict[str, Any]],
+    fund_flow_payload: dict[str, Any],
+    history_path: Path = DEFAULT_THS_FLOW_HISTORY_PATH,
+) -> tuple[str | None, int]:
+    """Rank THS fund flow, persist 30-day snapshot, compute signals, and attach to sector items."""
+    by_code_raw = fund_flow_payload.get("by_code") or {}
+    by_name_raw = fund_flow_payload.get("by_name") or {}
+    updated_at = fund_flow_payload.get("updated_at")
 
-    latest_report_path = data_dir / "latest_report.json"
-    if not latest_report_path.exists():
-        return {"sector": 0, "index": 0}
+    sector_dates = [str(it["latest_date"]) for it in sector_ranked if it.get("latest_date")]
+    snapshot_date = max(sector_dates) if sector_dates else None
 
-    with latest_report_path.open("r", encoding="utf-8") as f:
-        report_payload = json.load(f)
-
-    boards = report_payload.get("boards", {})
-    target_boards = [b for b in ("sector", "index") if isinstance(boards.get(b), list) and boards[b]]
-    if not target_boards:
-        return {"sector": 0, "index": 0}
-
-    symbols_dir = symbols_dir or (data_dir / "symbols")
-    etf_metas: list[dict[str, Any]] = []
-    etf_rets_list: list[dict[str, float]] = []
-    seen_etf_ids: set[str] = set()
-
-    bundle_etf_path = data_dir / "bundle_etf.json"
-    if bundle_etf_path.exists():
-        with bundle_etf_path.open("r", encoding="utf-8") as f:
-            bundle_etf = json.load(f)
-        for eid, sym_obj in (bundle_etf.get("symbols") or {}).items():
-            rets = _extract_1d_returns(sym_obj, max_days=max_days)
-            if len(rets) < min_overlap:
-                continue
-            eid_str = str(sym_obj.get("id") or eid)
-            seen_etf_ids.add(eid_str)
-            etf_metas.append({
-                "id": eid_str,
-                "code": str(sym_obj.get("code") or sym_obj.get("symbol") or eid_str),
-                "name": str(sym_obj.get("name") or ""),
-                "in_pool": True,
-            })
-            etf_rets_list.append(rets)
-
-    symbols_extra_dir = data_dir / "symbols_extra"
-    if symbols_extra_dir.exists():
-        for extra_file in sorted(symbols_extra_dir.glob("*.json")):
-            try:
-                with extra_file.open("r", encoding="utf-8") as f:
-                    sym_obj = json.load(f)
-            except Exception:
-                continue
-            eid_str = str(sym_obj.get("id") or extra_file.stem)
-            if eid_str in seen_etf_ids:
-                continue
-            rets = _extract_1d_returns(sym_obj, max_days=max_days)
-            if len(rets) < min_overlap:
-                continue
-            seen_etf_ids.add(eid_str)
-            etf_metas.append({
-                "id": eid_str,
-                "code": str(sym_obj.get("code") or sym_obj.get("symbol") or eid_str),
-                "name": str(sym_obj.get("name") or ""),
-                "in_pool": False,
-            })
-            etf_rets_list.append(rets)
-
-    if not etf_metas:
-        logger.warning("No ETF return series available for best_etf matching.")
-        return {"sector": 0, "index": 0}
-
-    all_dates = sorted({d for r in etf_rets_list for d in r.keys()})
-    date_to_idx = {d: i for i, d in enumerate(all_dates)}
-    n_etf = len(etf_metas)
-    n_dates = len(all_dates)
-
-    M = np.full((n_etf, n_dates), np.nan, dtype=np.float64)
-    for row_i, rets in enumerate(etf_rets_list):
-        for d_str, val in rets.items():
-            M[row_i, date_to_idx[d_str]] = val
-    M_mask = ~np.isnan(M)
-    in_pool_mask = np.array([m["in_pool"] for m in etf_metas], dtype=bool)
-
-    matched_counts: dict[str, int] = {"sector": 0, "index": 0}
-    for b in target_boards:
-        bundle_path = data_dir / f"bundle_{b}.json"
-        bundle_obj: dict[str, Any] | None = None
-        if bundle_path.exists():
-            with bundle_path.open("r", encoding="utf-8") as f:
-                bundle_obj = json.load(f)
-        bundle_syms = (bundle_obj or {}).get("symbols") or {}
-
-        for entry in boards[b]:
-            sym_id = str(entry.get("id") or entry.get("symbol") or "")
-            if not sym_id:
-                continue
-            sym_payload = bundle_syms.get(sym_id)
-            sym_file_path = symbols_dir / f"{sym_id}.json"
-            sym_file_obj: dict[str, Any] | None = None
-            if sym_file_path.exists():
-                with sym_file_path.open("r", encoding="utf-8") as f:
-                    sym_file_obj = json.load(f)
-            src_payload = sym_payload or sym_file_obj
-            if not src_payload:
-                continue
-
-            t_rets = _extract_1d_returns(src_payload, max_days=max_days)
-            if len(t_rets) < min_overlap:
-                continue
-
-            y0 = np.full(n_dates, np.nan, dtype=np.float64)
-            for d_str, val in t_rets.items():
-                col_i = date_to_idx.get(d_str)
-                if col_i is not None:
-                    y0[col_i] = val
-            corr = _vec_pearson_corr(M, M_mask, y0, min_overlap=min_overlap)
-
-            is_us = entry.get("category") == "美股" or sym_id.startswith("idx_us")
-            if is_us:
-                # Compatible with US-to-CN 1-trading-day timezone lag (including weekends/1-day holidays)
-                y_lag1 = np.full(n_dates, np.nan, dtype=np.float64)
-                for col_i, d_str in enumerate(all_dates):
-                    dt = datetime.strptime(d_str, "%Y-%m-%d")
-                    for delta in (1, 2, 3, 4):
-                        prev_str = (dt - timedelta(days=delta)).strftime("%Y-%m-%d")
-                        if prev_str in t_rets:
-                            y_lag1[col_i] = t_rets[prev_str]
-                            break
-                corr_lag1 = _vec_pearson_corr(M, M_mask, y_lag1, min_overlap=min_overlap)
-                corr = np.maximum(corr, corr_lag1)
-
-            best_idx = int(np.argmax(corr))
-            best_corr = float(corr[best_idx])
-            if best_corr <= -1.5:
-                continue
-
-            # Prefer in-pool ETF if within tie tolerance
-            if not in_pool_mask[best_idx]:
-                pool_corrs = np.where(in_pool_mask, corr, -2.0)
-                pool_best_idx = int(np.argmax(pool_corrs))
-                if float(pool_corrs[pool_best_idx]) >= best_corr - in_pool_tie_tol:
-                    best_idx = pool_best_idx
-                    best_corr = float(pool_corrs[pool_best_idx])
-
-            chosen = etf_metas[best_idx]
-            best_etf = {
-                "id": chosen["id"],
-                "code": chosen["code"],
-                "name": chosen["name"],
-                "corr": round(best_corr, 3),
-                "in_pool": bool(chosen["in_pool"]),
+    flow_rows: list[dict[str, Any]] = []
+    raw_by_code: dict[str, dict[str, Any]] = {}
+    for item in sector_ranked:
+        code = str(item.get("code") or "")
+        name = str(item.get("name") or "")
+        raw = by_code_raw.get(code) or by_name_raw.get(name) or {}
+        if not raw or raw.get("net_1d") is None:
+            continue
+        net_1d = float(raw["net_1d"])
+        raw_by_code[code] = raw
+        flow_rows.append(
+            {
+                "code": code,
+                "name": name,
+                "net_1d": net_1d,
+                "change_pct": round(float(item.get("change_pct", 0.0)), 2),
             }
-            entry["best_etf"] = best_etf
-            if sym_id in bundle_syms:
-                bundle_syms[sym_id]["best_etf"] = best_etf
-            if sym_file_obj is not None:
-                sym_file_obj["best_etf"] = best_etf
-                _atomic_write_json(sym_file_path, sym_file_obj)
-            matched_counts[b] += 1
+        )
 
-        if bundle_obj is not None:
-            _atomic_write_json(bundle_path, bundle_obj)
+    # inflow_rank: 1..N descending by net_1d; outflow_rank: 1..N ascending by net_1d
+    inflow_sorted = sorted(flow_rows, key=lambda r: (-r["net_1d"], r["code"]))
+    for idx, row in enumerate(inflow_sorted, start=1):
+        row["inflow_rank"] = idx
 
-    _atomic_write_json(latest_report_path, report_payload)
-    logger.info(
-        "Attached best_etf across %d ETFs (%d in-pool + %d extra): %s",
-        n_etf,
-        int(in_pool_mask.sum()),
-        n_etf - int(in_pool_mask.sum()),
-        matched_counts,
-    )
-    return matched_counts
+    outflow_sorted = sorted(flow_rows, key=lambda r: (r["net_1d"], r["code"]))
+    for idx, row in enumerate(outflow_sorted, start=1):
+        row["outflow_rank"] = idx
+
+    latest_by_code: dict[str, dict[str, Any]] = {row["code"]: row for row in inflow_sorted}
+
+    # Load existing history
+    if history_path.exists():
+        try:
+            with history_path.open("r", encoding="utf-8") as f:
+                history_obj = json.load(f)
+            if not isinstance(history_obj, dict) or not isinstance(history_obj.get("days"), list):
+                history_obj = {"days": []}
+        except Exception:  # noqa: BLE001
+            history_obj = {"days": []}
+    else:
+        history_obj = {"days": []}
+
+    days_list: list[dict[str, Any]] = [
+        d for d in history_obj.get("days", []) if isinstance(d, dict) and d.get("date")
+    ]
+
+    if snapshot_date and inflow_sorted:
+        day_entry = {
+            "date": snapshot_date,
+            "items": [
+                {
+                    "code": r["code"],
+                    "name": r["name"],
+                    "net_1d": r["net_1d"],
+                    "inflow_rank": r["inflow_rank"],
+                    "outflow_rank": r["outflow_rank"],
+                    "change_pct": r["change_pct"],
+                }
+                for r in inflow_sorted
+            ],
+        }
+        days_list = [d for d in days_list if d.get("date") != snapshot_date]
+        days_list.append(day_entry)
+        days_list.sort(key=lambda d: str(d["date"]))
+        days_list = days_list[-MAX_THS_FLOW_HISTORY_DAYS:]
+        history_obj = {"updated_at": updated_at, "days": days_list}
+        _atomic_write_json(history_path, history_obj)
+
+    signals = compute_sector_flow_signals(days_list, latest_by_code)
+
+    for item in sector_ranked:
+        code = str(item.get("code") or "")
+        raw = raw_by_code.get(code)
+        latest = latest_by_code.get(code)
+        if raw and latest:
+            item["fund_flow"] = {
+                "net_1d": raw.get("net_1d"),
+                "net_3d": raw.get("net_3d"),
+                "net_5d": raw.get("net_5d"),
+                "net_10d": raw.get("net_10d"),
+                "net_20d": raw.get("net_20d"),
+                "inflow_1d": raw.get("inflow_1d"),
+                "outflow_1d": raw.get("outflow_1d"),
+                "inflow_rank": latest["inflow_rank"],
+                "outflow_rank": latest["outflow_rank"],
+                "lead_stock": raw.get("lead_stock"),
+                "lead_pct": raw.get("lead_pct"),
+                "updated_at": updated_at,
+            }
+        else:
+            item["fund_flow"] = None
+
+        sig = signals.get(code, {})
+        item["flow_signal"] = sig.get("flow_signal")
+        item["flow_signal_reason"] = sig.get("flow_signal_reason")
+
+    return updated_at, len(days_list)
 
 
 def _analyze_items_batch(
@@ -1054,6 +1081,7 @@ def run_pipeline(
     boards_report: dict[str, list[dict[str, Any]]] = {}
     bundles_by_board: dict[str, dict[str, dict[str, Any]]] = {}
     all_trading_dates: list[str] = []
+    ranked_by_board: dict[str, list[dict[str, Any]]] = {}
 
     for b in selected_boards:
         metas = board_items_meta[b]
@@ -1074,7 +1102,20 @@ def run_pipeline(
 
         ranked = review_top_symbols(ranked, settings)
         all_trading_dates.extend(str(r["latest_date"]) for r in ranked if r.get("latest_date"))
+        ranked_by_board[b] = ranked
 
+    fund_flow_updated_at: str | None = None
+    fund_flow_history_days = 0
+    if "sector" in ranked_by_board:
+        flow_payload = _load_or_fetch_ths_fund_flow(cache_dir=cache_dir, skip_fetch=skip_fetch)
+        fund_flow_updated_at, fund_flow_history_days = _attach_sector_fund_flow_and_signals(
+            ranked_by_board["sector"],
+            flow_payload,
+            history_path=DEFAULT_THS_FLOW_HISTORY_PATH,
+        )
+
+    for b in selected_boards:
+        ranked = ranked_by_board[b]
         board_entries: list[dict[str, Any]] = []
         bundle_items: dict[str, dict[str, Any]] = {}
         for item in ranked:
@@ -1107,11 +1148,14 @@ def run_pipeline(
         }
         _atomic_write_json(latest_report_path.parent / f"bundle_{b}.json", bundle_payload)
 
-    # Remove stale symbol JSONs if running full multi-board universe
+    # Remove stale symbol JSONs and legacy Eastmoney/Tencent sector files if running full multi-board universe
     if not symbols and universe_path is None and boards is None:
         for old_file in symbols_dir.glob("*.json"):
             if old_file.stem not in active_ids:
                 old_file.unlink(missing_ok=True)
+        for pattern in ("sec_sh*.json", "sec_sz*.json"):
+            for old_hist in history_1d_dir.glob(pattern):
+                old_hist.unlink(missing_ok=True)
 
     etf_items = boards_report.get("etf", [])
     board_counts = {b: len(boards_report[b]) for b in selected_boards}
@@ -1126,6 +1170,8 @@ def run_pipeline(
         "fetch_stats": fetch_stats,
         "ai_review_enabled": bool(settings.get("ai_review", {}).get("enabled", False)),
         "weights": settings.get("analysis", {}).get("weights", {"1w": 3, "1d": 2, "1h": 1}),
+        "fund_flow_updated_at": fund_flow_updated_at,
+        "fund_flow_history_days": fund_flow_history_days,
         "items": etf_items,
         "boards": boards_report,
     }
