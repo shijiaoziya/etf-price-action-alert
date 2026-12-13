@@ -194,6 +194,9 @@
         const maxBarW = width * 0.14;
         let pocBarDraw = null;
 
+        if (data.catalogDimAll) {
+          ctx.globalAlpha = 0.12;
+        }
         for (const b of data.bins) {
           const y1 = Math.min(b.yLow, b.yHigh) * vRatio;
           const y2 = Math.max(b.yLow, b.yHigh) * vRatio;
@@ -214,6 +217,7 @@
         if (pocBarDraw) {
           const { x, y1, barW, barH, level, isFocused } = pocBarDraw;
           ctx.save();
+          ctx.globalAlpha = data.catalogDimAll ? (isFocused ? 1.0 : 0.12) : 1.0;
           ctx.fillStyle = isFocused ? 'rgba(251, 191, 36, 1.0)' : 'rgba(245, 158, 11, 0.95)';
           ctx.fillRect(x, y1, barW, barH);
           if (isFocused) {
@@ -268,6 +272,7 @@
         showVp: true,
         farMode: 'dim',
         focusedIds: null,
+        catalogDimAll: false,
       };
       this._renderData = null;
     }
@@ -361,7 +366,13 @@
       }
 
       const focusedIds = this._opts.focusedIds;
-      const pocFocused = Boolean(focusedIds && this._pocLevel && focusedIds.has(this._pocLevel.id));
+      const catalogDimAll = Boolean(this._opts.catalogDimAll);
+      const pocFocused = Boolean(
+        focusedIds && (
+          (this._pocLevel && focusedIds.has(this._pocLevel.id)) ||
+          Array.from(focusedIds).some((id) => String(id).includes('vp_poc'))
+        )
+      );
 
       const bins = [];
       for (const b of this._binsRaw) {
@@ -381,6 +392,7 @@
         bins,
         pocLevel: this._pocLevel,
         pocFocused,
+        catalogDimAll,
       };
     }
 

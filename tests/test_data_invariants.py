@@ -559,4 +559,77 @@ def test_sector_and_index_best_etf_attached() -> None:
             )
 
 
+def test_exported_182_symbols_scoring_invariants() -> None:
+    """Validate 6-tier scoring schema, descending order, and anti-spam caps across all 182 web/data/symbols/*.json."""
+    symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
+    sym_files = sorted(symbols_dir.glob("*.json"))
+    assert len(sym_files) == 182, f"Expected 182 exported symbol JSONs, got {len(sym_files)}"
+
+    expected_score_keys = {"1M", "1w", "1d", "1h", "total"}
+    for fpath in sym_files:
+        with fpath.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        scores = data.get("scores")
+        assert isinstance(scores, dict) and set(scores.keys()) == expected_score_keys, (
+            f"{fpath.name}: invalid scores keys {scores!r}"
+        )
+        for k, v in scores.items():
+            assert isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) and v >= 0.0, (
+                f"{fpath.name}: invalid scores[{k!r}]={v!r}"
+            )
+
+        expected_total = round(float(scores["1w"]) + float(scores["1d"]), 2)
+        assert float(scores["total"]) == pytest.approx(expected_total, abs=1e-6), (
+            f"{fpath.name}: scores.total={scores['total']} != {expected_total}"
+        )
+        assert float(data.get("total_score", -1.0)) == pytest.approx(expected_total, abs=1e-6), (
+            f"{fpath.name}: total_score={data.get('total_score')} != {expected_total}"
+        )
+
+        trig = data.get("triggered_structures")
+        assert isinstance(trig, list), f"{fpath.name}: triggered_structures must be list"
+        assert all(float(a["score"]) >= float(b["score"]) for a, b in zip(trig, trig[1:])), (
+            f"{fpath.name}: triggered_structures not sorted descending by score"
+        )
+
+        climax_anchors = 0
+        vp_poc_tfs: list[str] = []
+        fib_by_tf: dict[str, int] = {}
+        ma_by_tf: dict[str, list[float]] = {}
+
+        for idx, item in enumerate(trig):
+            for req_key in ("id", "timeframe", "label", "reason"):
+                val = item.get(req_key)
+                assert isinstance(val, str) and val.strip(), (
+                    f"{fpath.name}: triggered_structures[{idx}] empty/missing {req_key}"
+                )
+            sc = item.get("score")
+            assert isinstance(sc, (int, float)) and not isinstance(sc, bool) and math.isfinite(sc) and sc > 0.0, (
+                f"{fpath.name}: triggered_structures[{idx}] invalid score={sc!r}"
+            )
+
+            tf = item["timeframe"]
+            itype = str(item.get("type", ""))
+            if itype == "climax_anchor":
+                climax_anchors += 1
+            elif itype == "vp_poc":
+                vp_poc_tfs.append(tf)
+            elif itype.startswith("fib_"):
+                fib_by_tf[tf] = fib_by_tf.get(tf, 0) + 1
+            elif itype.startswith("ma_"):
+                ma_by_tf.setdefault(tf, []).append(float(sc))
+
+        assert climax_anchors <= 2, f"{fpath.name}: climax_anchor count={climax_anchors} > 2"
+        assert all(tf == "1w" for tf in vp_poc_tfs) and len(vp_poc_tfs) <= 1, (
+            f"{fpath.name}: invalid vp_poc timeframes {vp_poc_tfs}"
+        )
+        for tf, cnt in fib_by_tf.items():
+            assert cnt <= 1, f"{fpath.name} [{tf}]: fib_* count={cnt} > 1"
+        for tf, ma_scores in ma_by_tf.items():
+            assert len(ma_scores) <= 2, f"{fpath.name} [{tf}]: ma_* count={len(ma_scores)} > 2"
+            assert sum(ma_scores) <= 2.0 + 1e-9, f"{fpath.name} [{tf}]: ma_* sum={sum(ma_scores)} > 2.0"
+
+
+
 

@@ -383,9 +383,12 @@
       return 0.75;
     },
 
-    computeAlpha(itemId, isNear, focusedSet) {
+    computeAlpha(itemId, isNear, focusedSet, catalogDimAll) {
       if (focusedSet && focusedSet.has(itemId)) {
         return 1.0;
+      }
+      if (catalogDimAll) {
+        return 0.08;
       }
       return isNear ? 1.0 : 0.20;
     },
@@ -462,7 +465,7 @@
                   : 'rgba(167, 139, 250, 0.72)';
           }
 
-          const fillAlpha = item.isFocused ? 0.14 : item.isNear ? 0.06 : 0.02;
+          const fillAlpha = item.isFocused ? 0.16 : item.catalogDimAll ? 0.01 : (item.isNear ? 0.06 : 0.02);
           ctx.fillStyle = `rgba(${fillRgb}, ${fillAlpha})`;
           ctx.fillRect(x1, yTop, boxW, boxH);
 
@@ -519,6 +522,7 @@
         showGaps: true,
         farMode: 'dim',
         focusedIds: null,
+        catalogDimAll: false,
       };
       this._renderData = { items: [] };
     }
@@ -557,11 +561,13 @@
       const reg = global.PALabelRegistry;
       const items = [];
       const hideFar = this._opts.farMode === 'hide';
+      const catalogDimAll = Boolean(this._opts.catalogDimAll);
 
       for (const z of this._zones) {
         if (z.type === 'consolidation_zone' && !this._opts.showZones) continue;
         if (z.type === 'gap' && !this._opts.showGaps) continue;
-        if (hideFar && !z.is_near_latest) continue;
+        const isFocused = Boolean(this._opts.focusedIds && this._opts.focusedIds.has(z.id));
+        if (hideFar && !z.is_near_latest && !isFocused) continue;
 
         const yLow = this._series.priceToCoordinate(z.price_low);
         const yHigh = this._series.priceToCoordinate(z.price_high);
@@ -575,8 +581,9 @@
 
         const tf = z.timeframe || '1d';
         const lineWidth = reg.tfLineWidth(tf);
-        const isFocused = Boolean(this._opts.focusedIds && this._opts.focusedIds.has(z.id));
-        const alpha = isFocused ? 1.0 : (z.is_near_latest ? 1.0 : 0.15);
+        const alpha = catalogDimAll
+          ? (isFocused ? 1.0 : 0.07)
+          : (isFocused ? 1.0 : (z.is_near_latest ? 1.0 : 0.15));
 
         items.push({
           level: z,
@@ -585,6 +592,7 @@
           direction: z.direction || 'up',
           isNear: Boolean(z.is_near_latest),
           isFocused,
+          catalogDimAll,
           alpha,
           lineWidth,
           yLow,

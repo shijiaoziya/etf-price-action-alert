@@ -152,6 +152,22 @@
           ctx.restore();
         }
 
+        // Horizontal price reference highlight line(s) for focused climax_anchor / climax_latest
+        for (const refY of data.anchorRefLines || []) {
+          const yPx = refY * vRatio;
+          ctx.save();
+          ctx.globalAlpha = 0.95;
+          ctx.strokeStyle = '#fde047';
+          ctx.lineWidth = 1.6 * vRatio;
+          ctx.setLineDash([6 * hRatio, 4 * hRatio]);
+          ctx.beginPath();
+          ctx.moveTo(0, yPx);
+          ctx.lineTo(width, yPx);
+          ctx.stroke();
+          ctx.setLineDash([]);
+          ctx.restore();
+        }
+
         ctx.restore();
         if (hitReg) hitReg.setEntries('climax', hitEntries);
       });
@@ -189,6 +205,8 @@
         showCandlePatterns: true,
         farMode: 'dim',
         focusedIds: null,
+        catalogDimAll: false,
+        focusedCatalogItem: null,
       };
       this._renderData = null;
     }
@@ -230,6 +248,15 @@
 
       const timeScale = this._chart.timeScale();
       const focusedIds = this._opts.focusedIds;
+      const catalogDimAll = Boolean(this._opts.catalogDimAll);
+      const focusedCat = this._opts.focusedCatalogItem || null;
+      const reg = global.PALabelRegistry;
+
+      const isClimaxAnchorFocus = Boolean(
+        (focusedCat && (focusedCat.type === 'climax_anchor' || focusedCat.type === 'climax_latest')) ||
+        (focusedIds && Array.from(focusedIds).some((id) => String(id).includes('climax_anchor') || String(id).includes('climax_latest')))
+      );
+      const anchorRefLines = [];
 
       let barWidth = 6;
       if (this._allBars.length >= 2) {
@@ -252,9 +279,18 @@
           const yClose = this._series.priceToCoordinate(cb.close);
           if (yOpen === null || yHigh === null || yLow === null || yClose === null) continue;
           climaxTimeSet.add(String(cb.time));
-          const levelId = `climax_bar_${cb.time}`;
-          const isFocused = Boolean(focusedIds && focusedIds.has(levelId));
-          const alpha = focusedIds && focusedIds.size > 0 ? (isFocused ? 1.0 : 0.25) : 1.0;
+          const levelId = `1d_climax_${cb.time}`;
+          const isAnchorMatch = isClimaxAnchorFocus && (
+            (focusedIds && focusedIds.has(levelId)) ||
+            (focusedCat && Number.isFinite(Number(focusedCat.price_ref)) && Math.abs(Number(cb.close) - Number(focusedCat.price_ref)) < 1e-6) ||
+            Boolean(cb.is_anchor && focusedCat && focusedCat.type === 'climax_anchor') ||
+            Boolean(cb.is_latest && focusedCat && focusedCat.type === 'climax_latest')
+          );
+          const isFocused = Boolean((focusedIds && focusedIds.has(levelId)) || isAnchorMatch);
+          const alpha = isFocused ? 1.0 : catalogDimAll ? 0.10 : (focusedIds && focusedIds.size > 0 ? 0.25 : 1.0);
+          if (isClimaxAnchorFocus && isFocused) {
+            anchorRefLines.push(yClose);
+          }
           barsOut.push({
             x,
             yOpen,
@@ -275,18 +311,35 @@
         }
       }
 
+      if (isClimaxAnchorFocus && anchorRefLines.length === 0) {
+        let refPrice = focusedCat && Number.isFinite(Number(focusedCat.price_ref)) ? Number(focusedCat.price_ref) : null;
+        if (refPrice === null && focusedIds) {
+          for (const lv of this._climaxLevels) {
+            if (lv && focusedIds.has(lv.id) && Number.isFinite(Number(lv.price_ref))) {
+              refPrice = Number(lv.price_ref);
+              break;
+            }
+          }
+        }
+        if (refPrice !== null) {
+          const yRef = this._series.priceToCoordinate(refPrice);
+          if (yRef !== null) anchorRefLines.push(yRef);
+        }
+      }
+
       const patternsOut = [];
       if (showPatterns) {
         for (const cp of this._candlePatterns) {
-          const x = timeScale.timeToCoordinate(cp.time);
+          const x = reg ? reg.resolveTimeToX(timeScale, cp.time, this._allBars) : timeScale.timeToCoordinate(cp.time);
           if (x === null) continue;
           const yHigh = this._series.priceToCoordinate(cp.high);
           const yLow = this._series.priceToCoordinate(cp.low);
           if (yHigh === null || yLow === null) continue;
           const direction = cp.direction === 'bull' || cp.direction === 'bear' ? cp.direction : 'neutral';
-          const levelId = `candle_pattern_${cp.time}_${cp.pattern || direction}`;
+          const cpTf = cp.timeframe || this._currentTf;
+          const levelId = `${cpTf}_cp_${cp.time}_${cp.pattern || direction}`;
           const isFocused = Boolean(focusedIds && focusedIds.has(levelId));
-          const alpha = focusedIds && focusedIds.size > 0 ? (isFocused ? 1.0 : 0.25) : 1.0;
+          const alpha = isFocused ? 1.0 : catalogDimAll ? 0.10 : (focusedIds && focusedIds.size > 0 ? 0.25 : 1.0);
           patternsOut.push({
             x,
             yHigh,
@@ -297,7 +350,7 @@
             alpha,
             level: {
               id: levelId,
-              timeframe: this._currentTf,
+              timeframe: cpTf,
               type: 'candle_pattern',
               kind: 'candle_pattern',
               pattern: cp.pattern || '',
@@ -318,6 +371,7 @@
         barWidth,
         bars: barsOut,
         patterns: patternsOut,
+        anchorRefLines,
       };
     }
 

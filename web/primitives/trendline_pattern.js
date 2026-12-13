@@ -620,6 +620,7 @@
         farMode: 'dim',
         focusedIds: null,
         selectedLeg: null,
+        catalogDimAll: false,
       };
       this._renderData = null;
     }
@@ -668,6 +669,7 @@
       const reg = global.PALabelRegistry;
       const hideFar = this._opts.farMode === 'hide';
       const focusedIds = this._opts.focusedIds;
+      const catalogDimAll = Boolean(this._opts.catalogDimAll);
 
       const calcStartX = this._calcWindowStart
         ? reg.resolveTimeToX(timeScale, this._calcWindowStart, this._bars, chartWidth)
@@ -757,7 +759,7 @@
               pts,
               segments,
               lineWidth: isMonthly ? 1.55 : isWeekly ? 1.25 : isDaily ? 0.85 : 0.70,
-              alpha: isMonthly ? 0.30 : isWeekly ? 0.28 : isDaily ? 0.22 : 0.18,
+              alpha: catalogDimAll ? 0.06 : (isMonthly ? 0.30 : isWeekly ? 0.28 : isDaily ? 0.22 : 0.18),
               strokeColor: isMonthly ? '#e2e8f0' : isWeekly ? '#cbd5e1' : isDaily ? '#94a3b8' : '#64748b',
               dotRadius: isMonthly ? 2.3 : isWeekly ? 2.0 : isDaily ? 1.5 : 1.2,
             });
@@ -853,11 +855,11 @@
         const tf = lv.timeframe || '1d';
         const baseWidth = reg.tfLineWidth(tf);
         const isFocused = Boolean(focusedIds && focusedIds.has(lv.id));
-        const alpha = reg.computeAlpha(lv.id, Boolean(lv.is_near_latest), focusedIds);
+        const alpha = reg.computeAlpha(lv.id, Boolean(lv.is_near_latest), focusedIds, catalogDimAll);
 
-        // MA5/10/20/60/100/250: ONLY draw near-price MAs when showMaLevel is enabled
+        // MA5/10/20/60/100/250: ONLY draw near-price MAs when showMaLevel is enabled (or focused)
         if (lv.category === 'ma_level') {
-          if (!this._opts.showMaLevel || !lv.is_near_latest) continue;
+          if (!this._opts.showMaLevel || (!lv.is_near_latest && !isFocused)) continue;
           const period = extractMaPeriod(lv);
           const maColor = MA_COLORS[period] || '#facc15';
           if (tf === this._currentTf && period && this._bars.length >= period) {
@@ -878,7 +880,7 @@
                 color: maColor,
                 lineWidth: baseWidth,
                 isFocused,
-                alpha: 1.0,
+                alpha: catalogDimAll ? (isFocused ? 1.0 : 0.08) : 1.0,
               });
             }
           } else {
@@ -891,7 +893,7 @@
                 color: maColor,
                 lineWidth: isFocused ? baseWidth : 1.0,
                 isFocused,
-                alpha: isFocused ? 1.0 : 0.20,
+                alpha: catalogDimAll ? (isFocused ? 1.0 : 0.08) : (isFocused ? 1.0 : 0.20),
               });
             }
           }
@@ -904,7 +906,7 @@
           lv.type === 'pattern_origin' ||
           lv.type === 'pattern_upper' ||
           lv.type === 'pattern_lower';
-        if (hideFar && !lv.is_near_latest && !alwaysKeepPattern) continue;
+        if (hideFar && !lv.is_near_latest && !alwaysKeepPattern && !isFocused) continue;
 
         if (lv.type === 'horizontal_sr' && this._opts.showHsr) {
           const y = this._series.priceToCoordinate(lv.price_ref);
@@ -1047,7 +1049,7 @@
           const patKey = extractPatternKey(lv.id, lv.pattern_id);
           const isPatFocused = isFocused || Boolean(patKey && focusedPatternIds.has(patKey));
           const isNear = Boolean(lv.is_near_latest);
-          const patAlpha = isPatFocused ? 1.0 : (isNear ? 0.92 : (isMM ? 0.30 : 0.44));
+          const patAlpha = isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.92 : (isMM ? 0.30 : 0.44));
 
           let xStart = 0;
           const startTarget =
@@ -1095,7 +1097,7 @@
             y,
             xStart,
             isFocused: isPatFocused,
-            alpha: isPatFocused ? 1.0 : (isNear ? 0.85 : 0.42),
+            alpha: isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.85 : 0.42),
             strokeColor: isPatFocused || isNear ? '#fde047' : '#94a3b8',
             lineWidth: Math.min(0.95, baseWidth),
             focusedLineWidth: Math.min(1.6, baseWidth + 0.65),
@@ -1137,7 +1139,7 @@
               level: lv,
               y: pts[0].y,
               isFocused: isPatFocused,
-              alpha: isPatFocused ? 1.0 : (isNear ? 0.92 : 0.44),
+              alpha: isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.92 : 0.44),
               pts,
               touchPts,
               touchDotR: 2.6,
@@ -1178,7 +1180,7 @@
           const tf = pat.timeframe || '1d';
           const isPatFocused = Boolean(pat.id && focusedPatternIds.has(pat.id));
           const isAnyPatLineNear = Boolean(pat.is_near_latest || (pat.id && nearPatternIds.has(pat.id)));
-          const patAlpha = isPatFocused ? 1.0 : (isAnyPatLineNear ? 0.85 : 0.38);
+          const patAlpha = isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isAnyPatLineNear ? 0.85 : 0.38);
 
           if (
             pat.geometry_kind === 'triangle' ||
@@ -1300,7 +1302,7 @@
           if (x1 !== null && x2 !== null && y1 !== null && y2 !== null) {
             fibLegsOut.push({
               tf: fl.timeframe || '1d',
-              alpha: focusedIds && focusedIds.size > 0 ? 0.18 : 0.45,
+              alpha: catalogDimAll ? 0.08 : (focusedIds && focusedIds.size > 0 ? 0.18 : 0.45),
               x1,
               y1,
               x2,

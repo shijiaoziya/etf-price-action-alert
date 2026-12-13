@@ -237,13 +237,15 @@ def detect_consolidation_zones(
         p_low = round(float(z["price_low"]), 4)
         p_high = round(float(z["price_high"]), 4)
         p_mid = round(0.5 * (p_low + p_high), 4)
+        bars_count = int(z["end_idx"] - z["start_idx"] + 1)
         zones.append(
             {
                 "id": f"{timeframe}_zone_{idx}",
                 "timeframe": timeframe,
                 "type": "consolidation_zone",
                 "kind": "band",
-                "label": f"中枢区间({z['end_idx'] - z['start_idx'] + 1}bar)",
+                "label": f"中枢区间({bars_count}bar)",
+                "bars_count": bars_count,
                 "price_ref": p_mid,
                 "price_low": p_low,
                 "price_high": p_high,
@@ -389,6 +391,7 @@ def detect_climax_days(
         ratio = vols[i] / ma20[i]
         if ratio >= mult:
             c_price = round(float(closes[i]), 4)
+            vol_ratio = round(float(ratio), 2)
             bar_info = {
                 "time": times[i],
                 "ts": ts_arr[i],
@@ -397,7 +400,10 @@ def detect_climax_days(
                 "low": round(float(lows[i]), 4),
                 "close": c_price,
                 "volume": round(float(vols[i]), 2),
-                "volume_ratio": round(float(ratio), 2),
+                "volume_ratio": vol_ratio,
+                "vol_ratio": float(vol_ratio),
+                "bars_ago": int(n - 1 - i),
+                "is_latest_bar": bool(i == n - 1),
             }
             climax_bars.append(bar_info)
             levels.append(

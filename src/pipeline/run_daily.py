@@ -935,7 +935,7 @@ def merge_extra_etfs_pipeline(settings_path: Path | str | None = None) -> dict[s
     items.sort(
         key=lambda x: (
             -float(x.get("total_score", 0.0)),
-            float(x.get("min_distance_pct", 9999.0)),
+            float(x["min_distance_pct"]) if x.get("min_distance_pct") is not None else 9999.0,
             str(x.get("id") or x.get("symbol") or ""),
         )
     )

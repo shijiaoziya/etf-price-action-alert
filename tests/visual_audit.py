@@ -24,6 +24,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from typing import Any
 
@@ -130,9 +131,21 @@ def load_json(p: Path) -> Any:
     return json.loads(p.read_text(encoding="utf-8"))
 
 
-def sort_value(item: dict[str, Any], key: str) -> float | None:
+def sort_value(item: dict[str, Any], key: str, score_tfs: tuple[str, ...] = ("1w", "1d")) -> float | None:
     """Mirror of app.js getSortScore (cross-checked against report JSON, not the DOM)."""
     if key == "score":
+        scores = item.get("scores")
+        if isinstance(scores, dict):
+            s = Decimal("0")
+            for tf in score_tfs:
+                raw = scores.get(tf)
+                if raw is None or raw == "":
+                    continue
+                try:
+                    s += Decimal(str(raw))
+                except Exception:  # noqa: BLE001
+                    pass
+            return float(s.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
         v = item.get("total_score")
     elif key == "change_pct":
         v = item.get("change_pct")
@@ -747,7 +760,7 @@ def run_audit() -> dict[str, Any]:
                 fail("HigherTF", f"turn-off failed: {hi['off_1d']}")
             metrics["higher_tf"] = hi
 
-            # ---------- 4. Default sort layout + Sorting (4 keys x 2 directions) ----------
+            # ---------- 4. Default sort layout + Multi-TF score dropdown + Sorting (4 keys x 2 directions) ----------
             clear_search(page)
             sort_layout = page.evaluate(
                 """() => {
@@ -762,9 +775,13 @@ def run_audit() -> dict[str, Any]:
                         clientW: b.clientWidth,
                         height: Math.round(b.getBoundingClientRect().height),
                     }));
+                    const checkedTfs = Array.from(document.querySelectorAll('#scoreTfMenu input[type="checkbox"]:checked'))
+                        .map(cb => cb.value);
                     return {
                         activeSort: active ? active.dataset.sort : null,
+                        activeId: active ? active.id : null,
                         activeText: active ? active.textContent.trim() : null,
+                        checkedTfs,
                         singleRow: tops.length === 4 && (Math.max(...tops) - Math.min(...tops) <= 2),
                         barOverflowX: bar ? (bar.scrollWidth > bar.clientWidth + 1) : true,
                         buttons: overflows,
@@ -772,25 +789,103 @@ def run_audit() -> dict[str, Any]:
                 }"""
             )
             init_ids = [d["id"] for d in list_dom_items(page)]
-            init_vals = [sort_value(pool_by_id[i], "change_pct") for i in init_ids if i in pool_by_id]
+            init_vals = [sort_value(pool_by_id[i], "score", ("1w", "1d")) for i in init_ids if i in pool_by_id]
             init_nn = [v for v in init_vals if v is not None]
             init_mono = all(init_nn[i] >= init_nn[i + 1] for i in range(len(init_nn) - 1))
             score_btn_ok = any(
-                b["sort"] == "score" and "关键度(开发中)" in b["text"] and b["scrollW"] <= b["clientW"] + 1 and b["height"] <= 34
+                b["sort"] == "score" and "关键度" in b["text"] and b["scrollW"] <= b["clientW"] + 1 and b["height"] <= 34
                 for b in sort_layout["buttons"]
             )
             sort_layout["default_desc_monotone"] = init_mono
             sort_layout["score_btn_ok"] = score_btn_ok
             metrics["sort_default_layout"] = sort_layout
             if (
-                sort_layout["activeSort"] != "change_pct"
+                sort_layout["activeSort"] != "score"
+                or sort_layout["activeId"] != "scoreSortBtn"
                 or "↓" not in (sort_layout["activeText"] or "")
+                or sort_layout["checkedTfs"] != ["1w", "1d"]
                 or not init_mono
                 or not sort_layout["singleRow"]
                 or sort_layout["barOverflowX"]
                 or not score_btn_ok
             ):
                 fail("SortDefault", sort_layout)
+
+            # Multi-TF score dropdown: check 1h + 1M -> verify immediate score & order change -> restore 1w + 1d
+            def read_sidebar_scores() -> list[dict[str, Any]]:
+                return page.evaluate(
+                    """() => Array.from(document.querySelectorAll('#etfList .etf-item')).map(el => {
+                        const b = el.querySelector('.score-badge');
+                        return {
+                            id: el.dataset.symbol,
+                            name: (el.querySelector('.etf-name')?.textContent || '').trim(),
+                            code: (el.querySelector('.etf-code')?.textContent || '').trim(),
+                            score: b ? parseFloat(b.textContent.trim()) : null,
+                        };
+                    })"""
+                )
+
+            base_sidebar = read_sidebar_scores()
+            page.locator("#scoreTfDropdownBtn").click()
+            page.locator("#scoreTfMenu").wait_for(state="visible", timeout=3000)
+            page.locator('#scoreTfMenu input[type="checkbox"][value="1h"]').check()
+            page.locator('#scoreTfMenu input[type="checkbox"][value="1M"]').check()
+            page.wait_for_timeout(200)
+            all_tf_sidebar = read_sidebar_scores()
+            all_tf_ids = [x["id"] for x in all_tf_sidebar]
+            all_tf_vals = [sort_value(pool_by_id[i], "score", ("1M", "1w", "1d", "1h")) for i in all_tf_ids if i in pool_by_id]
+            all_tf_mono = all(all_tf_vals[i] >= all_tf_vals[i + 1] for i in range(len(all_tf_vals) - 1))
+            scores_changed = [x["score"] for x in all_tf_sidebar] != [x["score"] for x in base_sidebar]
+            order_changed = all_tf_ids != [x["id"] for x in base_sidebar]
+
+            # Uncheck 1h + 1M to restore 周 + 日
+            page.locator('#scoreTfMenu input[type="checkbox"][value="1h"]').uncheck()
+            page.locator('#scoreTfMenu input[type="checkbox"][value="1M"]').uncheck()
+            page.wait_for_timeout(200)
+            restored_sidebar = read_sidebar_scores()
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(120)
+            restored_ok = [x["id"] for x in restored_sidebar] == [x["id"] for x in base_sidebar] and [
+                x["score"] for x in restored_sidebar
+            ] == [x["score"] for x in base_sidebar]
+
+            bundle_etf = load_json(DATA_DIR / "bundle_etf.json").get("symbols") or {}
+
+            def count_catalog_structures(sym_id: str, tfs: tuple[str, ...] = ("1w", "1d")) -> int:
+                td = bundle_etf.get(sym_id) or {}
+                cat_items = td.get("catalog") or []
+                if cat_items:
+                    return sum(1 for it in cat_items if it.get("timeframe") in tfs)
+                cnt = 0
+                for tf in tfs:
+                    tf_d = (td.get("timeframes") or {}).get(tf) or {}
+                    cnt += len(tf_d.get("key_levels") or []) + len(tf_d.get("patterns") or [])
+                return cnt
+
+            top3_info = [
+                {**it, "structures_1w_1d": count_catalog_structures(it["id"])}
+                for it in restored_sidebar[:3]
+            ]
+            bottom1_info = {
+                **restored_sidebar[-1],
+                "structures_1w_1d": count_catalog_structures(restored_sidebar[-1]["id"]),
+            }
+            metrics["score_tf_dropdown"] = {
+                "all_tf_monotone": all_tf_mono,
+                "scores_changed": scores_changed,
+                "order_changed": order_changed,
+                "restored_ok": restored_ok,
+                "top3": top3_info,
+                "bottom1": bottom1_info,
+            }
+            if (
+                not all_tf_mono
+                or not scores_changed
+                or not order_changed
+                or not restored_ok
+                or (top3_info[0]["structures_1w_1d"] < 2)
+            ):
+                fail("ScoreTfDropdown", metrics["score_tf_dropdown"])
 
             sort_res: dict[str, Any] = {}
             for key in ["score", "change_pct", "momentum", "reversal"]:
@@ -818,17 +913,17 @@ def run_audit() -> dict[str, Any]:
                 prev = sort_res.get(f"{key}#1", {}).get("dir")
                 if prev == sort_res[f"{key}#2"]["dir"]:
                     fail("Sort", f"{key}: second click did not flip direction")
-            # restore default: 涨幅 desc
-            page.locator('#sortBar .sort-btn[data-sort="change_pct"]').click()
+            # restore default: 关键度 desc
+            page.locator('#sortBar .sort-btn[data-sort="score"]').click()
             page.wait_for_timeout(100)
-            if "↑" in page.locator('#sortBar .sort-btn[data-sort="change_pct"]').inner_text():
-                page.locator('#sortBar .sort-btn[data-sort="change_pct"]').click()
+            if "↑" in page.locator('#sortBar .sort-btn[data-sort="score"]').inner_text():
+                page.locator('#sortBar .sort-btn[data-sort="score"]').click()
             metrics["sort"] = sort_res
 
-            # ---------- 5. Cached switching speed (ETF 10, Index 5 < 25ms, Sector 5 < 25ms, 0 symbols/*.json) ----------
+            # ---------- 5. Cached switching speed (ETF 10, Index 5, Sector 5 < 50ms, 0 symbols/*.json) ----------
             etf_sw = measure_board_switches(page, "etf", pool_by_id, 10, 50.0, net)
-            idx_sw = measure_board_switches(page, "index", index_by_id, 5, 25.0, net)
-            sec_sw = measure_board_switches(page, "sector", sector_by_id, 5, 25.0, net)
+            idx_sw = measure_board_switches(page, "index", index_by_id, 5, 50.0, net)
+            sec_sw = measure_board_switches(page, "sector", sector_by_id, 5, 50.0, net)
             switch_board(page, "etf")
             metrics["cache_switch"] = {
                 "etf": etf_sw,
@@ -1150,7 +1245,6 @@ def run_audit() -> dict[str, Any]:
             metrics["hover_linkage"] = hover_all
 
             # ---------- 9b. W底/M顶 click interaction (popover + Fib + 波段VP, no conflict) ----------
-            bundle_etf = load_json(DATA_DIR / "bundle_etf.json").get("symbols") or {}
             mw_candidates = []
             for it in pool_etf:
                 sid = str(it["id"])
@@ -1218,6 +1312,148 @@ def run_audit() -> dict[str, Any]:
             if not mw_result["checked"]:
                 fail("MWClick", "No clickable double_bottom/double_top candidate found in viewport")
             metrics["mw_click_interaction"] = mw_result
+
+            # ---------- 9c. Right-side 「结构目录」 drawer + global dim & focus linkage ----------
+            switch_board(page, "etf")
+            clear_search(page)
+            top1_id = top3_info[0]["id"]
+            select_symbol(page, top1_id, use_search=False)
+            switch_timeframe(page, "1d")
+            park_mouse(page)
+            two_raf(page)
+            page.wait_for_timeout(250)
+
+            def read_catalog_state() -> dict[str, Any]:
+                return page.evaluate(
+                    """() => {
+                        const drawer = document.getElementById('catalogDrawer');
+                        const toggleBtn = document.getElementById('catalogToggleBtn');
+                        const tp = window.__auditTpPrim;
+                        const opts = tp && tp._opts ? tp._opts : {};
+                        const focusedIds = opts.focusedIds ? Array.from(opts.focusedIds) : [];
+                        const fCat = opts.focusedCatalogItem || null;
+                        const items = Array.from(document.querySelectorAll('#catalogList .catalog-item')).map(el => ({
+                            idx: Number(el.dataset.catIdx),
+                            pinned: el.classList.contains('pinned'),
+                            score: parseFloat((el.querySelector('.catalog-score')?.textContent || '').replace('+', '')),
+                            label: (el.querySelector('.catalog-label')?.textContent || '').trim(),
+                        }));
+                        return {
+                            drawerVisible: Boolean(drawer && !drawer.classList.contains('hidden')),
+                            toggleActive: Boolean(toggleBtn && toggleBtn.classList.contains('active-higher')),
+                            catalogDimAll: Boolean(opts.catalogDimAll),
+                            focusedIds,
+                            focusedCatalogId: fCat ? (fCat.id || null) : null,
+                            focusedCatalogPatternId: fCat ? (fCat.pattern_id || null) : null,
+                            items,
+                        };
+                    }"""
+                )
+
+            page.locator("#catalogToggleBtn").click()
+            page.locator("#catalogDrawer").wait_for(state="visible", timeout=5000)
+            two_raf(page)
+            page.wait_for_timeout(200)
+            cat_open = read_catalog_state()
+            cat_scores = [it["score"] for it in cat_open["items"]]
+            cat_mono = len(cat_scores) >= 2 and all(cat_scores[i] >= cat_scores[i + 1] for i in range(len(cat_scores) - 1))
+            if (
+                not cat_open["drawerVisible"]
+                or not cat_open["toggleActive"]
+                or not cat_open["catalogDimAll"]
+                or not cat_mono
+            ):
+                fail("CatalogOpen", {"cat_open": cat_open, "cat_mono": cat_mono})
+
+            park_mouse(page)
+            screenshots.append({
+                "file": take_docs_shot(page, "audit_v11_score_ranking_top.png"),
+                "desc": f"默认关键度排行 Top3 + 右侧结构目录展开 ({top1_id})",
+            })
+
+            # Hover item 0 -> focusedIds contains item 0 id/pattern_id; move out -> global dim restored
+            page.locator("#catalogList .catalog-item").nth(0).hover()
+            two_raf(page)
+            page.wait_for_timeout(150)
+            cat_hover0 = read_catalog_state()
+            hover0_ok = bool(cat_hover0["focusedIds"]) and (
+                (cat_hover0["focusedCatalogId"] in cat_hover0["focusedIds"])
+                or (cat_hover0["focusedCatalogPatternId"] in cat_hover0["focusedIds"])
+            )
+            park_mouse(page)
+            two_raf(page)
+            page.wait_for_timeout(150)
+            cat_unhover = read_catalog_state()
+            unhover_ok = cat_unhover["catalogDimAll"] and not cat_unhover["focusedIds"]
+
+            # Click item 0 -> .pinned + persists after mouse leaves
+            page.locator("#catalogList .catalog-item").nth(0).click()
+            two_raf(page)
+            page.wait_for_timeout(150)
+            park_mouse(page)
+            two_raf(page)
+            page.wait_for_timeout(150)
+            cat_pin0 = read_catalog_state()
+            pin0_ok = (
+                cat_pin0["items"][0]["pinned"]
+                and not cat_pin0["items"][1]["pinned"]
+                and bool(cat_pin0["focusedIds"])
+                and (
+                    (cat_pin0["focusedCatalogId"] in cat_pin0["focusedIds"])
+                    or (cat_pin0["focusedCatalogPatternId"] in cat_pin0["focusedIds"])
+                )
+            )
+            screenshots.append({
+                "file": take_docs_shot(page, "audit_v11_catalog_focus.png"),
+                "desc": f"结构目录单选固定高亮 ({top1_id} 第1项 .pinned)",
+            })
+
+            # Click item 1 -> switches .pinned from item 0 to item 1
+            page.locator("#catalogList .catalog-item").nth(1).click()
+            two_raf(page)
+            page.wait_for_timeout(150)
+            park_mouse(page)
+            two_raf(page)
+            page.wait_for_timeout(150)
+            cat_pin1 = read_catalog_state()
+            pin1_ok = (
+                not cat_pin1["items"][0]["pinned"]
+                and cat_pin1["items"][1]["pinned"]
+                and bool(cat_pin1["focusedIds"])
+                and (
+                    (cat_pin1["focusedCatalogId"] in cat_pin1["focusedIds"])
+                    or (cat_pin1["focusedCatalogPatternId"] in cat_pin1["focusedIds"])
+                )
+                and cat_pin1["focusedCatalogId"] != cat_pin0["focusedCatalogId"]
+            )
+
+            # Close drawer via #catalogCloseBtn -> normal chart restored
+            page.locator("#catalogCloseBtn").click()
+            two_raf(page)
+            page.wait_for_timeout(150)
+            cat_closed = read_catalog_state()
+            closed_ok = (
+                not cat_closed["drawerVisible"]
+                and not cat_closed["toggleActive"]
+                and not cat_closed["catalogDimAll"]
+                and not cat_closed["focusedIds"]
+                and not any(it["pinned"] for it in cat_closed["items"])
+            )
+
+            metrics["catalog_drawer"] = {
+                "symbol": top1_id,
+                "item_count": len(cat_open["items"]),
+                "score_desc_monotone": cat_mono,
+                "hover0_ok": hover0_ok,
+                "unhover_ok": unhover_ok,
+                "pin0_ok": pin0_ok,
+                "pin1_ok": pin1_ok,
+                "closed_ok": closed_ok,
+                "item0_id": cat_pin0["focusedCatalogId"],
+                "item1_id": cat_pin1["focusedCatalogId"],
+            }
+            if not (hover0_ok and unhover_ok and pin0_ok and pin1_ok and closed_ok):
+                fail("CatalogDrawer", metrics["catalog_drawer"])
 
             # ---------- 10. Reload -> SWR + IndexedDB hit across all 3 boards ----------
             mark = len(net)

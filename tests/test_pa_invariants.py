@@ -20,6 +20,7 @@ from src.price_action.lines_patterns import (
 )
 from src.price_action.scorer import (
     _classify_interaction,
+    _score_key_level,
     analyze_symbol,
     analyze_timeframe,
     load_settings,
@@ -341,7 +342,7 @@ def test_four_interaction_types_and_weighted_scoring() -> None:
 
 @pytest.mark.parametrize("symbol", ["588000", "518880", "159915", "513030", "512400"])
 def test_real_etf_three_timeframe_analysis_and_weights(symbol: str) -> None:
-    """Run full 3-timeframe analysis on 5 real cached ETFs and verify scoring/schema invariants."""
+    """Run full 3-timeframe analysis on 5 real cached ETFs and verify 6-tier scoring/schema invariants."""
     settings = load_settings()
     data_by_tf = {tf: load_ohlcv(symbol, tf, cache_dir=CACHE_DIR) for tf in ("1w", "1d", "1h")}
     for tf, df in data_by_tf.items():
@@ -350,10 +351,26 @@ def test_real_etf_three_timeframe_analysis_and_weights(symbol: str) -> None:
     res = analyze_symbol({"symbol": symbol, "name": symbol, "exchange": "sh", "category": "测试"}, data_by_tf, settings)
 
     s = res["scores"]
-    expected_total = 3 * s["1w"] + 2 * s["1d"] + 1 * s["1h"]
-    assert s["total"] == expected_total
-    assert res["total_score"] == expected_total
-    assert res["near_levels_count"] == s["1w"] + s["1d"] + s["1h"]
+    assert set(s.keys()) == {"1M", "1w", "1d", "1h", "total"}
+    for tf_k, val in s.items():
+        assert isinstance(val, (int, float)) and not isinstance(val, bool) and val >= 0.0, f"Invalid score {tf_k}={val!r}"
+    expected_total = round(float(s["1w"]) + float(s["1d"]), 2)
+    assert s["total"] == pytest.approx(expected_total, abs=1e-6)
+    assert res["total_score"] == pytest.approx(expected_total, abs=1e-6)
+
+    counted_levels = sum(
+        1
+        for tf_obj in res["timeframes"].values()
+        for lv in tf_obj.get("key_levels", [])
+        if lv.get("counted_in_score")
+    )
+    assert res["near_levels_count"] == len(res["near_levels"]) == counted_levels
+
+    trig = res["triggered_structures"]
+    assert all(a["score"] >= b["score"] for a, b in zip(trig, trig[1:]))
+    for item in trig:
+        assert item["id"] and item["timeframe"] and item["label"] and item["reason"]
+        assert item["score"] > 0
 
     # 1w and 1h must never emit climax_day or climax_bars
     assert res["timeframes"]["1w"]["climax_bars"] == []
@@ -369,8 +386,9 @@ def test_real_etf_three_timeframe_analysis_and_weights(symbol: str) -> None:
     ranked = rank_universe([res])
     assert ranked[0]["rank"] == 1
 
-    # Verify zigzag strict alternation & monotonic timestamps across all 3 timeframes
-    for tf_name, tf_obj in res["timeframes"].items():
+    # Verify zigzag strict alternation & monotonic timestamps across all 3 loaded timeframes
+    for tf_name in ("1w", "1d", "1h"):
+        tf_obj = res["timeframes"][tf_name]
         zz = tf_obj.get("zigzag", [])
         assert len(zz) >= 2, f"{symbol} [{tf_name}]: expected >=2 zigzag pivots"
         for a, b in zip(zz, zz[1:]):
@@ -537,7 +555,7 @@ def test_ma_full_history_computation_before_truncation() -> None:
 
 
 def test_ma_near_scoring_and_far_exclusion() -> None:
-    """Near MAs (<= prox) emit with interaction for display (0 score); far MAs (> prox) never appear."""
+    """Near MAs (<= prox) emit with interaction and obey <=2 per TF & <=2.0 score cap; far MAs (> prox) never appear."""
     import copy
 
     n = 320
@@ -568,8 +586,8 @@ def test_ma_near_scoring_and_far_exclusion() -> None:
     assert not any(lv["type"] == "ma_250" for lv in d1_levels)
     assert not any(lv["timeframe"] == "1d" and lv["type"] == "ma_250" for lv in res_ma["near_levels"])
 
-    # Near MAs on 1d must still be present with valid interaction and is_near_latest=True for display,
-    # but marked counted_in_score=False and excluded from near_levels
+    # Near MAs on 1d must be present with valid interaction and is_near_latest=True,
+    # and obey anti-spam cap: at most 2 counted MAs per TF with total MA score <= 2.0.
     d1_ma_types = {lv["type"]: lv for lv in d1_levels if lv.get("category") == "ma_level"}
     assert {"ma_5", "ma_10", "ma_20", "ma_60", "ma_100"} <= set(d1_ma_types.keys())
     valid_interactions = {"approaching", "breakout", "breakout_retest", "fakeout"}
@@ -577,22 +595,22 @@ def test_ma_near_scoring_and_far_exclusion() -> None:
         assert lv["is_near_latest"] is True
         assert lv["interaction"] in valid_interactions
         assert lv["kind"] == "ma_curve"
-        assert lv["counted_in_score"] is False
-    assert not any(lv.get("type", "").startswith("ma_") for lv in res_ma["near_levels"])
 
-    # Verify MAs contribute strictly 0 points to scores[tf] and total_score
     for tf in ("1w", "1d", "1h"):
-        ma_cnt = sum(1 for lv in res_ma["timeframes"][tf]["key_levels"] if lv.get("category") == "ma_level")
-        assert ma_cnt >= 5
-        assert res_ma["scores"][tf] == res_no_ma["scores"][tf]
+        ma_levels = [lv for lv in res_ma["timeframes"][tf]["key_levels"] if lv.get("category") == "ma_level"]
+        assert len(ma_levels) >= 5
+        counted_mas = [lv for lv in ma_levels if lv.get("counted_in_score")]
+        assert 1 <= len(counted_mas) <= 2, f"{tf}: expected 1..2 counted MAs, got {len(counted_mas)}"
+        assert sum(float(lv["score"]) for lv in counted_mas) <= 2.0 + 1e-9
+        assert res_ma["scores"][tf] > res_no_ma["scores"][tf]
 
     s = res_ma["scores"]
-    assert res_ma["total_score"] == 3 * s["1w"] + 2 * s["1d"] + 1 * s["1h"]
-    assert res_ma["total_score"] == res_no_ma["total_score"]
+    assert res_ma["total_score"] == pytest.approx(round(s["1w"] + s["1d"], 2), abs=1e-6)
+    assert res_ma["total_score"] > res_no_ma["total_score"]
 
 
-def test_fib_ma_climax_excluded_from_score() -> None:
-    """Near fib_*, ma_*, and climax_day must remain in key_levels for display but add 0 to scores[tf] and total."""
+def test_fib_ma_climax_scoring_and_anti_spam_caps() -> None:
+    """Verify climax_day remains display-only while climax_latest, fib_* (<=1/TF), and ma_* (<=2/TF, <=2.0) score."""
     import copy
 
     # Build 1d series: 100 bars flat at 10.0, up leg 10.0 -> 14.0 (20 bars, major leg >= 12 bars),
@@ -633,22 +651,23 @@ def test_fib_ma_climax_excluded_from_score() -> None:
     assert len(near_mas) >= 1, "Expected at least one near ma_* level in 1d key_levels"
     assert len(near_climax) >= 1, "Expected at least one near climax_day level in 1d key_levels"
 
-    for lv in near_fibs + near_mas + near_climax:
+    # climax_day key_level remains display-only (non-scoring); climax_bars emits climax_latest in triggered_structures
+    for lv in near_climax:
         assert lv["counted_in_score"] is False
+        assert lv["score"] == 0.0
+    assert not any(nl.get("type") == "climax_day" for nl in res_full["near_levels"])
+    climax_trig = [t for t in res_full["triggered_structures"] if t["type"] == "climax_latest"]
+    assert len(climax_trig) == 1 and climax_trig[0]["score"] >= 3.5
 
-    # None of fib_*, ma_*, climax_day may appear in near_levels
-    for nl in res_full["near_levels"]:
-        t = str(nl.get("type", ""))
-        assert not t.startswith("fib_")
-        assert not t.startswith("ma_")
-        assert t != "climax_day"
+    # Anti-spam caps on 1d: <=1 fib_*, <=2 ma_* with sum <= 2.0
+    assert sum(1 for lv in near_fibs if lv.get("counted_in_score")) <= 1
+    counted_ma_1d = [lv for lv in near_mas if lv.get("counted_in_score")]
+    assert len(counted_ma_1d) <= 2
+    assert sum(float(lv["score"]) for lv in counted_ma_1d) <= 2.0 + 1e-9
 
-    # Scores per timeframe and total must be identical with or without fib/ma/climax
-    for tf in ("1w", "1d", "1h"):
-        assert res_full["scores"][tf] == res_stripped["scores"][tf]
-        scored_cnt = sum(1 for lv in res_full["timeframes"][tf]["key_levels"] if lv.get("counted_in_score"))
-        assert res_full["scores"][tf] == scored_cnt
-    assert res_full["scores"]["total"] == res_stripped["scores"]["total"]
+    # Full scoring strictly exceeds stripped scoring on 1d and total
+    assert res_full["scores"]["1d"] > res_stripped["scores"]["1d"]
+    assert res_full["scores"]["total"] > res_stripped["scores"]["total"]
 
 
 @pytest.mark.parametrize("symbol", ["588000", "518880"])
@@ -997,8 +1016,8 @@ def _build_piecewise_df(
     return _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe=timeframe)
 
 
-def test_monthly_resample_and_display_only_zero_score() -> None:
-    """1M must resample accurately from 1d, skip structure if < 8 bars, and never contribute to total_score."""
+def test_monthly_resample_and_independent_scoring() -> None:
+    """1M must resample accurately from 1d, skip structure if < 8 bars, score independently, and not alter 1w+1d total_score."""
     import copy
 
     # 1. Resample accuracy across 3 full months + 1 partial month
@@ -1036,7 +1055,7 @@ def test_monthly_resample_and_display_only_zero_score() -> None:
     assert res_short["patterns"] == []
     assert res_short["zigzag"] == []
 
-    # 3. >= 8 monthly bars in analyze_symbol: 1M scores["1M"] == 0, excluded from near_levels & total_score
+    # 3. >= 8 monthly bars in analyze_symbol: 1M scores independently as float >= 0, while total_score == round(1w + 1d, 2)
     df_real_1d = load_ohlcv("588000", "1d", cache_dir=CACHE_DIR)
     df_real_1w = load_ohlcv("588000", "1w", cache_dir=CACHE_DIR)
     df_real_1h = load_ohlcv("588000", "1h", cache_dir=CACHE_DIR)
@@ -1059,12 +1078,12 @@ def test_monthly_resample_and_display_only_zero_score() -> None:
         {"1w": df_real_1w, "1d": df_real_1d, "1h": df_real_1h},
         s_no_1m,
     )
-    assert res_with["scores"]["1M"] == 0
-    assert res_with["total_score"] == res_without["total_score"]
-    assert res_with["total_score"] == 3 * res_with["scores"]["1w"] + 2 * res_with["scores"]["1d"] + res_with["scores"]["1h"]
-    assert not any(nl.get("timeframe") == "1M" for nl in res_with["near_levels"])
-    for lv in res_with["timeframes"]["1M"]["key_levels"]:
-        assert lv["counted_in_score"] is False
+    assert isinstance(res_with["scores"]["1M"], (int, float)) and res_with["scores"]["1M"] >= 0.0
+    assert res_with["total_score"] == pytest.approx(res_without["total_score"], abs=1e-6)
+    assert res_with["total_score"] == pytest.approx(
+        round(res_with["scores"]["1w"] + res_with["scores"]["1d"], 2),
+        abs=1e-6,
+    )
 
 
 def test_consolidation_zone_amplitude_cap_and_multi_platform() -> None:
@@ -1478,6 +1497,75 @@ def test_pattern_origin_near_1x_swing_pivot() -> None:
                         f"{fpath.name} [{tf_name}] {pat['pattern_type']}: origin={orig_p} too far from target_1x={t1x:.4f} (tol={tol:.4f})"
                     )
     assert checked_origins > 0, "Expected at least one exported pattern with pattern_origin"
+
+
+def test_six_tier_scoring_core_rules() -> None:
+    """Verify 6-tier scoring core rules: touches, zone duration, climax_latest > anchor (<=2), vp_poc 1w-only, fib/ma caps."""
+    common_kw = dict(
+        pattern_map={},
+        tf_ts_list=[],
+        weekly_poc=10.0,
+        weekly_va_low=9.5,
+        weekly_va_high=10.5,
+        latest_close=10.0,
+        atr_1d=0.2,
+        prox=0.3,
+        interaction="approaching",
+        dist=0.0,
+    )
+
+    # 1. Multi-touch horizontal_sr and trendline: more touches -> strictly higher score
+    hsr_1 = _score_key_level({"type": "horizontal_sr", "touches": 1, "price_ref": 10.0}, "1d", **common_kw)
+    hsr_2 = _score_key_level({"type": "horizontal_sr", "touches": 2, "price_ref": 10.0}, "1d", **common_kw)
+    hsr_4 = _score_key_level({"type": "horizontal_sr", "touches": 4, "price_ref": 10.0}, "1d", **common_kw)
+    assert hsr_1 is not None and hsr_2 is not None and hsr_4 is not None
+    assert hsr_4[0] > hsr_2[0] > hsr_1[0]
+
+    tl_2 = _score_key_level({"type": "trendline", "touches": 2, "bars_span": 15, "price_ref": 10.0}, "1d", **common_kw)
+    tl_4 = _score_key_level({"type": "trendline", "touches": 4, "bars_span": 15, "price_ref": 10.0}, "1d", **common_kw)
+    assert tl_2 is not None and tl_4 is not None
+    assert tl_4[0] > tl_2[0]
+
+    # 2. Longer consolidation_zone (bars_count >= 30) > shorter platform (bars_count < 15)
+    zone_short = _score_key_level({"type": "consolidation_zone", "bars_count": 10, "touches": 4, "price_ref": 10.0}, "1d", **common_kw)
+    zone_long = _score_key_level({"type": "consolidation_zone", "bars_count": 35, "touches": 4, "price_ref": 10.0}, "1d", **common_kw)
+    assert zone_short is not None and zone_long is not None
+    assert zone_long[0] > zone_short[0]
+
+    # 3. vp_poc only scores on 1w (never 1M/1d/1h)
+    vp_lv = {"type": "vp_poc", "price_ref": 10.0}
+    assert _score_key_level(vp_lv, "1w", **common_kw) is not None
+    for other_tf in ("1M", "1d", "1h"):
+        assert _score_key_level(vp_lv, other_tf, **common_kw) is None
+
+    # 4. climax_latest > climax_anchor, and at most 2 climax_anchor per symbol
+    n = 80
+    closes = np.full(n, 10.0)
+    opens = np.full(n, 9.98)
+    highs = np.full(n, 10.05)
+    lows = np.full(n, 9.95)
+    vols = np.full(n, 1_000_000.0)
+    # 3 historical climax bars within 60 bars + 1 latest climax bar
+    for idx in (30, 45, 65):
+        vols[idx] = 2_800_000.0
+    vols[-1] = 4_000_000.0
+    df_1d = _make_ohlcv_df(opens, highs, lows, closes, vols, timeframe="1d")
+    df_1w = _make_ohlcv_df(opens, highs, lows, closes, np.full(n, 1_000_000.0), timeframe="1w")
+    df_1h = _make_ohlcv_df(opens, highs, lows, closes, np.full(n, 1_000_000.0), timeframe="1h")
+
+    settings = load_settings()
+    res = analyze_symbol(
+        {"symbol": "TESTCLX", "name": "TESTCLX", "exchange": "sh", "category": "测试"},
+        {"1w": df_1w, "1d": df_1d, "1h": df_1h},
+        settings,
+    )
+    trig = res["triggered_structures"]
+    latest_clx = [t for t in trig if t["type"] == "climax_latest"]
+    anchor_clx = [t for t in trig if t["type"] == "climax_anchor"]
+    assert len(latest_clx) == 1
+    assert 1 <= len(anchor_clx) <= 2
+    assert latest_clx[0]["score"] > max(a["score"] for a in anchor_clx)
+
 
 
 

@@ -30,6 +30,7 @@
       <div class="topbar-right">
         <button class="scope-btn" id="higherTfBtn" title="在当前小周期上叠加显示大周期结构与摆动连线">大周期</button>
         <button class="scope-btn" id="farModeBtn" title="切换远端结构线显示方式">远端: 淡化</button>
+        <button class="scope-btn" id="catalogToggleBtn" title="打开/关闭当前标的关键结构目录">结构目录 (0)</button>
 
         <div class="dropdown-wrap" id="layersDropdownWrap">
           <button class="scope-btn" id="layersBtn">图层 ▾</button>
@@ -116,10 +117,20 @@
             <button class="pill" data-cat="商品">商品</button>
           </div>
           <div class="sort-row" id="sortBar">
-            <button class="sort-btn active" data-sort="change_pct">涨幅 ↓</button>
+            <button class="sort-btn" data-sort="change_pct">涨幅</button>
             <button class="sort-btn" data-sort="momentum">动量</button>
             <button class="sort-btn" data-sort="reversal">反转</button>
-            <button class="sort-btn" data-sort="score">关键度(开发中)</button>
+            <div class="score-sort-wrap" id="scoreSortWrap">
+              <button class="sort-btn active" id="scoreSortBtn" data-sort="score">关键度 ↓</button>
+              <button class="score-tf-caret" id="scoreTfDropdownBtn" type="button" title="选择关键度计算级别">▾</button>
+              <div class="score-tf-menu hidden" id="scoreTfMenu">
+                <label class="score-tf-item"><input type="checkbox" value="1M" /><span>1M (月线)</span></label>
+                <label class="score-tf-item"><input type="checkbox" value="1w" checked /><span>1w (周线)</span></label>
+                <label class="score-tf-item"><input type="checkbox" value="1d" checked /><span>1d (日线)</span></label>
+                <label class="score-tf-item"><input type="checkbox" value="1h" /><span>1h (1H)</span></label>
+                <div class="score-tf-note">已选级别等权求和</div>
+              </div>
+            </div>
           </div>
         </div>
 
@@ -148,6 +159,18 @@
             <div id="ohlcHud" class="ohlc-hud hidden"></div>
             <div id="levelPopover" class="level-popover hidden"></div>
             <div class="chart-loading hidden" id="chartLoading">加载中...</div>
+            <aside id="catalogDrawer" class="catalog-drawer hidden">
+              <div class="catalog-header">
+                <div class="catalog-title-wrap">
+                  <span class="catalog-title">关键结构目录</span>
+                  <span class="catalog-summary" id="catalogSummary">周+日 · 总分 0.0</span>
+                </div>
+                <button class="catalog-close-btn" id="catalogCloseBtn" type="button" title="关闭结构目录">✕</button>
+              </div>
+              <div class="catalog-list" id="catalogList">
+                <div class="catalog-empty">暂无触发结构</div>
+              </div>
+            </aside>
           </div>
         </div>
       </section>

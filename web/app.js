@@ -377,7 +377,7 @@
   }
 
   const SORT_LABELS = {
-    score: '关键度(开发中)',
+    score: '关键度',
     change_pct: '涨幅',
     momentum: '动量',
     reversal: '反转',
@@ -451,8 +451,13 @@
     },
     categoryFilter: 'all',
     searchQuery: '',
-    sortBy: 'change_pct',
+    sortBy: 'score',
     sortDir: 'desc',
+    scoreTfs: new Set(['1w', '1d']),
+    catalogOpen: false,
+    catalogHoverItem: null,
+    catalogPinnedItem: null,
+    _catalogItems: [],
     selectedLevelIds: null, // Set<string> | null
     hoverFocusIds: null,    // Set<string> | null
     selectedLeg: null,      // { id, timeframe, startTime, endTime, startTs, endTs, startPrice, endPrice } | null
@@ -482,6 +487,7 @@
     tfSwitcher: document.getElementById('tfSwitcher'),
     higherTfBtn: document.getElementById('higherTfBtn'),
     farModeBtn: document.getElementById('farModeBtn'),
+    catalogToggleBtn: document.getElementById('catalogToggleBtn'),
     layersBtn: document.getElementById('layersBtn'),
     layersMenu: document.getElementById('layersMenu'),
     viewportSwitcher: document.getElementById('viewportSwitcher'),
@@ -496,6 +502,10 @@
     searchInput: document.getElementById('searchInput'),
     categoryFilters: document.getElementById('categoryFilters'),
     sortBar: document.getElementById('sortBar'),
+    scoreSortWrap: document.getElementById('scoreSortWrap'),
+    scoreSortBtn: document.getElementById('scoreSortBtn'),
+    scoreTfDropdownBtn: document.getElementById('scoreTfDropdownBtn'),
+    scoreTfMenu: document.getElementById('scoreTfMenu'),
     etfList: document.getElementById('etfList'),
     drawingToolbar: document.getElementById('drawingToolbar'),
     chartWrapper: document.getElementById('chartWrapper'),
@@ -503,6 +513,10 @@
     ohlcHud: document.getElementById('ohlcHud'),
     levelPopover: document.getElementById('levelPopover'),
     chartLoading: document.getElementById('chartLoading'),
+    catalogDrawer: document.getElementById('catalogDrawer'),
+    catalogSummary: document.getElementById('catalogSummary'),
+    catalogCloseBtn: document.getElementById('catalogCloseBtn'),
+    catalogList: document.getElementById('catalogList'),
     toast: document.getElementById('toast'),
   };
 
@@ -545,14 +559,24 @@
     return String(timeVal || '');
   }
 
+  function getActiveCatalogItem() {
+    if (!state.catalogOpen) return null;
+    return state.catalogHoverItem || state.catalogPinnedItem || null;
+  }
+
   function getActiveFocusedIds() {
-    if (!state.hoverFocusIds && !state.selectedLevelIds) return null;
+    const activeCat = getActiveCatalogItem();
+    if (!state.hoverFocusIds && !state.selectedLevelIds && !activeCat) return null;
     const merged = new Set();
     if (state.selectedLevelIds) {
       for (const id of state.selectedLevelIds) merged.add(id);
     }
     if (state.hoverFocusIds) {
       for (const id of state.hoverFocusIds) merged.add(id);
+    }
+    if (activeCat) {
+      if (activeCat.id) merged.add(activeCat.id);
+      if (activeCat.pattern_id) merged.add(activeCat.pattern_id);
     }
     return merged.size > 0 ? merged : null;
   }
@@ -1078,10 +1102,21 @@
     }
   }
 
+  function getCriticalityScore(item) {
+    if (!item || !item.scores) return 0;
+    let sum = 0;
+    for (const tf of state.scoreTfs) {
+      const v = Number(item.scores[tf]);
+      if (Number.isFinite(v)) sum += v;
+    }
+    return Number(sum.toFixed(1));
+  }
+
   function getSortScore(item, sortBy) {
     if (!item) return null;
     let val = null;
     if (sortBy === 'score') {
+      if (item.scores) return getCriticalityScore(item);
       val = item.total_score;
     } else if (sortBy === 'change_pct') {
       val = item.change_pct;
@@ -1387,8 +1422,8 @@
       return;
     }
 
-    const showFactorBadge = state.sortBy === 'momentum' || state.sortBy === 'reversal';
-    const badgePrefix = state.sortBy === 'momentum' ? '动' : '反';
+    const showFactorBadge = state.sortBy === 'momentum' || state.sortBy === 'reversal' || state.sortBy === 'score';
+    const badgePrefix = state.sortBy === 'momentum' ? '动' : state.sortBy === 'reversal' ? '反' : '';
     const frag = document.createDocumentFragment();
     for (const item of state.filteredItems) {
       const itemId = getItemId(item);
@@ -1411,7 +1446,11 @@
       if (showFactorBadge) {
         const fVal = getSortScore(item, state.sortBy);
         if (fVal !== null) {
-          factorBadgeHtml = `<span class="etf-factor-badge">${badgePrefix} ${fVal.toFixed(1)}</span>`;
+          if (state.sortBy === 'score') {
+            factorBadgeHtml = `<span class="etf-factor-badge score-badge">${fVal.toFixed(1)}</span>`;
+          } else {
+            factorBadgeHtml = `<span class="etf-factor-badge">${badgePrefix} ${fVal.toFixed(1)}</span>`;
+          }
         }
       }
       const extraBadgeHtml = item.in_pool === false ? '<span class="extra-badge">库外</span>' : '';
@@ -1443,6 +1482,8 @@
     state.selectedLevelIds = null;
     state.hoverFocusIds = null;
     state.selectedLeg = null;
+    state.catalogHoverItem = null;
+    state.catalogPinnedItem = null;
     if (els.ohlcHud) els.ohlcHud.classList.add('hidden');
     hideLevelPopover();
 
@@ -1493,6 +1534,7 @@
       }
       if (seq !== state.selectSeq) return;
       renderTopbarSymbol(detail);
+      renderCatalogDrawer();
       renderChartForTimeframe(detail, state.timeframe);
     } catch (err) {
       if (seq === state.selectSeq) {
@@ -1665,6 +1707,102 @@
     return out;
   }
 
+  function tfShortBadge(tf) {
+    if (tf === '1M') return '月';
+    if (tf === '1w') return '周';
+    if (tf === '1d') return '日';
+    if (tf === '1h') return '1H';
+    return tf || '--';
+  }
+
+  function isSameCatalogItem(a, b) {
+    if (!a || !b) return false;
+    return a.id === b.id && a.timeframe === b.timeframe && a.label === b.label;
+  }
+
+  function getCatalogItems(detail) {
+    const raw = detail && Array.isArray(detail.triggered_structures) ? detail.triggered_structures : [];
+    const filtered = raw.filter((it) => it && state.scoreTfs.has(it.timeframe));
+    filtered.sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+    return filtered;
+  }
+
+  function renderCatalogDrawer() {
+    const detail = state.selectedSymbol ? state.symbolDetailCache.get(state.selectedSymbol) : null;
+
+    if (!state.catalogOpen) {
+      const raw = detail && Array.isArray(detail.triggered_structures) ? detail.triggered_structures : [];
+      let count = 0;
+      for (let i = 0; i < raw.length; i++) {
+        const it = raw[i];
+        if (it && state.scoreTfs.has(it.timeframe)) count++;
+      }
+      if (els.catalogToggleBtn) {
+        els.catalogToggleBtn.textContent = `结构目录 (${count})`;
+        els.catalogToggleBtn.classList.remove('active-higher');
+      }
+      if (els.catalogDrawer && !els.catalogDrawer.classList.contains('hidden')) {
+        els.catalogDrawer.classList.add('hidden');
+      }
+      if (els.catalogList) {
+        for (const el of els.catalogList.querySelectorAll('.catalog-item.pinned')) {
+          el.classList.remove('pinned');
+        }
+      }
+      return;
+    }
+
+    const items = getCatalogItems(detail);
+    state._catalogItems = items;
+
+    if (els.catalogToggleBtn) {
+      els.catalogToggleBtn.textContent = `结构目录 (${items.length})`;
+      els.catalogToggleBtn.classList.add('active-higher');
+    }
+
+    if (!els.catalogDrawer || !els.catalogList) return;
+    els.catalogDrawer.classList.remove('hidden');
+
+    if (els.catalogSummary) {
+      const tfOrder = ['1M', '1w', '1d', '1h'];
+      const activeTfNames = tfOrder.filter((tf) => state.scoreTfs.has(tf)).map(tfShortBadge);
+      const tfText = activeTfNames.length > 0 ? activeTfNames.join('+') : '未选级别';
+      const totalScore = items.reduce((acc, it) => acc + (Number(it.score) || 0), 0);
+      els.catalogSummary.textContent = `${tfText} · 总分 ${totalScore.toFixed(1)}`;
+    }
+
+    if (items.length === 0) {
+      els.catalogList.innerHTML = '<div class="catalog-empty">当前所选级别暂无触发结构</div>';
+      return;
+    }
+
+    els.catalogList.innerHTML = items.map((it, idx) => {
+      const tf = it.timeframe || '';
+      const badge = tfShortBadge(tf);
+      const label = escapeHtml(cleanLevelLabel(it.label || it.type || '关键结构'));
+      const reason = escapeHtml(it.reason || '');
+      const priceNum = Number(it.price_ref);
+      const priceStr = Number.isFinite(priceNum) ? formatItemPrice(priceNum) : '--';
+      const scoreNum = Number(it.score || 0);
+      const isPinned = isSameCatalogItem(it, state.catalogPinnedItem);
+      return `
+        <div class="catalog-item${isPinned ? ' pinned' : ''}" data-cat-idx="${idx}">
+          <div class="catalog-item-top">
+            <div class="catalog-item-title">
+              <span class="catalog-tf-badge tf-${escapeHtml(tf)}">${escapeHtml(badge)}</span>
+              <span class="catalog-label" title="${label}">${label}</span>
+            </div>
+            <span class="catalog-score">+${scoreNum.toFixed(1)}</span>
+          </div>
+          <div class="catalog-item-bot">
+            <span class="catalog-reason" title="${reason}">${reason || '结构触发'}</span>
+            <span class="catalog-price">${priceStr}</span>
+          </div>
+        </div>
+      `;
+    }).join('');
+  }
+
   const TF_RANK = { '1h': 0, '1d': 1, '1w': 2, '1M': 3 };
 
   function buildOverlayPayload(detail, currentTf) {
@@ -1672,10 +1810,15 @@
     const curData = tfs[currentTf];
     if (!curData) return null;
 
+    const activeCatItem = getActiveCatalogItem();
+    const catTf = activeCatItem && activeCatItem.timeframe ? activeCatItem.timeframe : null;
+
     const curRank = TF_RANK[currentTf] !== undefined ? TF_RANK[currentTf] : 1;
     const allTfKeys = ['1h', '1d', '1w', '1M'];
     const allowedTfs = allTfKeys.filter(
-      (tfKey) => state.overlays[tfKey] && (TF_RANK[tfKey] !== undefined ? TF_RANK[tfKey] : 1) >= curRank
+      (tfKey) =>
+        (state.overlays[tfKey] && (TF_RANK[tfKey] !== undefined ? TF_RANK[tfKey] : 1) >= curRank) ||
+        tfKey === catTf
     );
 
     const combinedLevels = [];
@@ -1717,7 +1860,23 @@
     const climaxData = (tfs['1d'] && tfs['1d'].climax_bars) || [];
     const candlePatternsRaw = Array.isArray(curData.candle_patterns) ? curData.candle_patterns : [];
     const skipCandlePatterns = Boolean(detail && detail.skip_candle_patterns);
-    const candlePatterns = skipCandlePatterns ? [] : candlePatternsRaw.map(normLevelTimes);
+    let candlePatterns = skipCandlePatterns
+      ? []
+      : candlePatternsRaw.map((cp) => normLevelTimes(Object.assign({}, cp, { timeframe: cp.timeframe || currentTf })));
+    if (
+      !skipCandlePatterns &&
+      catTf &&
+      catTf !== currentTf &&
+      activeCatItem &&
+      activeCatItem.type === 'candle_pattern' &&
+      tfs[catTf] &&
+      Array.isArray(tfs[catTf].candle_patterns)
+    ) {
+      const extraCp = tfs[catTf].candle_patterns.map((cp) =>
+        normLevelTimes(Object.assign({}, cp, { timeframe: cp.timeframe || catTf }))
+      );
+      candlePatterns = candlePatterns.concat(extraCp);
+    }
     const weeklyVp = (tfs['1w'] && tfs['1w'].vp) || (tfs['1d'] && tfs['1d'].vp) || curData.vp || null;
     const monthlyBars = (tfs['1M'] && tfs['1M'].bars) || [];
     const weeklyBars = (tfs['1w'] && tfs['1w'].bars) || [];
@@ -1740,7 +1899,7 @@
       key_levels: combinedLevels,
       patterns: combinedPatterns,
       fib_legs: combinedFibLegs,
-      climax_bars: state.overlays['1d'] || currentTf === '1d' ? climaxData : [],
+      climax_bars: state.overlays['1d'] || currentTf === '1d' || catTf === '1d' ? climaxData : [],
       candle_patterns: candlePatterns,
       skip_candle_patterns: skipCandlePatterns,
       underlying_benchmark: (detail && detail.underlying_benchmark) || null,
@@ -1881,6 +2040,7 @@
   }
 
   function updatePrimitives(payload) {
+    const activeCatItem = getActiveCatalogItem();
     const opts = {
       showZigzag: state.layers.zigzag,
       showZones: state.layers.zones,
@@ -1896,7 +2056,26 @@
       farMode: state.farMode,
       focusedIds: getActiveFocusedIds(),
       selectedLeg: state.selectedLeg,
+      catalogDimAll: Boolean(state.catalogOpen),
+      focusedCatalogItem: activeCatItem,
     };
+
+    if (activeCatItem) {
+      const t = String(activeCatItem.type || '');
+      const idStr = String(activeCatItem.id || '');
+      if (t === 'consolidation_zone') opts.showZones = true;
+      else if (t === 'gap') opts.showGaps = true;
+      else if (t === 'horizontal_sr') opts.showHsr = true;
+      else if (t === 'trendline') opts.showTrendlines = true;
+      else if (t.startsWith('fib_') || t === 'fib_leg') opts.showFib = true;
+      else if (t === 'ma_level' || activeCatItem.category === 'ma_level' || idStr.includes('_ma')) opts.showMaLevel = true;
+      else if (t === 'vp_poc' || idStr.includes('vp_poc')) opts.showVp = true;
+      else if (t.startsWith('climax') || idStr.includes('climax')) opts.showClimax = true;
+      else if (t === 'candle_pattern' || idStr.includes('_cp_')) opts.showCandlePatterns = true;
+      else if (activeCatItem.pattern_id || t.includes('pattern') || t.includes('triangle') || t.includes('wedge') || t.includes('channel') || t.includes('rounding') || t.includes('top') || t.includes('bottom')) {
+        opts.showPatterns = true;
+      }
+    }
 
     const bars = (payload && payload.bars) || [];
     const keyLevels = (payload && payload.key_levels) || [];
@@ -1925,6 +2104,7 @@
   function closeAllDropdowns() {
     els.layersMenu.classList.add('hidden');
     els.indicatorMenu.classList.add('hidden');
+    if (els.scoreTfMenu) els.scoreTfMenu.classList.add('hidden');
   }
 
   function bindEvents() {
@@ -2010,10 +2190,93 @@
     });
 
     document.addEventListener('click', (e) => {
-      if (!e.target.closest('#layersDropdownWrap') && !e.target.closest('#indicatorDropdownWrap')) {
+      if (
+        !e.target.closest('#layersDropdownWrap') &&
+        !e.target.closest('#indicatorDropdownWrap') &&
+        !e.target.closest('#scoreSortWrap')
+      ) {
         closeAllDropdowns();
       }
     });
+
+    if (els.scoreTfDropdownBtn && els.scoreTfMenu) {
+      els.scoreTfDropdownBtn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const willShow = els.scoreTfMenu.classList.contains('hidden');
+        closeAllDropdowns();
+        if (willShow) els.scoreTfMenu.classList.remove('hidden');
+      });
+
+      els.scoreTfMenu.addEventListener('click', (e) => {
+        e.stopPropagation();
+      });
+
+      els.scoreTfMenu.addEventListener('change', (e) => {
+        const cb = e.target.closest('input[type="checkbox"]');
+        if (!cb) return;
+        if (cb.checked) state.scoreTfs.add(cb.value);
+        else state.scoreTfs.delete(cb.value);
+        applyFilters();
+        renderCatalogDrawer();
+      });
+    }
+
+    if (els.catalogToggleBtn) {
+      els.catalogToggleBtn.addEventListener('click', () => {
+        state.catalogOpen = !state.catalogOpen;
+        if (!state.catalogOpen) {
+          state.catalogHoverItem = null;
+          state.catalogPinnedItem = null;
+        }
+        renderCatalogDrawer();
+        refreshPrimitivesOnly();
+      });
+    }
+
+    if (els.catalogCloseBtn) {
+      els.catalogCloseBtn.addEventListener('click', () => {
+        state.catalogOpen = false;
+        state.catalogHoverItem = null;
+        state.catalogPinnedItem = null;
+        renderCatalogDrawer();
+        refreshPrimitivesOnly();
+      });
+    }
+
+    if (els.catalogList) {
+      els.catalogList.addEventListener('mouseover', (e) => {
+        const row = e.target.closest('.catalog-item');
+        if (!row) return;
+        const idx = Number(row.dataset.catIdx);
+        const item = Number.isFinite(idx) ? state._catalogItems[idx] : null;
+        if (!item || isSameCatalogItem(item, state.catalogHoverItem)) return;
+        state.catalogHoverItem = item;
+        refreshPrimitivesOnly();
+      });
+
+      els.catalogList.addEventListener('mouseleave', () => {
+        if (!state.catalogHoverItem) return;
+        state.catalogHoverItem = null;
+        refreshPrimitivesOnly();
+      });
+
+      els.catalogList.addEventListener('click', (e) => {
+        const row = e.target.closest('.catalog-item');
+        if (!row) return;
+        const idx = Number(row.dataset.catIdx);
+        const item = Number.isFinite(idx) ? state._catalogItems[idx] : null;
+        if (!item) return;
+        if (isSameCatalogItem(item, state.catalogPinnedItem)) {
+          state.catalogPinnedItem = null;
+        } else {
+          state.catalogPinnedItem = item;
+        }
+        for (const node of els.catalogList.querySelectorAll('.catalog-item')) {
+          node.classList.toggle('pinned', Number(node.dataset.catIdx) === idx && state.catalogPinnedItem !== null);
+        }
+        refreshPrimitivesOnly();
+      });
+    }
 
     els.viewportSwitcher.addEventListener('click', (e) => {
       const btn = e.target.closest('.seg-btn');
