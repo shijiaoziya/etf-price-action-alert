@@ -124,7 +124,7 @@
       try {
         const db = await open();
         if (!db) return false;
-        const CHUNK_SIZE = 10;
+        const CHUNK_SIZE = 30;
         for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
           const chunk = entries.slice(i, i + CHUNK_SIZE);
           const ok = await new Promise((resolve) => {
@@ -1795,7 +1795,7 @@
     return Number.isFinite(num) ? num : null;
   }
 
-  const BOARD_PRELOAD_ORDER = ['index', 'sector', 'etf'];
+  const BOARD_PRELOAD_ORDER = ['etf', 'sector', 'index'];
   const CACHE_PILL_LABELS = {
     index: '缓存指数…',
     sector: '缓存行业…',
@@ -1828,21 +1828,48 @@
   async function runPreloadQueue() {
     if (state.preloadRunning) return;
     state.preloadRunning = true;
+    const diskPromises = [];
     try {
       while (state.preloadQueue.length > 0) {
-        const board = state.preloadQueue.shift();
-        if (!board || state.loadedBoards.has(board)) continue;
-        state.activePreloadBoard = board;
-        updateCacheStatusPill();
-        await preloadBoardBundle(board);
+        const firstBoard = state.preloadQueue.shift();
+        if (firstBoard && !state.loadedBoards.has(firstBoard)) {
+          state.activePreloadBoard = firstBoard;
+          updateCacheStatusPill();
+          await preloadBoardBundle(firstBoard, diskPromises);
+        }
+
+        const remaining = [];
+        while (state.preloadQueue.length > 0) {
+          const b = state.preloadQueue.shift();
+          if (b && !state.loadedBoards.has(b) && !remaining.includes(b)) {
+            remaining.push(b);
+          }
+        }
+        if (remaining.length > 0) {
+          state.activePreloadBoard = remaining[0];
+          updateCacheStatusPill();
+          await Promise.all(
+            remaining.map((b) => preloadBoardBundle(b, diskPromises))
+          );
+        }
+      }
+      if (diskPromises.length > 0) {
+        await Promise.all(diskPromises);
       }
     } finally {
       state.activePreloadBoard = null;
       state.preloadRunning = false;
       updateCacheStatusPill();
-      const allDone = BOARD_PRELOAD_ORDER.every((b) => state.loadedBoards.has(b));
+      const allMemDone = BOARD_PRELOAD_ORDER.every((b) => state.loadedBoards.has(b));
+      let allDiskDone = allMemDone;
+      if (allMemDone) {
+        const diskChecks = await Promise.all(
+          BOARD_PRELOAD_ORDER.map((b) => DiskCache.hasBoardLoaded(b))
+        );
+        allDiskDone = diskChecks.every(Boolean);
+      }
       if (
-        allDone &&
+        allDiskDone &&
         els.coldStartNotice &&
         !els.coldStartNotice.classList.contains('hidden') &&
         !els.coldStartNotice.classList.contains('is-fading')
@@ -1881,7 +1908,7 @@
     scheduleAllBoardsPreload(board);
   }
 
-  async function preloadBoardBundle(board) {
+  async function preloadBoardBundle(board, diskPromises) {
     if (!board || state.loadedBoards.has(board) || state.preloadingBoards.has(board)) return;
     state.preloadingBoards.add(board);
     try {
@@ -1928,9 +1955,12 @@
       updateCacheStatusPill();
 
       if (entries.length > 0) {
-        DiskCache.putSymbolsBatch(entries).then((ok) => {
-          if (ok) DiskCache.markBoardLoaded(board);
-        });
+        const writePromise = DiskCache.putSymbolsBatch(entries)
+          .then((ok) => (ok ? DiskCache.markBoardLoaded(board) : false))
+          .catch(() => false);
+        if (Array.isArray(diskPromises)) {
+          diskPromises.push(writePromise);
+        }
       }
     } catch (_) {
       // 网络/缓存异常静默降级为单标的按需拉取
@@ -2004,7 +2034,7 @@
       await selectSymbol(state.selectedSymbol, forceSymbolReload);
     }
 
-    scheduleAllBoardsPreload();
+    scheduleAllBoardsPreload(state.board);
     const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 200));
     idleFn(() => loadExtraEtfsIndex());
   }
@@ -2018,7 +2048,7 @@
           renderedFromCache = true;
           await applyReportData(cachedReport, false);
         } else {
-          showColdStartNotice('首次打开正在本地缓存全部标的与关键位（需几秒），后续打开即可秒开', 5500);
+          showColdStartNotice('首次打开正在本地缓存全部标的与关键位（需几秒），后续打开即可秒开', 15000);
         }
       }
 
@@ -2029,6 +2059,10 @@
 
       if (renderedFromCache && netVersion && netVersion === state.cacheVersion) {
         return;
+      }
+
+      if (renderedFromCache && netVersion && netVersion !== state.cacheVersion) {
+        showColdStartNotice('发现最新交易日行情，正在更新本地缓存…', 15000);
       }
 
       if (bustCache || renderedFromCache) {
@@ -2256,9 +2290,14 @@
         const ver = encodeURIComponent(state.cacheVersion || '');
         const url = isExtra
           ? `./data/symbols_extra/${symbol}.json?v=${ver}${forceReload ? `&t=${Date.now()}` : ''}`
-          : `./data/symbols/${symbol}.json${forceReload ? `?t=${Date.now()}` : ''}`;
-        const resp = await fetch(url, { cache: forceReload ? 'no-store' : 'default', priority: 'high' });
+          : `./data/symbols/${symbol}.json?v=${ver}${forceReload ? `&t=${Date.now()}` : ''}`;
+        let resp = await fetch(url, { cache: forceReload ? 'no-store' : 'default', priority: 'high' });
         if (seq !== state.selectSeq) return;
+        if (!resp.ok && resp.status === 404 && !isExtra) {
+          const fallbackUrl = `./data/symbols_extra/${symbol}.json?v=${ver}${forceReload ? `&t=${Date.now()}` : ''}`;
+          resp = await fetch(fallbackUrl, { cache: forceReload ? 'no-store' : 'default', priority: 'high' });
+          if (seq !== state.selectSeq) return;
+        }
         if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
         const rawNet = await resp.json();
         if (seq !== state.selectSeq) return;
@@ -2272,6 +2311,20 @@
       renderTopbarSymbol(detail);
       renderCatalogDrawer();
       renderChartForTimeframe(detail, state.timeframe);
+      const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 30));
+      idleFn(() => {
+        if (seq !== state.selectSeq) return;
+        const idx = state.filteredItems.findIndex((it) => getItemId(it) === symbol);
+        if (idx >= 0 && idx + 1 < state.filteredItems.length) {
+          const nextId = getItemId(state.filteredItems[idx + 1]);
+          if (nextId && !state.symbolDetailCache.has(nextId)) {
+            const nextRaw = state.rawDetailCache.get(nextId);
+            if (nextRaw) {
+              state.symbolDetailCache.set(nextId, unpackSymbolDetail(nextRaw));
+            }
+          }
+        }
+      });
     } catch (err) {
       if (seq === state.selectSeq) {
         showToast(`加载 ${symbol} 失败: ${err.message}`);
@@ -2294,7 +2347,8 @@
     try {
       let olderRaw = await DiskCache.getHistory1d(itemId);
       if (!olderRaw) {
-        const resp = await fetch(`./data/history_1d/${itemId}.json`, { cache: 'force-cache' });
+        const ver = encodeURIComponent(state.cacheVersion || '');
+        const resp = await fetch(`./data/history_1d/${itemId}.json?v=${ver}`, { cache: 'force-cache' });
         if (!resp.ok) {
           tfData._older1dLoaded = true;
           return;

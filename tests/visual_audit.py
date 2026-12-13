@@ -122,6 +122,34 @@ JS_IDB_STATE = """
 })
 """
 
+JS_IDB_META_VALUES = """
+() => new Promise((res) => {
+  try {
+    const rq = indexedDB.open('pa_alert_cache_v1');
+    rq.onsuccess = () => {
+      const db = rq.result;
+      try {
+        const tx = db.transaction(['meta'], 'readonly');
+        const store = tx.objectStore('meta');
+        const rEtf = store.get('board_loaded_etf');
+        const rSec = store.get('board_loaded_sector');
+        const rIdx = store.get('board_loaded_index');
+        tx.oncomplete = () => {
+          res({
+            board_loaded_etf: rEtf.result,
+            board_loaded_sector: rSec.result,
+            board_loaded_index: rIdx.result,
+          });
+          db.close();
+        };
+        tx.onerror = () => { res({ err: 'tx' }); db.close(); };
+      } catch (e) { res({ err: String(e) }); db.close(); }
+    };
+    rq.onerror = () => res({ err: 'open' });
+  } catch (e) { res({ err: String(e) }); }
+})
+"""
+
 # ---------------------------------------------------------------------------------------------
 # Offline reference data (cross-source: DOM order is checked against the JSON on disk)
 # ---------------------------------------------------------------------------------------------
@@ -2086,6 +2114,230 @@ def run_audit() -> dict[str, Any]:
             if bundle_reqs or sym_reqs or not reload_pill_hidden or not reload_cold_notice_hidden:
                 fail("ReloadIDB", metrics["reload_idb"])
 
+            def attach_error_listeners(pg: Page) -> None:
+                pg.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                pg.on("pageerror", lambda e: page_errors.append(str(e)))
+                pg.on("requestfailed", lambda r: request_failures.append(f"{r.url}: {r.failure}"))
+                pg.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+            # ---------- 10b. Default ETF cold-start bundle order + real IDB flush on completion notice ----------
+            ctx_etf_cold = browser.new_context(viewport={"width": 1600, "height": 1000})
+            p_etf_cold = ctx_etf_cold.new_page()
+            p_etf_cold.add_init_script(AUDIT_INIT_SCRIPT)
+            attach_error_listeners(p_etf_cold)
+            etf_bundle_order: list[str] = []
+            bundle_rx = re.compile(r"/data/(bundle_(?:etf|sector|index)\.json)")
+            p_etf_cold.on(
+                "request",
+                lambda r: etf_bundle_order.append(m.group(1))
+                if (m := bundle_rx.search(r.url.split("?")[0]))
+                else None,
+            )
+            p_etf_cold.goto(BASE_URL + "/", wait_until="load", timeout=30000)
+            p_etf_cold.wait_for_function(
+                "() => (document.getElementById('coldStartNoticeText')?.textContent || '').includes('本地缓存已完成')",
+                timeout=90000,
+            )
+            idb_meta_on_finish = p_etf_cold.evaluate(JS_IDB_META_VALUES)
+            ctx_etf_cold.close()
+            etf_cold_ok = (
+                bool(etf_bundle_order)
+                and etf_bundle_order[0] == "bundle_etf.json"
+                and idb_meta_on_finish.get("board_loaded_etf") is True
+                and idb_meta_on_finish.get("board_loaded_sector") is True
+                and idb_meta_on_finish.get("board_loaded_index") is True
+            )
+            metrics["cold_start_etf_order_and_flush"] = {
+                "bundle_order": etf_bundle_order,
+                "idb_meta_on_finish": idb_meta_on_finish,
+            }
+            if not etf_cold_ok:
+                fail("ColdStartEtfOrder", metrics["cold_start_etf_order_and_flush"])
+
+            # ---------- 10c. Restore sector board cold-start bundle order (bundle_sector.json first) ----------
+            ctx_sec_cold = browser.new_context(viewport={"width": 1600, "height": 1000})
+            p_sec_cold = ctx_sec_cold.new_page()
+            p_sec_cold.add_init_script(AUDIT_INIT_SCRIPT)
+            p_sec_cold.add_init_script(
+                """
+                if (!localStorage.getItem('pa_alert_user_prefs_v1')) {
+                  localStorage.setItem('pa_alert_user_prefs_v1', JSON.stringify({
+                    board: 'sector',
+                    updatedAt: Date.now()
+                  }));
+                }
+                """
+            )
+            attach_error_listeners(p_sec_cold)
+            sec_bundle_order: list[str] = []
+            p_sec_cold.on(
+                "request",
+                lambda r: sec_bundle_order.append(m.group(1))
+                if (m := bundle_rx.search(r.url.split("?")[0]))
+                else None,
+            )
+            p_sec_cold.goto(BASE_URL + "/", wait_until="load", timeout=30000)
+            p_sec_cold.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            p_sec_cold.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            p_sec_cold.wait_for_function("() => true", timeout=5000)
+            # Wait briefly until at least the first bundle request is recorded
+            deadline_sec = time.time() + 15.0
+            while not sec_bundle_order and time.time() < deadline_sec:
+                p_sec_cold.wait_for_timeout(100)
+            sec_active_board = p_sec_cold.locator("#boardTabs .board-tab.active").get_attribute("data-board")
+            ctx_sec_cold.close()
+            metrics["cold_start_sector_order"] = {
+                "active_board": sec_active_board,
+                "bundle_order": sec_bundle_order,
+            }
+            if (
+                sec_active_board != "sector"
+                or not sec_bundle_order
+                or sec_bundle_order[0] != "bundle_sector.json"
+            ):
+                fail("ColdStartSectorOrder", metrics["cold_start_sector_order"])
+
+            # ---------- 10d. Realistic high-frequency user stress test ----------
+            switch_board(page, "etf")
+            switch_timeframe(page, "1d")
+            stress_picks = [str(it["id"]) for it in pool_etf[:8]]
+            rapid_res = page.evaluate(
+                """async (syms) => {
+                    const gaps = [];
+                    let prev = performance.now();
+                    for (let i = 0; i < syms.length; i++) {
+                        const el = document.querySelector(`.etf-item[data-symbol="${syms[i]}"]`);
+                        if (!el) return { ok: false, reason: 'missing item ' + syms[i] };
+                        el.scrollIntoView({ block: 'nearest' });
+                        const now = performance.now();
+                        if (i > 0) gaps.push(Math.round((now - prev) * 10) / 10);
+                        prev = now;
+                        el.click();
+                        if (i < syms.length - 1) {
+                            await new Promise(r => setTimeout(r, 15));
+                        }
+                    }
+                    return { ok: true, gaps, lastSym: syms[syms.length - 1] };
+                }""",
+                stress_picks,
+            )
+            page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(page)
+            page.wait_for_timeout(300)
+            last_sym = stress_picks[-1]
+            last_meta = pool_by_id[last_sym]
+            exp_code = str(last_meta.get("code") or last_sym)
+            exp_name = str(last_meta.get("name") or "")
+            rapid_after = page.evaluate(
+                """() => {
+                    const loading = document.getElementById('chartLoading');
+                    const active = document.querySelector('.etf-item.active');
+                    return {
+                        loadingHidden: Boolean(!loading || loading.classList.contains('hidden') || getComputedStyle(loading).display === 'none'),
+                        activeSym: active ? active.dataset.symbol : null,
+                        hdrName: (document.getElementById('hdrName')?.textContent || '').trim(),
+                        hdrCode: (document.getElementById('hdrCode')?.textContent || '').trim(),
+                        barsCount: (window.__auditBars || []).length,
+                    };
+                }"""
+            )
+            rapid_ok = (
+                rapid_res.get("ok") is True
+                and any(g < 40 for g in (rapid_res.get("gaps") or []))
+                and rapid_after["loadingHidden"]
+                and rapid_after["activeSym"] == last_sym
+                and rapid_after["hdrCode"] == exp_code
+                and rapid_after["hdrName"] == exp_name
+                and rapid_after["barsCount"] > 0
+            )
+            if not rapid_ok:
+                fail("StressRapidClick", {"rapid_res": rapid_res, "rapid_after": rapid_after, "exp_code": exp_code, "exp_name": exp_name})
+
+            # Rapid timeframe cycling: 1M / 1w / 1d / 1h -> 1d
+            for tf in ("1M", "1w", "1d", "1h", "1d"):
+                page.locator(f'#tfSwitcher .tf-btn[data-tf="{tf}"]').click()
+                page.wait_for_timeout(50)
+            page.wait_for_function("document.querySelector('#tfSwitcher .tf-btn.active')?.dataset.tf === '1d'", timeout=5000)
+            page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+
+            # Rapid board cycling: ETF -> sector -> index -> ETF
+            for b in ("sector", "index", "etf"):
+                page.locator(f'#boardTabs .board-tab[data-board="{b}"]').click()
+                page.wait_for_timeout(80)
+            page.wait_for_function("document.querySelector('#boardTabs .board-tab.active')?.dataset.board === 'etf'", timeout=5000)
+            page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+
+            # Toggle 大周期, 结构目录, 净流入 ▾
+            page.locator("#higherTfBtn").click()
+            page.wait_for_timeout(80)
+            page.locator("#higherTfBtn").click()
+            page.wait_for_timeout(80)
+
+            page.locator("#catalogToggleBtn").click()
+            page.locator("#catalogDrawer").wait_for(state="visible", timeout=5000)
+            page.wait_for_timeout(80)
+            page.locator("#catalogCloseBtn").click()
+            page.wait_for_timeout(80)
+
+            # Sector board: toggle 净流入 ▾, 去重 & 流出背离, then restore
+            switch_board(page, "sector")
+            page.locator("#fundFlowPeriodBtn").click()
+            page.locator('#fundFlowMenu .fund-flow-item[data-period="3d"]').click()
+            page.wait_for_timeout(80)
+            page.locator("#fundFlowPeriodBtn").click()
+            page.locator('#fundFlowMenu .fund-flow-item[data-period="1d"]').click()
+            page.wait_for_timeout(80)
+
+            page.locator("#sectorDedupBtn").click()
+            page.wait_for_timeout(80)
+            page.locator("#sectorDistBtn").click()
+            page.wait_for_timeout(80)
+            page.locator("#sectorDistBtn").click()
+            page.wait_for_timeout(80)
+            page.locator("#sectorDedupBtn").click()
+            page.wait_for_timeout(80)
+
+            # Sector -> 关联ETF jump
+            best_etf_sym = next((str(it["id"]) for it in pool_sector if it.get("best_etf")), None)
+            if not best_etf_sym:
+                fail("StressBestEtf", "no sector item with best_etf found")
+            else:
+                select_symbol(page, best_etf_sym, use_search=False)
+                page.locator("#bestEtfBtn").wait_for(state="visible", timeout=5000)
+                page.locator("#bestEtfBtn").click()
+                page.wait_for_function(
+                    "document.querySelector('#boardTabs .board-tab.active')?.dataset.board === 'etf'",
+                    timeout=8000,
+                )
+                page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+
+            # 518880 -> 原K线 jump
+            switch_board(page, "etf")
+            select_symbol(page, "518880")
+            page.locator("#underlyingBtn").wait_for(state="visible", timeout=5000)
+            page.locator("#underlyingBtn").click()
+            page.wait_for_function(
+                "document.querySelector('#boardTabs .board-tab.active')?.dataset.board === 'index'",
+                timeout=8000,
+            )
+            page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+            stress_final_board = page.locator("#boardTabs .board-tab.active").get_attribute("data-board")
+            switch_board(page, "etf")
+
+            metrics["stress_user_flow"] = {
+                "rapid_click_8": {
+                    "gaps_ms": rapid_res.get("gaps"),
+                    "last_sym": last_sym,
+                    "after": rapid_after,
+                },
+                "best_etf_jump_from": best_etf_sym,
+                "518880_underlying_jumped_to_board": stress_final_board,
+                "console_errors": len(console_errors),
+                "page_errors": len(page_errors),
+                "request_failures": len(request_failures),
+                "http_errors": len(http_errors),
+            }
+
             # ---------- 11. PWA manifest + Mobile Landscape & Portrait ----------
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"{BASE_URL}/manifest.webmanifest", timeout=5.0) as resp:
@@ -2102,12 +2354,6 @@ def run_audit() -> dict[str, Any]:
                 or mf_json.get("display") != "standalone"
             ):
                 fail("PWAManifest", metrics["pwa_manifest"])
-
-            def attach_error_listeners(pg: Page) -> None:
-                pg.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
-                pg.on("pageerror", lambda e: page_errors.append(str(e)))
-                pg.on("requestfailed", lambda r: request_failures.append(f"{r.url}: {r.failure}"))
-                pg.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
 
             # 11a. Mobile Landscape (844x390, touch + mobile)
             ctx_land = browser.new_context(viewport={"width": 844, "height": 390}, has_touch=True, is_mobile=True)
