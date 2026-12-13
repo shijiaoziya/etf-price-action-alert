@@ -1137,7 +1137,27 @@ def run_audit() -> dict[str, Any]:
                     },
                 )
 
-            # Signal multi-select: 建仓 (2) + 出货 (4) -> 全部 resets to 90
+            # Signal multi-select: 流入背离 + 流出背离 (supports empty or non-empty) -> 全部 resets to 90
+            exp_acc_cnt = sum(1 for it in pool_sector if it.get("flow_signal") == "accumulation")
+            exp_dist_cnt = sum(1 for it in pool_sector if it.get("flow_signal") == "distribution")
+            exp_both_cnt = sum(
+                1 for it in pool_sector if it.get("flow_signal") in ("accumulation", "distribution")
+            )
+            acc_btn_text = (page.locator("#sectorAccBtn").text_content() or "").strip()
+            dist_btn_text = (page.locator("#sectorDistBtn").text_content() or "").strip()
+            if (
+                f"流入背离 ({exp_acc_cnt})" not in acc_btn_text
+                or f"流出背离 ({exp_dist_cnt})" not in dist_btn_text
+            ):
+                fail(
+                    "SectorSignalLabels",
+                    {
+                        "acc_text": acc_btn_text,
+                        "dist_text": dist_btn_text,
+                        "expected_acc": exp_acc_cnt,
+                        "expected_dist": exp_dist_cnt,
+                    },
+                )
             page.locator("#sectorAccBtn").click()
             page.wait_for_timeout(150)
             sig_acc_only = len(list_dom_items(page))
@@ -1147,10 +1167,14 @@ def run_audit() -> dict[str, Any]:
             page.locator('#categoryFilters .pill[data-cat="all"]').click()
             page.wait_for_timeout(150)
             sig_reset = len(list_dom_items(page))
-            if sig_acc_only != 2 or sig_both != 4 or sig_reset != 90:
+            if sig_acc_only != exp_acc_cnt or sig_both != exp_both_cnt or sig_reset != len(pool_sector):
                 fail(
                     "SectorMultiSignal",
-                    {"acc_only": sig_acc_only, "both": sig_both, "reset": sig_reset},
+                    {
+                        "acc_only": (sig_acc_only, exp_acc_cnt),
+                        "both": (sig_both, exp_both_cnt),
+                        "reset": (sig_reset, len(pool_sector)),
+                    },
                 )
 
             # Sort bar layout: 2-row natural wrap on sector (5 buttons) & 1-row on etf (4 buttons), zero truncation/overlap
@@ -1304,7 +1328,7 @@ def run_audit() -> dict[str, Any]:
                     },
                 )
 
-            # 4) #sectorAccBtn (建仓) & #sectorDistBtn (出货) + combination with 去重
+            # 4) #sectorAccBtn (流入背离) & #sectorDistBtn (流出背离) + combination with 去重
             exp_acc_all = sorted(str(it["id"]) for it in pool_sector if it.get("flow_signal") == "accumulation")
             exp_dist_all = sorted(str(it["id"]) for it in pool_sector if it.get("flow_signal") == "distribution")
             exp_acc_dedup = sorted(
@@ -1318,27 +1342,30 @@ def run_audit() -> dict[str, Any]:
                 if it.get("dedup_keep", True) is not False and it.get("flow_signal") == "distribution"
             )
 
-            # Dedup OFF + 建仓
+            # Dedup OFF + 流入背离 (supports 0 or more)
             page.locator("#sectorAccBtn").click()
             page.wait_for_timeout(150)
             dom_acc_all = sorted(d["id"] for d in list_dom_items(page))
-            two_raf(page)
-            park_mouse(page)
-            screenshots.append({
-                "file": take_docs_shot(page, "audit_v13_ths_sector_signals.png"),
-                "desc": "同花顺行业信号筛选：去重关闭 + 建仓过滤 (2个建仓行业)",
-            })
-            # Dedup OFF + 出货 (uncheck Acc first since signals are multi-select)
+            # Dedup OFF + 流出背离 (uncheck Acc first since signals are multi-select)
             page.locator("#sectorAccBtn").click()
             page.wait_for_timeout(120)
             page.locator("#sectorDistBtn").click()
             page.wait_for_timeout(150)
             dom_dist_all = sorted(d["id"] for d in list_dom_items(page))
-            # Dedup ON + 出货
+            if dom_dist_all:
+                page.locator("#etfList .etf-item").first.click()
+                page.wait_for_timeout(250)
+            two_raf(page)
+            park_mouse(page)
+            screenshots.append({
+                "file": take_docs_shot(page, "audit_v15_flow_divergence.png"),
+                "desc": f"同花顺行业双归一化信号筛选：流入背离 ({len(exp_acc_all)}) / 流出背离 ({len(exp_dist_all)})",
+            })
+            # Dedup ON + 流出背离
             page.locator("#sectorDedupBtn").click()
             page.wait_for_timeout(150)
             dom_dist_dedup = sorted(d["id"] for d in list_dom_items(page))
-            # Dedup ON + 建仓 (uncheck Dist first)
+            # Dedup ON + 流入背离 (uncheck Dist first)
             page.locator("#sectorDistBtn").click()
             page.wait_for_timeout(120)
             page.locator("#sectorAccBtn").click()
@@ -1346,8 +1373,7 @@ def run_audit() -> dict[str, Any]:
             dom_acc_dedup = sorted(d["id"] for d in list_dom_items(page))
 
             if (
-                len(exp_acc_all) != 2
-                or len(exp_dist_all) != 2
+                (len(exp_acc_all) + len(exp_dist_all)) == 0
                 or dom_acc_dedup != exp_acc_dedup
                 or dom_dist_dedup != exp_dist_dedup
                 or dom_dist_all != exp_dist_all

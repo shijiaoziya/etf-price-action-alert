@@ -13,7 +13,11 @@ import pytest
 
 from src.data.boards import load_board_universe
 from src.data.cleaner import CANONICAL_COLUMNS, FLOAT_COLS, load_ohlcv, validate_ohlcv
-from src.pipeline.run_daily import compute_sector_flow_signals
+from src.pipeline.run_daily import (
+    _compute_norm_flow,
+    _rank_by_score,
+    compute_sector_flow_signals,
+)
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 UNIVERSE_PATH = ROOT_DIR / "config" / "etf_universe.json"
@@ -534,7 +538,19 @@ def test_sector_and_index_best_etf_attached() -> None:
 
     symbols_dir = data_dir / "symbols"
     symbols_extra_dir = data_dir / "symbols_extra"
-    required_flow_keys = ("net_1d", "net_3d", "net_5d", "net_10d", "net_20d")
+    required_flow_keys = (
+        "net_1d",
+        "net_3d",
+        "net_5d",
+        "net_10d",
+        "net_20d",
+        "norm_flow",
+        "norm_inflow_rank",
+        "norm_outflow_rank",
+        "sigma_60d",
+        "norm_ret_1d",
+        "norm_chg_rank",
+    )
 
     for b_name, exp_cnt in (("sector", 90), ("index", 31)):
         items = report.get("boards", {}).get(b_name, [])
@@ -575,6 +591,12 @@ def test_sector_and_index_best_etf_attached() -> None:
                     assert isinstance(fv, (int, float)) and not isinstance(fv, bool) and math.isfinite(fv), (
                         f"{item_id}: invalid fund_flow[{fk!r}]={fv!r}"
                     )
+                assert float(ff["sigma_60d"]) >= 0.3, f"{item_id}: sigma_60d={ff['sigma_60d']} < 0.3"
+                assert -1.0 <= float(ff["norm_flow"]) <= 1.0, (
+                    f"{item_id}: norm_flow={ff['norm_flow']} out of [-1.0, 1.0]"
+                )
+                for rk in ("norm_inflow_rank", "norm_outflow_rank", "norm_chg_rank"):
+                    assert 1 <= int(ff[rk]) <= 90, f"{item_id}: {rk}={ff[rk]} out of [1, 90]"
                 sym_path = symbols_dir / f"{item_id}.json"
                 assert sym_path.exists(), f"Missing {sym_path}"
                 with sym_path.open("r", encoding="utf-8") as sf:
@@ -657,105 +679,274 @@ def test_exported_241_symbols_scoring_invariants() -> None:
             assert sum(ma_scores) <= 2.0 + 1e-9, f"{fpath.name} [{tf}]: ma_* sum={sum(ma_scores)} > 2.0"
 
 
-def _make_neutral_90_latest() -> dict[str, dict[str, float | int]]:
+def _make_neutral_90_latest(
+    change_pct: float = 0.5,
+    sigma_60d: float = 1.0,
+) -> dict[str, dict[str, float | int]]:
     """Build 90 neutral sector flow records so top25 == 22 and top30 == 27."""
     return {
         f"88{i:04d}": {
             "net_1d": 0.0,
-            "inflow_rank": 45,
-            "outflow_rank": 45,
-            "change_pct": 0.5,
+            "inflow_1d": 100.0,
+            "outflow_1d": 100.0,
+            "change_pct": change_pct,
+            "sigma_60d": sigma_60d,
         }
         for i in range(1, 91)
     }
 
 
 def test_compute_sector_flow_signals_rules_and_exclusion() -> None:
-    """Verify Rule A (single-day contrarian), Rule B (5-day persistence), and strict mutual exclusion."""
-    # --- Rule A: single-day contrarian (top25 == 22 for 90 sectors) ---
-    latest_a = _make_neutral_90_latest()
-    # Accumulation positive: change_pct == 0.0 and -0.5 with inflow_rank <= 22 & net_1d > 0
-    latest_a["880001"] = {"net_1d": 5.0, "inflow_rank": 22, "outflow_rank": 69, "change_pct": 0.0}
-    latest_a["880002"] = {"net_1d": 3.0, "inflow_rank": 10, "outflow_rank": 80, "change_pct": -0.5}
-    # Accumulation negative: change_pct == 0.1 (> 0) or inflow_rank == 23 (> 22)
-    latest_a["880003"] = {"net_1d": 5.0, "inflow_rank": 22, "outflow_rank": 69, "change_pct": 0.1}
-    latest_a["880004"] = {"net_1d": 5.0, "inflow_rank": 23, "outflow_rank": 68, "change_pct": -0.5}
-    # Distribution mirror: outflow_rank <= 22 & net_1d < 0 & change_pct >= 0.0
-    latest_a["880005"] = {"net_1d": -4.0, "inflow_rank": 69, "outflow_rank": 22, "change_pct": 0.0}
-    latest_a["880006"] = {"net_1d": -6.0, "inflow_rank": 80, "outflow_rank": 5, "change_pct": 0.5}
-    # Distribution negative: change_pct == -0.1 (< 0) or outflow_rank == 23 (> 22)
-    latest_a["880007"] = {"net_1d": -4.0, "inflow_rank": 69, "outflow_rank": 22, "change_pct": -0.1}
-    latest_a["880008"] = {"net_1d": -4.0, "inflow_rank": 68, "outflow_rank": 23, "change_pct": 0.5}
+    """Verify double normalization, single-day & 5-day (sqrt(N)) rules, and strict mutual exclusion."""
+    # --- 1. Flow normalization: small turnover high ratio > large turnover low ratio ---
+    small_nf = _compute_norm_flow(3.0, 18.0, 15.0)  # +3 / 33 = +9.09%
+    large_nf = _compute_norm_flow(10.0, 505.0, 495.0)  # +10 / 1000 = +1.00%
+    assert small_nf == pytest.approx(3.0 / 33.0, rel=1e-6)
+    assert large_nf == pytest.approx(0.01, rel=1e-6)
+    assert small_nf > large_nf
 
-    sig_a = compute_sector_flow_signals([], latest_a)
-    assert sig_a["880001"]["flow_signal"] == "accumulation"
-    assert sig_a["880002"]["flow_signal"] == "accumulation"
-    assert sig_a["880003"]["flow_signal"] is None
-    assert sig_a["880004"]["flow_signal"] is None
-    assert sig_a["880005"]["flow_signal"] == "distribution"
-    assert sig_a["880006"]["flow_signal"] == "distribution"
-    assert sig_a["880007"]["flow_signal"] is None
-    assert sig_a["880008"]["flow_signal"] is None
+    latest_flow = _make_neutral_90_latest(change_pct=1.0, sigma_60d=1.0)
+    # Place 21 sectors with +5% norm_flow (ranks 1..21) so small_nf (+9.09%) is rank 1 <= 22,
+    # while large_nf (+1.0%) is rank 23 > 22.
+    for i in range(10, 31):
+        latest_flow[f"88{i:04d}"] = {
+            "net_1d": 5.0,
+            "inflow_1d": 52.5,
+            "outflow_1d": 47.5,  # norm_flow = +0.05
+            "change_pct": 1.2,
+            "sigma_60d": 1.0,
+        }
+    latest_flow["880001"] = {
+        "net_1d": 3.0,
+        "inflow_1d": 18.0,
+        "outflow_1d": 15.0,  # +9.09% -> norm_inflow_rank == 1 <= 22
+        "change_pct": 0.4,
+        "sigma_60d": 1.0,  # +0.4sigma -> norm_chg_rank > 45
+    }
+    latest_flow["880002"] = {
+        "net_1d": 10.0,
+        "inflow_1d": 505.0,
+        "outflow_1d": 495.0,  # +1.00% -> norm_inflow_rank == 23 > 22
+        "change_pct": 0.4,
+        "sigma_60d": 1.0,
+    }
+    nf_ranks = _rank_by_score(
+        [
+            (
+                c,
+                _compute_norm_flow(
+                    float(rec["net_1d"]),
+                    float(rec["inflow_1d"]),
+                    float(rec["outflow_1d"]),
+                ),
+            )
+            for c, rec in latest_flow.items()
+        ],
+        descending=True,
+    )
+    assert nf_ranks["880001"] < nf_ranks["880002"]
+    assert nf_ranks["880001"] <= 22 < nf_ranks["880002"]
+    sig_flow = compute_sector_flow_signals([], latest_flow)
+    assert sig_flow["880001"]["flow_signal"] == "accumulation"
+    assert sig_flow["880002"]["flow_signal"] is None
 
-    # --- Rule B: 5-day persistence (4/5 days in top 30% == rank <= 27, 5d compound return cap ±2.5%) ---
-    # Daily pct chosen so Rule A is NOT triggered on latest day while 5d compound matches +1.8%, +5.0%, -1.8%, -5.0%
-    r_acc_ok = ((1.018 ** 0.2) - 1.0) * 100.0
-    r_acc_hi = ((1.050 ** 0.2) - 1.0) * 100.0
-    r_dist_ok = ((0.982 ** 0.2) - 1.0) * 100.0
-    r_dist_lo = ((0.950 ** 0.2) - 1.0) * 100.0
+    # --- 2. Volatility normalization: low-vol +1.2% (+2.0sigma) > high-vol +1.5% (+0.5sigma) ---
+    latest_vol = _make_neutral_90_latest(change_pct=1.0, sigma_60d=1.0)
+    latest_vol["880001"] = {
+        "net_1d": 1.0,
+        "inflow_1d": 55.0,
+        "outflow_1d": 45.0,
+        "change_pct": 1.2,
+        "sigma_60d": 0.6,  # +2.0sigma
+    }
+    latest_vol["880002"] = {
+        "net_1d": 1.0,
+        "inflow_1d": 55.0,
+        "outflow_1d": 45.0,
+        "change_pct": 1.5,
+        "sigma_60d": 3.0,  # +0.5sigma
+    }
+    sig_vol = compute_sector_flow_signals([], latest_vol)
+    assert sig_vol["880001"]["norm_chg_rank"] < sig_vol["880002"]["norm_chg_rank"]
+    assert sig_vol["880001"]["chg_rank"] > sig_vol["880002"]["chg_rank"]
 
-    latest_b = _make_neutral_90_latest()
-    # Keep latest day out of Rule A (change_pct > 0 for acc, < 0 for dist)
-    latest_b["880011"] = {"net_1d": 2.0, "inflow_rank": 27, "outflow_rank": 64, "change_pct": r_acc_ok}
-    latest_b["880012"] = {"net_1d": 2.0, "inflow_rank": 27, "outflow_rank": 64, "change_pct": r_acc_hi}
-    latest_b["880013"] = {"net_1d": -2.0, "inflow_rank": 64, "outflow_rank": 27, "change_pct": r_dist_ok}
-    latest_b["880014"] = {"net_1d": -2.0, "inflow_rank": 64, "outflow_rank": 27, "change_pct": r_dist_lo}
-    # Conflict case for strict mutual exclusion: Rule B accumulation (4/5 days top30, +1.8%) + Rule A distribution
-    latest_b["880015"] = {"net_1d": -3.0, "inflow_rank": 70, "outflow_rank": 10, "change_pct": 0.2}
+    # --- 3. Rule A (all-up day): norm_inflow_rank <= 22 & norm_chg_rank > 45 -> accumulation ---
+    latest_up = _make_neutral_90_latest(change_pct=1.0, sigma_60d=1.0)  # +1.0sigma
+    # 21 fillers with norm_flow=+0.08 and +2.0sigma so ranks 1..22 are top25 and +0.5sigma is in bottom half
+    for i in range(10, 31):
+        latest_up[f"88{i:04d}"] = {
+            "net_1d": 8.0,
+            "inflow_1d": 54.0,
+            "outflow_1d": 46.0,
+            "change_pct": 2.0,
+            "sigma_60d": 1.0,
+        }
+    # 880001: rank 1 <= 22, norm_ret_1d = +0.5sigma (rank > 45) -> accumulation
+    latest_up["880001"] = {
+        "net_1d": 10.0,
+        "inflow_1d": 55.0,
+        "outflow_1d": 45.0,
+        "change_pct": 0.5,
+        "sigma_60d": 1.0,
+    }
+    # 880002: rank 23 > 22, +0.5sigma -> None
+    latest_up["880002"] = {
+        "net_1d": 5.0,
+        "inflow_1d": 52.5,
+        "outflow_1d": 47.5,
+        "change_pct": 0.5,
+        "sigma_60d": 1.0,
+    }
+    # 880003: rank 2 <= 22, +2.5sigma (norm_chg_rank <= 45) -> None
+    latest_up["880003"] = {
+        "net_1d": 9.0,
+        "inflow_1d": 54.5,
+        "outflow_1d": 45.5,
+        "change_pct": 2.5,
+        "sigma_60d": 1.0,
+    }
+    sig_up = compute_sector_flow_signals([], latest_up)
+    assert sig_up["880001"]["flow_signal"] == "accumulation"
+    assert sig_up["880001"]["flow_signal_reason"].startswith("一日·")
+    assert sig_up["880001"]["norm_chg_rank"] > 45
+    assert sig_up["880002"]["flow_signal"] is None
+    assert sig_up["880003"]["flow_signal"] is None
+    assert sig_up["880003"]["norm_chg_rank"] <= 45
+
+    # --- 4. Rule A (all-down day): norm_outflow_rank <= 22 & norm_chg_rank <= 45 -> distribution ---
+    latest_dn = _make_neutral_90_latest(change_pct=-1.0, sigma_60d=1.0)  # -1.0sigma
+    for i in range(10, 31):
+        latest_dn[f"88{i:04d}"] = {
+            "net_1d": -8.0,
+            "inflow_1d": 46.0,
+            "outflow_1d": 54.0,
+            "change_pct": -2.0,
+            "sigma_60d": 1.0,
+        }
+    # 880001: norm_outflow_rank == 1 <= 22, norm_ret_1d = -0.3sigma (norm_chg_rank <= 45) -> distribution
+    latest_dn["880001"] = {
+        "net_1d": -10.0,
+        "inflow_1d": 45.0,
+        "outflow_1d": 55.0,
+        "change_pct": -0.3,
+        "sigma_60d": 1.0,
+    }
+    # 880002: norm_outflow_rank == 23 > 22 -> None
+    latest_dn["880002"] = {
+        "net_1d": -5.0,
+        "inflow_1d": 47.5,
+        "outflow_1d": 52.5,
+        "change_pct": -0.3,
+        "sigma_60d": 1.0,
+    }
+    # 880003: norm_outflow_rank == 2 <= 22, -2.5sigma (norm_chg_rank > 45) -> None
+    latest_dn["880003"] = {
+        "net_1d": -9.0,
+        "inflow_1d": 45.5,
+        "outflow_1d": 54.5,
+        "change_pct": -2.5,
+        "sigma_60d": 1.0,
+    }
+    sig_dn = compute_sector_flow_signals([], latest_dn)
+    assert sig_dn["880001"]["flow_signal"] == "distribution"
+    assert sig_dn["880001"]["flow_signal_reason"].startswith("一日·")
+    assert sig_dn["880001"]["norm_chg_rank"] <= 45
+    assert sig_dn["880002"]["flow_signal"] is None
+    assert sig_dn["880003"]["flow_signal"] is None
+    assert sig_dn["880003"]["norm_chg_rank"] > 45
+
+    # --- 5. Rule B: 5-day persistence (4/5 days in top 30% + sqrt(N) scaled cum rank) & mutual exclusion ---
+    # 880011: 4/5 days norm_inflow_rank <= 27, 5d cum_ret=+1.0% with sigma=2.0 -> norm_ret_5d=+0.2236 (bottom half) -> accumulation
+    # 880012: 4/5 days norm_inflow_rank <= 27, 5d cum_ret=+1.0% with sigma=0.3 -> norm_ret_5d=+1.4907 (top half) -> None (sqrt(N) scaling)
+    # 880013: 4/5 days norm_outflow_rank <= 27, 5d cum_ret=+2.5% with sigma=2.0 -> norm_ret_5d=+0.5590 (top half) -> distribution
+    # 880014: 4/5 days norm_outflow_rank <= 27, 5d cum_ret=-3.0% with sigma=0.5 -> norm_ret_5d=-2.6833 (bottom half) -> None
+    # 880015: 3/5 days norm_inflow_rank <= 27 (< ceil(0.75*5)=4) -> None
+    # 880016: conflict: Rule B accumulation (4/5 days top30 inflow, bottom half cum) + Rule A distribution (norm_flow < 0) -> distribution
+    # 880017: conflict: Rule B distribution (4/5 days top30 outflow, top half cum) + Rule A accumulation (norm_flow > 0) -> accumulation
+    latest_b = _make_neutral_90_latest(change_pct=0.2, sigma_60d=1.0)
+    # Place 25 sectors with +0.05 and 25 with -0.05 on latest_b so +/-0.02 ranks outside top25 (> 22)
+    for i in range(20, 45):
+        latest_b[f"88{i:04d}"] = {"norm_flow": 0.05, "change_pct": 0.2, "sigma_60d": 1.0}
+    for i in range(45, 70):
+        latest_b[f"88{i:04d}"] = {"norm_flow": -0.05, "change_pct": 0.2, "sigma_60d": 1.0}
+    latest_b["880011"] = {"norm_flow": 0.02, "change_pct": 0.2, "sigma_60d": 2.0}
+    latest_b["880012"] = {"norm_flow": 0.02, "change_pct": 0.2, "sigma_60d": 0.3}
+    latest_b["880013"] = {"norm_flow": -0.02, "change_pct": 0.495, "sigma_60d": 2.0}
+    latest_b["880014"] = {"norm_flow": -0.02, "change_pct": -0.6, "sigma_60d": 0.5}
+    latest_b["880015"] = {"norm_flow": 0.02, "change_pct": 0.2, "sigma_60d": 2.0}
+    latest_b["880016"] = {"norm_flow": -0.10, "change_pct": 0.8, "sigma_60d": 2.0}
+    latest_b["880017"] = {"norm_flow": 0.10, "change_pct": -0.8, "sigma_60d": 2.0}
+
+    r_1p0 = ((1.010 ** 0.2) - 1.0) * 100.0
+    r_2p5 = ((1.025 ** 0.2) - 1.0) * 100.0
+    r_m30 = ((0.970 ** 0.2) - 1.0) * 100.0
 
     history_5d: list[dict[str, object]] = []
     for day_idx in range(5):
         in_hit = day_idx < 4
+        hit_3 = day_idx < 3
         by_code = {
-            "880011": {
-                "net_1d": 2.0 if in_hit else -0.1,
-                "inflow_rank": 27 if in_hit else 60,
-                "outflow_rank": 64 if in_hit else 40,
-                "change_pct": r_acc_ok,
-            },
-            "880012": {
-                "net_1d": 2.0 if in_hit else -0.1,
-                "inflow_rank": 27 if in_hit else 60,
-                "outflow_rank": 64 if in_hit else 40,
-                "change_pct": r_acc_hi,
-            },
-            "880013": {
-                "net_1d": -2.0 if in_hit else 0.1,
-                "inflow_rank": 64 if in_hit else 40,
-                "outflow_rank": 27 if in_hit else 60,
-                "change_pct": r_dist_ok,
-            },
-            "880014": {
-                "net_1d": -2.0 if in_hit else 0.1,
-                "inflow_rank": 64 if in_hit else 40,
-                "outflow_rank": 27 if in_hit else 60,
-                "change_pct": r_dist_lo,
-            },
-            "880015": (
-                {"net_1d": -3.0, "inflow_rank": 70, "outflow_rank": 10, "change_pct": 0.2}
-                if day_idx == 4
-                else {"net_1d": 2.5, "inflow_rank": 15, "outflow_rank": 75, "change_pct": 0.2}
-            ),
+            f"88{i:04d}": {
+                "norm_flow": 0.0,
+                "norm_inflow_rank": 45,
+                "norm_outflow_rank": 45,
+                "change_pct": 0.2,
+            }
+            for i in range(1, 91)
         }
+        by_code["880011"] = {
+            "norm_flow": 0.05 if in_hit else -0.01,
+            "norm_inflow_rank": 27 if in_hit else 60,
+            "norm_outflow_rank": 64 if in_hit else 40,
+            "change_pct": r_1p0,
+        }
+        by_code["880012"] = {
+            "norm_flow": 0.05 if in_hit else -0.01,
+            "norm_inflow_rank": 27 if in_hit else 60,
+            "norm_outflow_rank": 64 if in_hit else 40,
+            "change_pct": r_1p0,
+        }
+        by_code["880013"] = {
+            "norm_flow": -0.05 if in_hit else 0.01,
+            "norm_inflow_rank": 64 if in_hit else 40,
+            "norm_outflow_rank": 27 if in_hit else 60,
+            "change_pct": r_2p5,
+        }
+        by_code["880014"] = {
+            "norm_flow": -0.05 if in_hit else 0.01,
+            "norm_inflow_rank": 64 if in_hit else 40,
+            "norm_outflow_rank": 27 if in_hit else 60,
+            "change_pct": r_m30,
+        }
+        by_code["880015"] = {
+            "norm_flow": 0.05 if hit_3 else -0.01,
+            "norm_inflow_rank": 27 if hit_3 else 60,
+            "norm_outflow_rank": 64 if hit_3 else 40,
+            "change_pct": r_1p0,
+        }
+        by_code["880016"] = (
+            {"norm_flow": -0.10, "norm_inflow_rank": 85, "norm_outflow_rank": 5, "change_pct": 0.2}
+            if day_idx == 4
+            else {"norm_flow": 0.06, "norm_inflow_rank": 15, "norm_outflow_rank": 75, "change_pct": 0.0}
+        )
+        by_code["880017"] = (
+            {"norm_flow": 0.10, "norm_inflow_rank": 5, "norm_outflow_rank": 85, "change_pct": -0.8}
+            if day_idx == 4
+            else {"norm_flow": -0.06, "norm_inflow_rank": 75, "norm_outflow_rank": 15, "change_pct": 0.8}
+        )
         history_5d.append({"date": f"2026-12-0{day_idx + 1}", "by_code": by_code})
 
     sig_b = compute_sector_flow_signals(history_5d, latest_b)
     assert sig_b["880011"]["flow_signal"] == "accumulation"
+    assert sig_b["880011"]["flow_signal_reason"].startswith("5日4天前30%·")
     assert sig_b["880012"]["flow_signal"] is None
     assert sig_b["880013"]["flow_signal"] == "distribution"
+    assert sig_b["880013"]["flow_signal_reason"].startswith("5日4天前30%·")
     assert sig_b["880014"]["flow_signal"] is None
-    # Strict mutual exclusion: latest net_1d < 0 adjudicates conflict to distribution (single value, never both)
-    assert sig_b["880015"]["flow_signal"] == "distribution"
+    assert sig_b["880015"]["flow_signal"] is None
+    # Strict mutual exclusion: adjudicated by latest norm_flow sign
+    assert sig_b["880016"]["flow_signal"] == "distribution"
+    assert sig_b["880017"]["flow_signal"] == "accumulation"
     for rec in sig_b.values():
         assert rec["flow_signal"] in (None, "accumulation", "distribution")
 

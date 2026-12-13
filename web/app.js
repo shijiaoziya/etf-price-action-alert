@@ -1634,8 +1634,8 @@
       }
       parts.push(
         `<button class="pill dedup-toggle-btn${state.sectorDedup ? ' active' : ''}" id="sectorDedupBtn" data-filter-role="dedup" type="button" title="隐藏日收益率相关性≥0.92的同质细分行业">去重</button>`,
-        `<button class="pill signal-pill signal-acc${state.sectorSignals.has('accumulation') ? ' active' : ''}" id="sectorAccBtn" data-signal="accumulation" type="button" title="当日逆势建仓或多日持续流入（资金快照 ${snapDays} 天）">建仓 (${accCount})</button>`,
-        `<button class="pill signal-pill signal-dist${state.sectorSignals.has('distribution') ? ' active' : ''}" id="sectorDistBtn" data-signal="distribution" type="button" title="当日逆势出货或多日持续流出（资金快照 ${snapDays} 天）">出货 (${distCount})</button>`,
+        `<button class="pill signal-pill signal-acc${state.sectorSignals.has('accumulation') ? ' active' : ''}" id="sectorAccBtn" data-signal="accumulation" type="button" title="归一化净流入占比前25%且波动率归一化涨幅后一半，或多日持续前30%且累计波幅后一半（快照 ${snapDays} 天）">流入背离 (${accCount})</button>`,
+        `<button class="pill signal-pill signal-dist${state.sectorSignals.has('distribution') ? ' active' : ''}" id="sectorDistBtn" data-signal="distribution" type="button" title="归一化净流出占比前25%且波动率归一化涨幅前一半，或多日持续前30%且累计波幅前一半（快照 ${snapDays} 天）">流出背离 (${distCount})</button>`,
       );
     }
 
@@ -2011,8 +2011,8 @@
       }
       const accBtn = document.getElementById('sectorAccBtn');
       const distBtn = document.getElementById('sectorDistBtn');
-      if (accBtn) accBtn.textContent = `建仓 (${accCount})`;
-      if (distBtn) distBtn.textContent = `出货 (${distCount})`;
+      if (accBtn) accBtn.textContent = `流入背离 (${accCount})`;
+      if (distBtn) distBtn.textContent = `流出背离 (${distCount})`;
     }
 
     const filtered = state.board === 'sector' && state.sectorSignals.size > 0
@@ -2104,11 +2104,24 @@
       let signalBadgeHtml = '';
       if (state.board === 'sector' && (item.flow_signal === 'accumulation' || item.flow_signal === 'distribution')) {
         const isAcc = item.flow_signal === 'accumulation';
-        const prefix = isAcc ? '建仓' : '出货';
+        const prefix = isAcc ? '流入背离' : '流出背离';
         const reason = String(item.flow_signal_reason || '').trim();
         const shortReason = reason.startsWith('当日逆势') ? '当日逆势' : reason;
         const label = shortReason ? `${prefix}·${shortReason}` : prefix;
-        const titleAttr = reason ? ` title="${escapeHtml(reason)}"` : '';
+        const titleParts = [];
+        if (reason) titleParts.push(reason);
+        const ff = item.fund_flow;
+        if (ff && ff.norm_flow !== null && ff.norm_flow !== undefined && ff.norm_ret_1d !== null && ff.norm_ret_1d !== undefined) {
+          const nf = Number(ff.norm_flow);
+          const nr = Number(ff.norm_ret_1d);
+          if (Number.isFinite(nf) && Number.isFinite(nr)) {
+            const pct = `${nf > 0 ? '+' : ''}${(nf * 100).toFixed(1)}`;
+            const sigma = `${nr > 0 ? '+' : ''}${nr.toFixed(2)}`;
+            titleParts.push(`净流入占比 ${pct}% · 波动涨幅 ${sigma}σ`);
+          }
+        }
+        const titleText = titleParts.join(' | ');
+        const titleAttr = titleText ? ` title="${escapeHtml(titleText)}"` : '';
         signalBadgeHtml = `<span class="signal-badge ${isAcc ? 'acc' : 'dist'}"${titleAttr}>${escapeHtml(label)}</span>`;
       }
       const extraBadgeHtml = item.in_pool === false ? '<span class="extra-badge">库外</span>' : '';

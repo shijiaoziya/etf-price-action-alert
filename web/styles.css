@@ -662,7 +662,8 @@ html, body {
 .etf-code-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: wrap;
+  gap: 3px 5px;
   min-width: 0;
 }
 
@@ -1047,7 +1048,7 @@ html, body {
   padding: 0 4px;
   border-radius: 3px;
   white-space: nowrap;
-  max-width: 82px;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
 }

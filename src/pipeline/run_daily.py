@@ -533,11 +533,60 @@ def _attach_best_etf_to_boards(
     return matched_counts
 
 
+def _compute_norm_flow(
+    net_1d: float,
+    inflow_1d: float | None,
+    outflow_1d: float | None,
+) -> float:
+    """Normalize net_1d by total turnover (inflow_1d + outflow_1d) to remove sector size bias."""
+    total_io = (float(inflow_1d) if inflow_1d is not None else 0.0) + (
+        float(outflow_1d) if outflow_1d is not None else 0.0
+    )
+    if total_io > 0.0:
+        return float(net_1d) / max(total_io, 1e-6)
+    if float(net_1d) == 0.0:
+        return 0.0
+    return float(net_1d) / max(abs(float(net_1d)), 1e-6)
+
+
+def _compute_sigma_60d(item: dict[str, Any]) -> float:
+    """Compute 60-day daily return std (%) with a 0.3% floor from cached 1d bars."""
+    bars = ((item.get("timeframes") or {}).get("1d") or {}).get("bars") or []
+    closes: list[float] = []
+    for bar in bars[-61:]:
+        if isinstance(bar, dict) and bar.get("close") is not None:
+            closes.append(float(bar["close"]))
+    ret_pct = [
+        (closes[i] / closes[i - 1] - 1.0) * 100.0
+        for i in range(1, len(closes))
+        if closes[i - 1] > 0.0
+    ][-60:]
+    if len(ret_pct) < 2:
+        return 0.3
+    mean = sum(ret_pct) / len(ret_pct)
+    var = sum((r - mean) ** 2 for r in ret_pct) / (len(ret_pct) - 1)
+    return max(math.sqrt(var), 0.3)
+
+
+def _rank_by_score(items: list[tuple[str, float]], descending: bool = True) -> dict[str, int]:
+    """Rank (code, score) pairs 1..N with code ascending as tie-breaker."""
+    sorted_items = sorted(
+        items,
+        key=lambda kv: (-kv[1] if descending else kv[1], kv[0]),
+    )
+    return {code: idx for idx, (code, _) in enumerate(sorted_items, start=1)}
+
+
 def compute_sector_flow_signals(
     history_days: list[dict[str, Any]],
     latest_by_code: dict[str, dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
-    """Compute mutually-exclusive 'accumulation' / 'distribution' signals for THS sectors."""
+    """Compute mutually-exclusive 'accumulation' / 'distribution' divergence signals for THS sectors.
+
+    Uses double-normalized cross-sectional ranks:
+    - norm_flow = net_1d / (inflow_1d + outflow_1d) -> norm_inflow_rank / norm_outflow_rank
+    - norm_ret_1d = change_pct / sigma_60d -> norm_chg_rank (and norm_ret_Nd -> norm_cum_chg_rank)
+    """
     total = len(latest_by_code)
     if total == 0:
         return {}
@@ -545,85 +594,205 @@ def compute_sector_flow_signals(
     top25 = max(1, int(round(0.25 * total)))
     top30 = max(1, int(round(0.30 * total)))
 
+    # Resolve or backfill normalized metrics for latest_by_code
+    norm_flow_by_code: dict[str, float] = {}
+    norm_ret_1d_by_code: dict[str, float] = {}
+    raw_chg_for_rank: list[tuple[str, float]] = []
+    for code, latest in latest_by_code.items():
+        if latest.get("norm_flow") is not None:
+            norm_flow_by_code[code] = float(latest["norm_flow"])
+        elif latest.get("net_1d") is not None:
+            norm_flow_by_code[code] = _compute_norm_flow(
+                float(latest["net_1d"]),
+                latest.get("inflow_1d"),
+                latest.get("outflow_1d"),
+            )
+
+        if latest.get("norm_ret_1d") is not None:
+            norm_ret_1d_by_code[code] = float(latest["norm_ret_1d"])
+        elif latest.get("change_pct") is not None:
+            sigma = (
+                max(float(latest["sigma_60d"]), 0.3)
+                if latest.get("sigma_60d") is not None
+                else 1.0
+            )
+            norm_ret_1d_by_code[code] = float(latest["change_pct"]) / sigma
+
+        raw_chg_for_rank.append(
+            (
+                code,
+                float(latest["change_pct"]) if latest.get("change_pct") is not None else float("-inf"),
+            )
+        )
+
+    chg_rank_by_code = _rank_by_score(raw_chg_for_rank, descending=True)
+
+    if all(latest.get("norm_inflow_rank") is not None for latest in latest_by_code.values()):
+        norm_inflow_rank_by_code = {
+            c: int(latest["norm_inflow_rank"]) for c, latest in latest_by_code.items()
+        }
+    else:
+        norm_inflow_rank_by_code = _rank_by_score(
+            [(c, norm_flow_by_code.get(c, float("-inf"))) for c in latest_by_code],
+            descending=True,
+        )
+
+    if all(latest.get("norm_outflow_rank") is not None for latest in latest_by_code.values()):
+        norm_outflow_rank_by_code = {
+            c: int(latest["norm_outflow_rank"]) for c, latest in latest_by_code.items()
+        }
+    else:
+        norm_outflow_rank_by_code = _rank_by_score(
+            [(c, norm_flow_by_code.get(c, float("inf"))) for c in latest_by_code],
+            descending=False,
+        )
+
+    if all(latest.get("norm_chg_rank") is not None for latest in latest_by_code.values()):
+        norm_chg_rank_by_code = {
+            c: int(latest["norm_chg_rank"]) for c, latest in latest_by_code.items()
+        }
+    else:
+        norm_chg_rank_by_code = _rank_by_score(
+            [(c, norm_ret_1d_by_code.get(c, float("-inf"))) for c in latest_by_code],
+            descending=True,
+        )
+
     recent_days = history_days[-5:] if history_days else []
     n_days = len(recent_days)
-    code_hist: dict[str, list[dict[str, Any]]] = {}
+    min_hits = math.ceil(0.75 * n_days) if n_days >= 3 else 0
+    acc_hits_by_code: dict[str, int] = {c: 0 for c in latest_by_code}
+    dist_hits_by_code: dict[str, int] = {c: 0 for c in latest_by_code}
+    cum_factor_by_code: dict[str, float] = {c: 1.0 for c in latest_by_code}
+    has_chg_by_code: dict[str, bool] = {c: False for c in latest_by_code}
+
     if n_days >= 3:
         for day in recent_days:
+            day_recs: dict[str, dict[str, Any]] = {}
             day_items = day.get("items")
             if isinstance(day_items, list):
                 for rec in day_items:
                     c = str(rec.get("code") or "")
                     if c:
-                        code_hist.setdefault(c, []).append(rec)
+                        day_recs[c] = rec
             elif isinstance(day.get("by_code"), dict):
                 for c, rec in day["by_code"].items():
-                    code_hist.setdefault(str(c), []).append(rec)
+                    day_recs[str(c)] = rec
 
-    min_hits = math.ceil(0.75 * n_days) if n_days >= 3 else 0
+            day_norm_flow: dict[str, float] = {}
+            for c, rec in day_recs.items():
+                if rec.get("norm_flow") is not None:
+                    day_norm_flow[c] = float(rec["norm_flow"])
+                elif rec.get("net_1d") is not None:
+                    day_norm_flow[c] = _compute_norm_flow(
+                        float(rec["net_1d"]),
+                        rec.get("inflow_1d"),
+                        rec.get("outflow_1d"),
+                    )
+
+            if day_recs and all(r.get("norm_inflow_rank") is not None for r in day_recs.values()):
+                day_in_rank = {c: int(r["norm_inflow_rank"]) for c, r in day_recs.items()}
+            else:
+                day_in_rank = _rank_by_score(list(day_norm_flow.items()), descending=True)
+
+            if day_recs and all(r.get("norm_outflow_rank") is not None for r in day_recs.values()):
+                day_out_rank = {c: int(r["norm_outflow_rank"]) for c, r in day_recs.items()}
+            else:
+                day_out_rank = _rank_by_score(list(day_norm_flow.items()), descending=False)
+
+            for code in latest_by_code:
+                rec = day_recs.get(code)
+                if rec is None:
+                    continue
+                chg = rec.get("change_pct")
+                if chg is not None:
+                    cum_factor_by_code[code] *= 1.0 + float(chg) / 100.0
+                    has_chg_by_code[code] = True
+                nf = day_norm_flow.get(code)
+                r_in = day_in_rank.get(code)
+                r_out = day_out_rank.get(code)
+                if nf is not None and r_in is not None and r_in <= top30 and nf > 0.0:
+                    acc_hits_by_code[code] += 1
+                if nf is not None and r_out is not None and r_out <= top30 and nf < 0.0:
+                    dist_hits_by_code[code] += 1
+
+    norm_ret_nd_by_code: dict[str, float] = {}
+    if n_days >= 3:
+        sqrt_n = math.sqrt(n_days)
+        for code, latest in latest_by_code.items():
+            if not has_chg_by_code[code]:
+                continue
+            cum_ret_nd = (cum_factor_by_code[code] - 1.0) * 100.0
+            sigma = (
+                max(float(latest["sigma_60d"]), 0.3)
+                if latest.get("sigma_60d") is not None
+                else 1.0
+            )
+            norm_ret_nd_by_code[code] = cum_ret_nd / (sigma * sqrt_n)
+
+    m_cum = len(norm_ret_nd_by_code)
+    norm_cum_chg_rank_by_code = _rank_by_score(list(norm_ret_nd_by_code.items()), descending=True)
+
     signals: dict[str, dict[str, Any]] = {}
 
     for code, latest in latest_by_code.items():
-        net_1d = latest.get("net_1d")
-        inflow_rank = latest.get("inflow_rank")
-        outflow_rank = latest.get("outflow_rank")
+        norm_flow = norm_flow_by_code.get(code)
+        norm_inflow_rank = norm_inflow_rank_by_code.get(code)
+        norm_outflow_rank = norm_outflow_rank_by_code.get(code)
+        norm_chg_rank = norm_chg_rank_by_code.get(code)
         change_pct = latest.get("change_pct")
+        chg_rank = chg_rank_by_code[code]
 
         acc_reason: str | None = None
         dist_reason: str | None = None
 
-        # Rule A: single-day contrarian
+        # Rule A: single-day double-normalized divergence
         if (
-            inflow_rank is not None
-            and net_1d is not None
+            norm_inflow_rank is not None
+            and norm_flow is not None
             and change_pct is not None
-            and int(inflow_rank) <= top25
-            and float(net_1d) > 0.0
-            and float(change_pct) <= 0.0
+            and norm_chg_rank is not None
+            and norm_inflow_rank <= top25
+            and norm_flow > 0.0
+            and norm_chg_rank > total // 2
         ):
-            acc_reason = f"当日逆势(流#{int(inflow_rank)})"
+            acc_reason = f"一日·占#{norm_inflow_rank}/波#{norm_chg_rank}"
 
         if (
-            outflow_rank is not None
-            and net_1d is not None
+            norm_outflow_rank is not None
+            and norm_flow is not None
             and change_pct is not None
-            and int(outflow_rank) <= top25
-            and float(net_1d) < 0.0
-            and float(change_pct) >= 0.0
+            and norm_chg_rank is not None
+            and norm_outflow_rank <= top25
+            and norm_flow < 0.0
+            and norm_chg_rank <= (total + 1) // 2
         ):
-            dist_reason = f"当日逆势(出#{int(outflow_rank)})"
+            dist_reason = f"一日·出#{norm_outflow_rank}/波#{norm_chg_rank}"
 
-        # Rule B: multi-day persistence (3 <= N <= 5)
+        # Rule B: multi-day persistence double-normalized divergence (3 <= N <= 5)
         if n_days >= 3:
-            records = code_hist.get(code, [])
-            cum_factor = 1.0
-            has_chg = False
-            acc_hits = 0
-            dist_hits = 0
-            for rec in records:
-                chg = rec.get("change_pct")
-                if chg is not None:
-                    cum_factor *= 1.0 + float(chg) / 100.0
-                    has_chg = True
-                r_net = rec.get("net_1d")
-                r_in = rec.get("inflow_rank")
-                r_out = rec.get("outflow_rank")
-                if r_in is not None and r_net is not None and int(r_in) <= top30 and float(r_net) > 0.0:
-                    acc_hits += 1
-                if r_out is not None and r_net is not None and int(r_out) <= top30 and float(r_net) < 0.0:
-                    dist_hits += 1
+            acc_hits = acc_hits_by_code[code]
+            dist_hits = dist_hits_by_code[code]
+            norm_cum_chg_rank = norm_cum_chg_rank_by_code.get(code)
+            if (
+                acc_reason is None
+                and acc_hits >= min_hits
+                and norm_cum_chg_rank is not None
+                and norm_cum_chg_rank > m_cum // 2
+            ):
+                acc_reason = f"{n_days}日{acc_hits}天前30%·波#{norm_cum_chg_rank}"
+            if (
+                dist_reason is None
+                and dist_hits >= min_hits
+                and norm_cum_chg_rank is not None
+                and norm_cum_chg_rank <= (m_cum + 1) // 2
+            ):
+                dist_reason = f"{n_days}日{dist_hits}天前30%·波#{norm_cum_chg_rank}"
 
-            cum_pct = (cum_factor - 1.0) * 100.0 if has_chg else None
-            if acc_reason is None and acc_hits >= min_hits and cum_pct is not None and cum_pct <= 2.5:
-                acc_reason = f"{n_days}日{acc_hits}天前30%"
-            if dist_reason is None and dist_hits >= min_hits and cum_pct is not None and cum_pct >= -2.5:
-                dist_reason = f"{n_days}日{dist_hits}天前30%"
-
-        # Strict mutual exclusion adjudicated by latest net_1d sign
+        # Strict mutual exclusion adjudicated by latest norm_flow sign
         if acc_reason and dist_reason:
-            if net_1d is not None and float(net_1d) > 0.0:
+            if norm_flow is not None and norm_flow > 0.0:
                 sig, reason = "accumulation", acc_reason
-            elif net_1d is not None and float(net_1d) < 0.0:
+            elif norm_flow is not None and norm_flow < 0.0:
                 sig, reason = "distribution", dist_reason
             else:
                 sig, reason = None, None
@@ -637,6 +806,8 @@ def compute_sector_flow_signals(
         signals[code] = {
             "flow_signal": sig,
             "flow_signal_reason": reason,
+            "chg_rank": chg_rank,
+            "norm_chg_rank": norm_chg_rank,
         }
 
     return signals
@@ -682,17 +853,24 @@ def _attach_sector_fund_flow_and_signals(
         if not raw or raw.get("net_1d") is None:
             continue
         net_1d = float(raw["net_1d"])
+        change_pct = round(float(item.get("change_pct", 0.0)), 2)
+        norm_flow = _compute_norm_flow(net_1d, raw.get("inflow_1d"), raw.get("outflow_1d"))
+        sigma_60d = _compute_sigma_60d(item)
+        norm_ret_1d = change_pct / sigma_60d
         raw_by_code[code] = raw
         flow_rows.append(
             {
                 "code": code,
                 "name": name,
                 "net_1d": net_1d,
-                "change_pct": round(float(item.get("change_pct", 0.0)), 2),
+                "change_pct": change_pct,
+                "norm_flow": round(norm_flow, 6),
+                "sigma_60d": round(sigma_60d, 4),
+                "norm_ret_1d": round(norm_ret_1d, 4),
             }
         )
 
-    # inflow_rank: 1..N descending by net_1d; outflow_rank: 1..N ascending by net_1d
+    # Raw & normalized cross-sectional ranks (1..N, code ascending tie-breaker)
     inflow_sorted = sorted(flow_rows, key=lambda r: (-r["net_1d"], r["code"]))
     for idx, row in enumerate(inflow_sorted, start=1):
         row["inflow_rank"] = idx
@@ -700,6 +878,18 @@ def _attach_sector_fund_flow_and_signals(
     outflow_sorted = sorted(flow_rows, key=lambda r: (r["net_1d"], r["code"]))
     for idx, row in enumerate(outflow_sorted, start=1):
         row["outflow_rank"] = idx
+
+    norm_inflow_sorted = sorted(flow_rows, key=lambda r: (-r["norm_flow"], r["code"]))
+    for idx, row in enumerate(norm_inflow_sorted, start=1):
+        row["norm_inflow_rank"] = idx
+
+    norm_outflow_sorted = sorted(flow_rows, key=lambda r: (r["norm_flow"], r["code"]))
+    for idx, row in enumerate(norm_outflow_sorted, start=1):
+        row["norm_outflow_rank"] = idx
+
+    norm_chg_sorted = sorted(flow_rows, key=lambda r: (-r["norm_ret_1d"], r["code"]))
+    for idx, row in enumerate(norm_chg_sorted, start=1):
+        row["norm_chg_rank"] = idx
 
     latest_by_code: dict[str, dict[str, Any]] = {row["code"]: row for row in inflow_sorted}
 
@@ -730,6 +920,12 @@ def _attach_sector_fund_flow_and_signals(
                     "inflow_rank": r["inflow_rank"],
                     "outflow_rank": r["outflow_rank"],
                     "change_pct": r["change_pct"],
+                    "norm_flow": r["norm_flow"],
+                    "norm_inflow_rank": r["norm_inflow_rank"],
+                    "norm_outflow_rank": r["norm_outflow_rank"],
+                    "sigma_60d": r["sigma_60d"],
+                    "norm_ret_1d": r["norm_ret_1d"],
+                    "norm_chg_rank": r["norm_chg_rank"],
                 }
                 for r in inflow_sorted
             ],
@@ -747,6 +943,7 @@ def _attach_sector_fund_flow_and_signals(
         code = str(item.get("code") or "")
         raw = raw_by_code.get(code)
         latest = latest_by_code.get(code)
+        sig = signals.get(code, {})
         if raw and latest:
             item["fund_flow"] = {
                 "net_1d": raw.get("net_1d"),
@@ -758,6 +955,13 @@ def _attach_sector_fund_flow_and_signals(
                 "outflow_1d": raw.get("outflow_1d"),
                 "inflow_rank": latest["inflow_rank"],
                 "outflow_rank": latest["outflow_rank"],
+                "chg_rank": sig.get("chg_rank"),
+                "norm_flow": latest["norm_flow"],
+                "norm_inflow_rank": latest["norm_inflow_rank"],
+                "norm_outflow_rank": latest["norm_outflow_rank"],
+                "sigma_60d": latest["sigma_60d"],
+                "norm_ret_1d": latest["norm_ret_1d"],
+                "norm_chg_rank": latest["norm_chg_rank"],
                 "lead_stock": raw.get("lead_stock"),
                 "lead_pct": raw.get("lead_pct"),
                 "updated_at": updated_at,
@@ -765,7 +969,6 @@ def _attach_sector_fund_flow_and_signals(
         else:
             item["fund_flow"] = None
 
-        sig = signals.get(code, {})
         item["flow_signal"] = sig.get("flow_signal")
         item["flow_signal_reason"] = sig.get("flow_signal_reason")
 
