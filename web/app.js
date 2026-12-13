@@ -474,6 +474,9 @@
     currentBars: [],
     resizeObserver: null,
     primRafPending: false,
+    portraitHintDismissed: false,
+    lastLayoutMode: null,
+    userCollapsedInLandscape: false,
   };
 
   const els = {
@@ -496,6 +499,7 @@
     indicatorBtn: document.getElementById('indicatorBtn'),
     indicatorMenu: document.getElementById('indicatorMenu'),
     cacheStatusPill: document.getElementById('cacheStatusPill'),
+    landscapeFullscreenBtn: document.getElementById('landscapeFullscreenBtn'),
     refreshBtn: document.getElementById('refreshBtn'),
     refreshBtnText: document.getElementById('refreshBtnText'),
     boardTabs: document.getElementById('boardTabs'),
@@ -509,6 +513,9 @@
     etfList: document.getElementById('etfList'),
     drawingToolbar: document.getElementById('drawingToolbar'),
     chartWrapper: document.getElementById('chartWrapper'),
+    mobilePortraitHint: document.getElementById('mobilePortraitHint'),
+    portraitEnterLandscapeBtn: document.getElementById('portraitEnterLandscapeBtn'),
+    portraitHintDismissBtn: document.getElementById('portraitHintDismissBtn'),
     chartContainer: document.getElementById('chartContainer'),
     ohlcHud: document.getElementById('ohlcHud'),
     levelPopover: document.getElementById('levelPopover'),
@@ -528,6 +535,130 @@
     toastTimer = setTimeout(() => {
       els.toast.classList.add('hidden');
     }, durationMs || 2800);
+  }
+
+  function isCoarsePointer() {
+    return Boolean(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+  }
+
+  function isMobilePortrait() {
+    return Boolean(window.matchMedia && window.matchMedia('(max-width: 767px) and (orientation: portrait)').matches);
+  }
+
+  function isMobileLandscape() {
+    return Boolean(
+      window.matchMedia &&
+        window.matchMedia('(max-width: 960px) and (orientation: landscape), (max-height: 540px) and (orientation: landscape)').matches
+    );
+  }
+
+  function getHitTolerance() {
+    return isCoarsePointer() ? 12 : 8;
+  }
+
+  function getFullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  function syncFullscreenBtn() {
+    if (!els.landscapeFullscreenBtn) return;
+    const isFs = Boolean(getFullscreenElement());
+    els.landscapeFullscreenBtn.textContent = isFs ? '退出全屏' : '横屏全屏';
+    els.landscapeFullscreenBtn.title = isFs ? '退出全屏看盘' : '进入横屏全屏看盘';
+  }
+
+  function applyMobileLayoutState() {
+    const portrait = isMobilePortrait();
+    const landscape = isMobileLandscape();
+    const nextMode = portrait ? 'portrait' : (landscape ? 'landscape' : 'desktop');
+    const modeChanged = state.lastLayoutMode !== nextMode;
+
+    if (els.workspace && els.sidebarToggleBtn) {
+      if (portrait && modeChanged) {
+        els.workspace.classList.add('sidebar-collapsed');
+        els.sidebarToggleBtn.textContent = '▶';
+      } else if (landscape && modeChanged) {
+        const shouldCollapse = Boolean(state.userCollapsedInLandscape);
+        els.workspace.classList.toggle('sidebar-collapsed', shouldCollapse);
+        els.sidebarToggleBtn.textContent = shouldCollapse ? '▶' : '◀';
+      } else if (nextMode === 'desktop' && modeChanged && state.lastLayoutMode === 'portrait') {
+        els.workspace.classList.remove('sidebar-collapsed');
+        els.sidebarToggleBtn.textContent = '◀';
+      }
+    }
+
+    if (els.mobilePortraitHint) {
+      const showHint = portrait && !state.portraitHintDismissed;
+      els.mobilePortraitHint.classList.toggle('hidden', !showHint);
+    }
+
+    state.lastLayoutMode = nextMode;
+
+    window.requestAnimationFrame(() => {
+      if (state.chart && els.chartContainer) {
+        const rect = els.chartContainer.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+          state.chart.resize(Math.floor(rect.width), Math.floor(rect.height));
+        }
+      }
+    });
+  }
+
+  async function enterLandscapeFullscreen() {
+    const root = document.documentElement;
+    const unsupportedMsg = '请关闭竖排锁定并横置手机；或添加到主屏幕获得横屏全屏体验';
+    let enteredFs = Boolean(getFullscreenElement());
+
+    if (!enteredFs) {
+      const reqFs = root.requestFullscreen || root.webkitRequestFullscreen;
+      if (typeof reqFs === 'function') {
+        try {
+          const ret = reqFs.call(root);
+          if (ret && typeof ret.then === 'function') await ret;
+          enteredFs = true;
+        } catch (_) {
+          enteredFs = false;
+        }
+      }
+    }
+
+    let locked = false;
+    if (window.screen && window.screen.orientation && typeof window.screen.orientation.lock === 'function') {
+      try {
+        await window.screen.orientation.lock('landscape');
+        locked = true;
+      } catch (_) {
+        locked = false;
+      }
+    }
+
+    syncFullscreenBtn();
+    applyMobileLayoutState();
+
+    if (!enteredFs || (!locked && isMobilePortrait())) {
+      showToast(unsupportedMsg, 4500);
+    }
+  }
+
+  async function toggleLandscapeFullscreen() {
+    if (getFullscreenElement()) {
+      const exitFs = document.exitFullscreen || document.webkitExitFullscreen;
+      if (typeof exitFs === 'function') {
+        try {
+          const ret = exitFs.call(document);
+          if (ret && typeof ret.then === 'function') await ret;
+        } catch (_) {}
+      }
+      if (window.screen && window.screen.orientation && typeof window.screen.orientation.unlock === 'function') {
+        try {
+          window.screen.orientation.unlock();
+        } catch (_) {}
+      }
+      syncFullscreenBtn();
+      applyMobileLayoutState();
+      return;
+    }
+    await enterLandscapeFullscreen();
   }
 
   function formatBjTime(unixSec) {
@@ -690,6 +821,7 @@
     if (left + popRect.width > wrapRect.width - pad) {
       left = Math.max(pad, x - popRect.width - 14);
     }
+    left = Math.max(pad, Math.min(left, wrapRect.width - popRect.width - pad));
     if (top + popRect.height > wrapRect.height - pad) {
       top = Math.max(pad, wrapRect.height - popRect.height - pad);
     }
@@ -862,7 +994,7 @@
         const rect = els.chartContainer.getBoundingClientRect();
         const x = lastClientX - rect.left;
         const y = lastClientY - rect.top;
-        const hits = window.PAHitRegistry.hitTest(x, y, 8);
+        const hits = window.PAHitRegistry.hitTest(x, y, getHitTolerance());
         const nextSet = hits.length > 0 ? new Set(hits.map((h) => h.level.id)) : null;
         els.chartContainer.style.cursor = nextSet ? 'pointer' : 'default';
         if (!setsEqual(state.hoverFocusIds, nextSet)) {
@@ -1021,7 +1153,7 @@
       const rect = els.chartContainer.getBoundingClientRect();
       const x = e.clientX - rect.left;
       const y = e.clientY - rect.top;
-      const hits = window.PAHitRegistry.hitTestCluster(x, y, 8, 7);
+      const hits = window.PAHitRegistry.hitTestCluster(x, y, getHitTolerance(), 7);
 
       if (hits.length > 0) {
         const legHit = hits.find((h) => h.level && h.level.kind === 'zigzag_leg');
@@ -1486,6 +1618,11 @@
     state.catalogPinnedItem = null;
     if (els.ohlcHud) els.ohlcHud.classList.add('hidden');
     hideLevelPopover();
+
+    if (isMobilePortrait() && els.workspace && !els.workspace.classList.contains('sidebar-collapsed')) {
+      els.workspace.classList.add('sidebar-collapsed');
+      if (els.sidebarToggleBtn) els.sidebarToggleBtn.textContent = '▶';
+    }
 
     for (const node of els.etfList.querySelectorAll('.etf-item')) {
       const isAct = node.dataset.symbol === symbol;
@@ -2094,6 +2231,11 @@
     state.selectedLeg = null;
     if (els.ohlcHud) els.ohlcHud.classList.add('hidden');
     hideLevelPopover();
+
+    if (isMobilePortrait() && els.workspace && !els.workspace.classList.contains('sidebar-collapsed')) {
+      els.workspace.classList.add('sidebar-collapsed');
+      if (els.sidebarToggleBtn) els.sidebarToggleBtn.textContent = '▶';
+    }
     for (const btn of els.tfSwitcher.querySelectorAll('.tf-btn')) {
       btn.classList.toggle('active', btn.dataset.tf === tf);
     }
@@ -2149,7 +2291,40 @@
     els.sidebarToggleBtn.addEventListener('click', () => {
       const collapsed = els.workspace.classList.toggle('sidebar-collapsed');
       els.sidebarToggleBtn.textContent = collapsed ? '▶' : '◀';
+      if (isMobileLandscape()) {
+        state.userCollapsedInLandscape = collapsed;
+      }
     });
+
+    if (els.landscapeFullscreenBtn) {
+      els.landscapeFullscreenBtn.addEventListener('click', () => {
+        toggleLandscapeFullscreen();
+      });
+    }
+
+    if (els.portraitEnterLandscapeBtn) {
+      els.portraitEnterLandscapeBtn.addEventListener('click', () => {
+        enterLandscapeFullscreen();
+      });
+    }
+
+    if (els.portraitHintDismissBtn) {
+      els.portraitHintDismissBtn.addEventListener('click', () => {
+        state.portraitHintDismissed = true;
+        if (els.mobilePortraitHint) els.mobilePortraitHint.classList.add('hidden');
+      });
+    }
+
+    document.addEventListener('fullscreenchange', () => {
+      syncFullscreenBtn();
+      applyMobileLayoutState();
+    });
+    document.addEventListener('webkitfullscreenchange', () => {
+      syncFullscreenBtn();
+      applyMobileLayoutState();
+    });
+    window.addEventListener('resize', applyMobileLayoutState);
+    window.addEventListener('orientationchange', applyMobileLayoutState);
 
     els.tfSwitcher.addEventListener('click', (e) => {
       const btn = e.target.closest('.tf-btn');
@@ -2204,7 +2379,21 @@
         e.stopPropagation();
         const willShow = els.scoreTfMenu.classList.contains('hidden');
         closeAllDropdowns();
-        if (willShow) els.scoreTfMenu.classList.remove('hidden');
+        if (willShow) {
+          els.scoreTfMenu.style.left = '';
+          els.scoreTfMenu.style.right = '0';
+          els.scoreTfMenu.classList.remove('hidden');
+          const menuRect = els.scoreTfMenu.getBoundingClientRect();
+          if (menuRect.left < 8) {
+            els.scoreTfMenu.style.right = 'auto';
+            els.scoreTfMenu.style.left = '0';
+          }
+          const updatedRect = els.scoreTfMenu.getBoundingClientRect();
+          if (updatedRect.right > window.innerWidth - 8) {
+            els.scoreTfMenu.style.left = 'auto';
+            els.scoreTfMenu.style.right = '0';
+          }
+        }
       });
 
       els.scoreTfMenu.addEventListener('click', (e) => {
@@ -2494,5 +2683,7 @@
   renderCategoryFilters();
   bindEvents();
   initChart();
+  applyMobileLayoutState();
+  syncFullscreenBtn();
   loadReport(false);
 })();

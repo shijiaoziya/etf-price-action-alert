@@ -1487,6 +1487,162 @@ def run_audit() -> dict[str, Any]:
             if bundle_reqs or sym_reqs or not reload_pill_hidden:
                 fail("ReloadIDB", metrics["reload_idb"])
 
+            # ---------- 11. PWA manifest + Mobile Landscape & Portrait ----------
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            with opener.open(f"{BASE_URL}/manifest.webmanifest", timeout=5.0) as resp:
+                mf_status = resp.status
+                mf_json = json.loads(resp.read().decode("utf-8"))
+            metrics["pwa_manifest"] = {
+                "status": mf_status,
+                "orientation": mf_json.get("orientation"),
+                "display": mf_json.get("display"),
+            }
+            if (
+                mf_status != 200
+                or mf_json.get("orientation") != "landscape"
+                or mf_json.get("display") != "standalone"
+            ):
+                fail("PWAManifest", metrics["pwa_manifest"])
+
+            def attach_error_listeners(pg: Page) -> None:
+                pg.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                pg.on("pageerror", lambda e: page_errors.append(str(e)))
+                pg.on("requestfailed", lambda r: request_failures.append(f"{r.url}: {r.failure}"))
+                pg.on("response", lambda r: http_errors.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+            # 11a. Mobile Landscape (844x390, touch + mobile)
+            ctx_land = browser.new_context(viewport={"width": 844, "height": 390}, has_touch=True, is_mobile=True)
+            m_land = ctx_land.new_page()
+            m_land.add_init_script(AUDIT_INIT_SCRIPT)
+            attach_error_listeners(m_land)
+            m_land.goto(BASE_URL, wait_until="load", timeout=30000)
+            m_land.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            m_land.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(m_land)
+            m_land.wait_for_timeout(400)
+
+            land_layout = m_land.evaluate(
+                """() => {
+                    const sb = document.querySelector('.sidebar-left');
+                    const cc = document.getElementById('chartContainer');
+                    const tb = document.querySelector('.topbar');
+                    const fsBtn = document.getElementById('landscapeFullscreenBtn');
+                    const dt = document.querySelector('.drawing-toolbar');
+                    const sbRect = sb ? sb.getBoundingClientRect() : null;
+                    const ccRect = cc ? cc.getBoundingClientRect() : null;
+                    const tbRect = tb ? tb.getBoundingClientRect() : null;
+                    return {
+                        sidebarVisible: Boolean(sbRect && sbRect.width > 0 && sbRect.height > 0),
+                        sidebarW: sbRect ? Math.round(sbRect.width) : 0,
+                        chartW: ccRect ? Math.round(ccRect.width) : 0,
+                        docScrollW: document.documentElement.scrollWidth,
+                        topbarH: tbRect ? Math.round(tbRect.height) : 0,
+                        fsBtnVisible: Boolean(fsBtn && getComputedStyle(fsBtn).display !== 'none' && fsBtn.getBoundingClientRect().width > 0),
+                        drawingToolbarHidden: Boolean(!dt || getComputedStyle(dt).display === 'none'),
+                    };
+                }"""
+            )
+            m_land.locator("#catalogToggleBtn").click()
+            m_land.locator("#catalogDrawer").wait_for(state="visible", timeout=5000)
+            two_raf(m_land)
+            m_land.locator("#catalogList .catalog-item").nth(0).click()
+            two_raf(m_land)
+            m_land.wait_for_timeout(150)
+            land_cat = m_land.evaluate(
+                """() => {
+                    const tp = window.__auditTpPrim;
+                    const opts = tp && tp._opts ? tp._opts : {};
+                    const item0 = document.querySelector('#catalogList .catalog-item[data-cat-idx="0"]');
+                    return {
+                        pinned: Boolean(item0 && item0.classList.contains('pinned')),
+                        catalogDimAll: Boolean(opts.catalogDimAll),
+                    };
+                }"""
+            )
+            m_land.locator("#catalogCloseBtn").click()
+            two_raf(m_land)
+            m_land.wait_for_timeout(200)
+            screenshots.append({
+                "file": take_docs_shot(m_land, "audit_v12_mobile_landscape.png"),
+                "desc": "手机横屏 (844x390) 常驻窄榜单 + 紧凑顶栏 + 大视野主图",
+            })
+            ctx_land.close()
+            metrics["mobile_landscape"] = {**land_layout, "catalog": land_cat}
+            if (
+                not land_layout["sidebarVisible"]
+                or not (150 <= land_layout["sidebarW"] <= 190)
+                or land_layout["chartW"] < 580
+                or land_layout["docScrollW"] > 844
+                or land_layout["topbarH"] > 42
+                or not land_layout["fsBtnVisible"]
+                or not land_layout["drawingToolbarHidden"]
+                or not land_cat["pinned"]
+                or not land_cat["catalogDimAll"]
+            ):
+                fail("MobileLandscape", metrics["mobile_landscape"])
+
+            # 11b. Mobile Portrait (390x844, touch + mobile)
+            ctx_port = browser.new_context(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+            m_port = ctx_port.new_page()
+            m_port.add_init_script(AUDIT_INIT_SCRIPT)
+            attach_error_listeners(m_port)
+            m_port.goto(BASE_URL, wait_until="load", timeout=30000)
+            m_port.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(m_port)
+            m_port.wait_for_timeout(400)
+
+            port_init = m_port.evaluate(
+                """() => {
+                    const ws = document.getElementById('workspace');
+                    const hint = document.getElementById('mobilePortraitHint');
+                    const btn = document.getElementById('portraitEnterLandscapeBtn');
+                    const cc = document.getElementById('chartContainer');
+                    const active = document.querySelector('.etf-item.active');
+                    return {
+                        hintVisible: Boolean(hint && !hint.classList.contains('hidden') && hint.getBoundingClientRect().height > 0),
+                        hintBtnText: btn ? btn.textContent.trim() : '',
+                        sidebarCollapsed: Boolean(ws && ws.classList.contains('sidebar-collapsed')),
+                        chartW: cc ? Math.round(cc.getBoundingClientRect().width) : 0,
+                        initialSymbol: active ? active.dataset.symbol : null,
+                    };
+                }"""
+            )
+            screenshots.append({
+                "file": take_docs_shot(m_port, "audit_v12_mobile_portrait.png"),
+                "desc": "手机竖屏 (390x844) 默认收起榜单 + 顶部一键横屏全屏引导条",
+            })
+            m_port.locator("#sidebarToggleBtn").click()
+            m_port.locator(".etf-item").first.wait_for(state="visible", timeout=5000)
+            two_raf(m_port)
+            m_port.wait_for_timeout(200)
+            # Pick a different ETF from the floating drawer
+            m_port.locator(".etf-item:not(.active)").first.click()
+            m_port.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+            two_raf(m_port)
+            m_port.wait_for_timeout(300)
+            port_after = m_port.evaluate(
+                """() => {
+                    const ws = document.getElementById('workspace');
+                    const active = document.querySelector('.etf-item.active');
+                    return {
+                        sidebarCollapsedAfterPick: Boolean(ws && ws.classList.contains('sidebar-collapsed')),
+                        newSymbol: active ? active.dataset.symbol : null,
+                    };
+                }"""
+            )
+            ctx_port.close()
+            metrics["mobile_portrait"] = {**port_init, **port_after}
+            if (
+                not port_init["hintVisible"]
+                or "一键横屏全屏" not in port_init["hintBtnText"]
+                or not port_init["sidebarCollapsed"]
+                or port_init["chartW"] < 350
+                or not port_after["sidebarCollapsedAfterPick"]
+                or not port_after["newSymbol"]
+                or port_after["newSymbol"] == port_init["initialSymbol"]
+            ):
+                fail("MobilePortrait", metrics["mobile_portrait"])
+
             browser.close()
     finally:
         proc.terminate()

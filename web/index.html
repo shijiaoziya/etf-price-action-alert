@@ -2,8 +2,15 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0b1120" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>A股ETF关键位雷达</title>
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <link rel="apple-touch-icon" href="./icon.svg" />
   <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -85,6 +92,8 @@
 
         <span id="cacheStatusPill" class="cache-pill hidden"></span>
 
+        <button class="scope-btn mobile-only-btn" id="landscapeFullscreenBtn" title="进入横屏全屏看盘">横屏全屏</button>
+
         <button class="refresh-btn" id="refreshBtn">
           <span class="refresh-icon">↻</span>
           <span id="refreshBtnText">刷新</span>
@@ -155,6 +164,7 @@
           </div>
 
           <div class="chart-wrapper" id="chartWrapper">
+            <div class="mobile-portrait-hint hidden" id="mobilePortraitHint"><span>横屏看盘更清晰</span><button class="portrait-hint-action" id="portraitEnterLandscapeBtn">一键横屏全屏</button><button class="portrait-hint-close" id="portraitHintDismissBtn" aria-label="关闭">×</button></div>
             <div id="chartContainer" class="chart-container"></div>
             <div id="ohlcHud" class="ohlc-hud hidden"></div>
             <div id="levelPopover" class="level-popover hidden"></div>

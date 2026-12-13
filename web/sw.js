@@ -4,10 +4,12 @@
  * - 仅对静态外壳资源做 Cache-First + 后台 SWR 更新
  * - ./data/* 及非静态资源请求全部直通放行
  */
-const CACHE_NAME = 'pa-alert-shell-v1';
+const CACHE_NAME = 'pa-alert-shell-v2';
 const PRECACHE_URLS = [
   './',
   './index.html',
+  './manifest.webmanifest',
+  './icon.svg',
   './styles.css',
   './app.js',
   './vendor/lightweight-charts.standalone.production.js',
@@ -33,6 +35,7 @@ function isStaticShellAsset(url) {
   const path = url.pathname;
   if (path.startsWith(scopePath + 'data/')) return false;
   if (path === scopePath || path === scopePath + 'index.html') return true;
+  if (path === scopePath + 'manifest.webmanifest' || path === scopePath + 'icon.svg') return true;
   if (path === scopePath + 'styles.css' || path === scopePath + 'app.js') return true;
   if (path === scopePath + 'vendor/lightweight-charts.standalone.production.js') return true;
   if (path === scopePath + 'indicators/offline_indicators.js') return true;

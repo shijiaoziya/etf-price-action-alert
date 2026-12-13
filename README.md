@@ -96,6 +96,17 @@
 
 ---
 
+## 手机端适配与默认横屏（PWA）
+
+- **PWA 原生默认横屏**：安卓 Chrome / Edge 通过浏览器菜单「添加到主屏幕」安装为 PWA 后，打开即默认原生横屏全屏（`web/manifest.webmanifest` 已配置 `orientation: "landscape"`、`display: "standalone"`）。
+- **一键横屏全屏与竖屏引导**：移动端顶栏提供 **`横屏全屏`** 一键切换按钮；竖屏访问时主图顶部自动弹出非阻塞 **`一键横屏全屏`** 引导条（可随时关闭）。
+- **横竖屏自适应布局**：
+  - **手机横屏**：保留 **`172px` 窄版左侧榜单常驻**，便于逐只快速点选，并自动隐藏画图工具栏以最大化 K 线视野；
+  - **手机竖屏**：默认收起左侧榜单，点击左上角展开为浮层抽屉，点选标的后自动收回。
+- **兼容性提示**：iOS Safari / 微信内置浏览器若受系统限制无法由网页直接锁定横屏，可关闭系统「竖排方向锁定」后横置手机，或「添加到主屏幕」获得最佳全屏体验。
+
+---
+
 ## 快捷键说明
 
 | 快捷键 | 功能说明 |
@@ -139,7 +150,7 @@
 │   ├── indicators/             # 离线指标计算
 │   ├── primitives/             # Lightweight Charts 自定义图层（水平区、斜线形态、筹码、极端PA高亮、手绘批注等）
 │   ├── vendor/                 # Lightweight Charts 独立运行时
-│   ├── app.js / index.html / styles.css / sw.js
+│   ├── app.js / index.html / styles.css / sw.js / manifest.webmanifest / icon.svg
 ├── LICENSE
 ├── requirements.txt
 └── start_viewer.bat            # Windows 一键启动本地看盘看板
