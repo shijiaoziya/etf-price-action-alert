@@ -1049,34 +1049,175 @@ def run_audit() -> dict[str, Any]:
             ):
                 fail("SectorTF", {"tf_state": sec_tf_state, "bars": sec_tf_bars})
 
-            # 2) #sectorDedupBtn default active (73 < 90) -> off (90) -> on (73)
+            # 2) #sectorToolsBar removed; #sectorDedupBtn / #sectorAccBtn / #sectorDistBtn live inside #categoryFilters
+            sector_tools_abs = page.locator("#sectorToolsBar").count()
+            filter_children = page.evaluate(
+                """() => {
+                    const cf = document.getElementById('categoryFilters');
+                    const d = document.getElementById('sectorDedupBtn');
+                    const a = document.getElementById('sectorAccBtn');
+                    const dist = document.getElementById('sectorDistBtn');
+                    return {
+                        dedupInCf: Boolean(cf && d && cf.contains(d)),
+                        accInCf: Boolean(cf && a && cf.contains(a)),
+                        distInCf: Boolean(cf && dist && cf.contains(dist)),
+                    };
+                }"""
+            )
+            if sector_tools_abs != 0 or not all(filter_children.values()):
+                fail("SectorUnifiedFilters", {"sectorToolsBar_count": sector_tools_abs, **filter_children})
+
+            # Default dedup OFF (90) -> click ON (73) -> click OFF (90)
             dedup_btn = page.locator("#sectorDedupBtn")
             dedup_init_active = "active" in (dedup_btn.get_attribute("class") or "").split()
             dedup_init_count = len(list_dom_items(page))
             dedup_btn.click()
             page.wait_for_timeout(150)
-            dedup_off_active = "active" in (dedup_btn.get_attribute("class") or "").split()
-            dedup_off_count = len(list_dom_items(page))
-            dedup_btn.click()
-            page.wait_for_timeout(150)
             dedup_on_active = "active" in (dedup_btn.get_attribute("class") or "").split()
             dedup_on_count = len(list_dom_items(page))
+            dedup_btn.click()
+            page.wait_for_timeout(150)
+            dedup_off_active = "active" in (dedup_btn.get_attribute("class") or "").split()
+            dedup_off_count = len(list_dom_items(page))
             if (
-                not dedup_init_active
-                or dedup_init_count != 73
-                or dedup_off_active
-                or dedup_off_count != 90
+                dedup_init_active
+                or dedup_init_count != 90
                 or not dedup_on_active
                 or dedup_on_count != 73
+                or dedup_off_active
+                or dedup_off_count != 90
             ):
                 fail(
                     "SectorDedup",
                     {
                         "init": (dedup_init_active, dedup_init_count),
-                        "off": (dedup_off_active, dedup_off_count),
                         "on": (dedup_on_active, dedup_on_count),
+                        "off": (dedup_off_active, dedup_off_count),
                     },
                 )
+
+            # Multi-select categories: 科技 + 消费 -> + 去重 -> 全部 resets to 90
+            exp_tech_cons = sum(1 for it in pool_sector if it.get("category") in ("科技", "消费"))
+            exp_tech_cons_dedup = sum(
+                1 for it in pool_sector
+                if it.get("category") in ("科技", "消费") and it.get("dedup_keep", True) is not False
+            )
+            page.locator('#categoryFilters .pill[data-cat="科技"]').click()
+            page.wait_for_timeout(120)
+            page.locator('#categoryFilters .pill[data-cat="消费"]').click()
+            page.wait_for_timeout(150)
+            cat_multi_active = page.evaluate(
+                """() => ({
+                    tech: Boolean(document.querySelector('#categoryFilters .pill[data-cat="科技"]')?.classList.contains('active')),
+                    cons: Boolean(document.querySelector('#categoryFilters .pill[data-cat="消费"]')?.classList.contains('active')),
+                })"""
+            )
+            cat_multi_count = len(list_dom_items(page))
+            page.locator("#sectorDedupBtn").click()
+            page.wait_for_timeout(150)
+            cat_multi_dedup_count = len(list_dom_items(page))
+            page.locator('#categoryFilters .pill[data-cat="all"]').click()
+            page.wait_for_timeout(150)
+            cat_reset_count = len(list_dom_items(page))
+            if (
+                not cat_multi_active["tech"]
+                or not cat_multi_active["cons"]
+                or cat_multi_count != exp_tech_cons
+                or cat_multi_dedup_count != exp_tech_cons_dedup
+                or cat_multi_dedup_count >= cat_multi_count
+                or cat_reset_count != 90
+            ):
+                fail(
+                    "SectorMultiCategory",
+                    {
+                        "active": cat_multi_active,
+                        "multi": (cat_multi_count, exp_tech_cons),
+                        "multi_dedup": (cat_multi_dedup_count, exp_tech_cons_dedup),
+                        "reset": cat_reset_count,
+                    },
+                )
+
+            # Signal multi-select: 建仓 (2) + 出货 (4) -> 全部 resets to 90
+            page.locator("#sectorAccBtn").click()
+            page.wait_for_timeout(150)
+            sig_acc_only = len(list_dom_items(page))
+            page.locator("#sectorDistBtn").click()
+            page.wait_for_timeout(150)
+            sig_both = len(list_dom_items(page))
+            page.locator('#categoryFilters .pill[data-cat="all"]').click()
+            page.wait_for_timeout(150)
+            sig_reset = len(list_dom_items(page))
+            if sig_acc_only != 2 or sig_both != 4 or sig_reset != 90:
+                fail(
+                    "SectorMultiSignal",
+                    {"acc_only": sig_acc_only, "both": sig_both, "reset": sig_reset},
+                )
+
+            # Sort bar layout: 2-row natural wrap on sector (5 buttons) & 1-row on etf (4 buttons), zero truncation/overlap
+            def check_sort_bar_layout() -> dict[str, Any]:
+                return page.evaluate(
+                    """() => {
+                        const bar = document.getElementById('sortBar');
+                        const btns = Array.from(bar ? bar.querySelectorAll('.sort-btn') : [])
+                            .filter(b => {
+                                const r = b.getBoundingClientRect();
+                                return r.width > 0 && r.height > 0 && getComputedStyle(b).display !== 'none';
+                            });
+                        const rects = btns.map(b => {
+                            const r = b.getBoundingClientRect();
+                            return {
+                                id: b.id || null,
+                                sort: b.dataset.sort,
+                                text: b.textContent.trim(),
+                                scrollW: b.scrollWidth,
+                                clientW: b.clientWidth,
+                                left: r.left, right: r.right, top: r.top, bottom: r.bottom,
+                            };
+                        });
+                        let overlaps = 0;
+                        for (let i = 0; i < rects.length; i++) {
+                            for (let j = i + 1; j < rects.length; j++) {
+                                const a = rects[i], b = rects[j];
+                                const sepX = a.right <= b.left + 1 || b.right <= a.left + 1;
+                                const sepY = a.bottom <= b.top + 1 || b.bottom <= a.top + 1;
+                                if (!sepX && !sepY) overlaps++;
+                            }
+                        }
+                        const rowTops = [];
+                        for (const r of rects) {
+                            if (!rowTops.some(t => Math.abs(t - r.top) <= 3)) rowTops.push(r.top);
+                        }
+                        return {
+                            count: rects.length,
+                            rows: rowTops.length,
+                            overlaps,
+                            allNoTrunc: rects.every(r => r.scrollW <= r.clientW + 1),
+                            buttons: rects.map(r => ({ id: r.id, sort: r.sort, text: r.text, scrollW: r.scrollW, clientW: r.clientW })),
+                        };
+                    }"""
+                )
+
+            sector_sort_layout = check_sort_bar_layout()
+            two_raf(page)
+            park_mouse(page)
+            screenshots.append({
+                "file": take_docs_shot(page, "audit_v14_sector_unified_filters.png"),
+                "desc": "行业板块统一多选筛选 + 默认不去重(90) + 两行排序无截断",
+            })
+            switch_board(page, "etf")
+            etf_sort_layout = check_sort_bar_layout()
+            switch_board(page, "sector")
+            if (
+                sector_sort_layout["count"] != 5
+                or not (1 <= sector_sort_layout["rows"] <= 2)
+                or sector_sort_layout["overlaps"] != 0
+                or not sector_sort_layout["allNoTrunc"]
+                or etf_sort_layout["count"] != 4
+                or etf_sort_layout["rows"] != 1
+                or etf_sort_layout["overlaps"] != 0
+                or not etf_sort_layout["allNoTrunc"]
+            ):
+                fail("SortBarWrap", {"sector": sector_sort_layout, "etf": etf_sort_layout})
 
             # 3) #fundFlowSortBtn (净流入) + #fundFlowPeriodBtn (1d / 3d / 5d)
             def read_sector_flow_dom() -> list[dict[str, Any]]:
@@ -1177,18 +1318,6 @@ def run_audit() -> dict[str, Any]:
                 if it.get("dedup_keep", True) is not False and it.get("flow_signal") == "distribution"
             )
 
-            # Dedup ON + 建仓
-            page.locator("#sectorAccBtn").click()
-            page.wait_for_timeout(150)
-            dom_acc_dedup = sorted(d["id"] for d in list_dom_items(page))
-            # Dedup ON + 出货
-            page.locator("#sectorDistBtn").click()
-            page.wait_for_timeout(150)
-            dom_dist_dedup = sorted(d["id"] for d in list_dom_items(page))
-            # Dedup OFF + 出货
-            page.locator("#sectorDedupBtn").click()
-            page.wait_for_timeout(150)
-            dom_dist_all = sorted(d["id"] for d in list_dom_items(page))
             # Dedup OFF + 建仓
             page.locator("#sectorAccBtn").click()
             page.wait_for_timeout(150)
@@ -1199,6 +1328,22 @@ def run_audit() -> dict[str, Any]:
                 "file": take_docs_shot(page, "audit_v13_ths_sector_signals.png"),
                 "desc": "同花顺行业信号筛选：去重关闭 + 建仓过滤 (2个建仓行业)",
             })
+            # Dedup OFF + 出货 (uncheck Acc first since signals are multi-select)
+            page.locator("#sectorAccBtn").click()
+            page.wait_for_timeout(120)
+            page.locator("#sectorDistBtn").click()
+            page.wait_for_timeout(150)
+            dom_dist_all = sorted(d["id"] for d in list_dom_items(page))
+            # Dedup ON + 出货
+            page.locator("#sectorDedupBtn").click()
+            page.wait_for_timeout(150)
+            dom_dist_dedup = sorted(d["id"] for d in list_dom_items(page))
+            # Dedup ON + 建仓 (uncheck Dist first)
+            page.locator("#sectorDistBtn").click()
+            page.wait_for_timeout(120)
+            page.locator("#sectorAccBtn").click()
+            page.wait_for_timeout(150)
+            dom_acc_dedup = sorted(d["id"] for d in list_dom_items(page))
 
             if (
                 len(exp_acc_all) != 2
@@ -1222,11 +1367,9 @@ def run_audit() -> dict[str, Any]:
                     },
                 )
 
-            # Restore: clear signal filter, turn dedup back ON, restore score sort
-            page.locator("#sectorAccBtn").click()
-            page.wait_for_timeout(100)
-            page.locator("#sectorDedupBtn").click()
-            page.wait_for_timeout(100)
+            # Restore: clear filters via 全部, restore score sort
+            page.locator('#categoryFilters .pill[data-cat="all"]').click()
+            page.wait_for_timeout(120)
             page.locator("#scoreSortBtn").click()
             page.wait_for_timeout(100)
             if "↑" in page.locator("#scoreSortBtn").inner_text():
@@ -1260,7 +1403,8 @@ def run_audit() -> dict[str, Any]:
             metrics["ths_sector_board"] = {
                 "tf_state": sec_tf_state,
                 "tf_bars": sec_tf_bars,
-                "dedup_counts": {"init": dedup_init_count, "off": dedup_off_count, "on": dedup_on_count},
+                "dedup_counts": {"init": dedup_init_count, "on": dedup_on_count, "off": dedup_off_count},
+                "sort_bar_wrap": {"sector": sector_sort_layout, "etf": etf_sort_layout},
                 "fund_flow": {
                     "1d": {k: v for k, v in ff_1d.items() if k not in ("ids", "texts")},
                     "3d": {k: v for k, v in ff_3d.items() if k not in ("ids", "texts")},
@@ -1721,6 +1865,121 @@ def run_audit() -> dict[str, Any]:
             if not (hover0_ok and unhover_ok and pin0_ok and pin1_ok and closed_ok):
                 fail("CatalogDrawer", metrics["catalog_drawer"])
 
+            # ---------- 9d. 30-day localStorage persistence (prefs + indicator + viewport) & reset ----------
+            switch_board(page, "sector")
+            page.locator("#sectorDedupBtn").click()
+            page.wait_for_timeout(150)
+            page.locator("#fundFlowSortBtn").click()
+            page.wait_for_timeout(150)
+            page.locator("#fundFlowPeriodBtn").click()
+            page.locator('#fundFlowMenu .fund-flow-item[data-period="3d"]').click()
+            page.wait_for_timeout(150)
+            page.locator("#indicatorBtn").click()
+            page.locator("#indicatorMenu").wait_for(state="visible", timeout=3000)
+            page.locator('#indicatorMenu input[data-ind="boll"]').check()
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+
+            # Zoom/pan chart to alter visible logical range and wait >400ms for 250ms debounce to flush
+            pre_range = page.evaluate(
+                """() => {
+                    const ts = window.__auditChart.timeScale();
+                    const r = ts.getVisibleLogicalRange();
+                    const next = { from: r.from + 25, to: r.to - 12 };
+                    ts.setVisibleLogicalRange(next);
+                    return next;
+                }"""
+            )
+            page.wait_for_timeout(450)
+
+            page.reload(wait_until="load", timeout=30000)
+            page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(page)
+            page.wait_for_timeout(450)
+
+            persisted = page.evaluate(
+                """() => {
+                    const prefsRaw = localStorage.getItem('pa_alert_user_prefs_v1');
+                    const vpRaw = localStorage.getItem('pa_alert_viewports_v1');
+                    const prefs = prefsRaw ? JSON.parse(prefsRaw) : null;
+                    const ts = window.__auditChart ? window.__auditChart.timeScale() : null;
+                    const range = ts ? ts.getVisibleLogicalRange() : null;
+                    const bollCb = document.querySelector('#indicatorMenu input[data-ind="boll"]');
+                    return {
+                        board: document.querySelector('#boardTabs .board-tab.active')?.dataset.board || null,
+                        sectorDedup: Boolean(document.getElementById('sectorDedupBtn')?.classList.contains('active')),
+                        sortBy: document.querySelector('#sortBar .sort-btn.active')?.dataset.sort || null,
+                        fundFlowPeriod: prefs ? prefs.fundFlowPeriod : null,
+                        bollChecked: Boolean(bollCb && bollCb.checked),
+                        range: range ? { from: range.from, to: range.to } : null,
+                        hasPrefs: Boolean(prefsRaw),
+                        hasViewports: Boolean(vpRaw),
+                    };
+                }"""
+            )
+            range_restored = bool(
+                persisted["range"]
+                and abs(persisted["range"]["from"] - pre_range["from"]) < 1.5
+                and abs(persisted["range"]["to"] - pre_range["to"]) < 1.5
+            )
+
+            # Reset via #resetUserPrefsBtn
+            if page.locator("#layersMenu").get_attribute("class").find("hidden") >= 0:
+                page.locator("#layersBtn").click()
+                page.wait_for_timeout(150)
+            page.locator("#resetUserPrefsBtn").click()
+            page.locator("#chartLoading").wait_for(state="hidden", timeout=10000)
+            page.wait_for_timeout(400)
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+
+            after_reset = page.evaluate(
+                """() => {
+                    const rawPrefs = localStorage.getItem('pa_alert_user_prefs_v1');
+                    return {
+                        prefsParsed: rawPrefs ? JSON.parse(rawPrefs) : null,
+                        viewportsKey: localStorage.getItem('pa_alert_viewports_v1'),
+                        board: document.querySelector('#boardTabs .board-tab.active')?.dataset.board || null,
+                        sortBy: document.querySelector('#sortBar .sort-btn.active')?.dataset.sort || null,
+                        bollChecked: Boolean(document.querySelector('#indicatorMenu input[data-ind="boll"]')?.checked),
+                    };
+                }"""
+            )
+            switch_board(page, "sector")
+            sector_dedup_after_reset = "active" in (page.locator("#sectorDedupBtn").get_attribute("class") or "").split()
+            switch_board(page, "etf")
+
+            metrics["user_prefs_persistence"] = {
+                "pre_range": pre_range,
+                "persisted": persisted,
+                "range_restored": range_restored,
+                "after_reset": after_reset,
+                "sector_dedup_after_reset": sector_dedup_after_reset,
+            }
+            prefs_reset_ok = (after_reset["prefsParsed"] is None) or (
+                after_reset["prefsParsed"].get("board") == "etf"
+                and after_reset["prefsParsed"].get("sortBy") == "score"
+                and after_reset["prefsParsed"].get("sectorDedup") is False
+                and after_reset["prefsParsed"].get("fundFlowPeriod") == "1d"
+                and not (after_reset["prefsParsed"].get("activeIndicators") or {}).get("boll")
+            )
+            if (
+                persisted["board"] != "sector"
+                or not persisted["sectorDedup"]
+                or persisted["sortBy"] != "fund_flow"
+                or persisted["fundFlowPeriod"] != "3d"
+                or not persisted["bollChecked"]
+                or not range_restored
+                or not prefs_reset_ok
+                or after_reset["viewportsKey"] is not None
+                or after_reset["board"] != "etf"
+                or after_reset["sortBy"] != "score"
+                or after_reset["bollChecked"]
+                or sector_dedup_after_reset
+            ):
+                fail("UserPrefsPersistence", metrics["user_prefs_persistence"])
+
             # ---------- 10. Reload -> SWR + IndexedDB hit across all 3 boards ----------
             mark = len(net)
             t_reload0 = time.perf_counter()
@@ -1838,10 +2097,19 @@ def run_audit() -> dict[str, Any]:
             land_sector = m_land.evaluate(
                 """() => {
                     const tb = document.getElementById('sectorToolsBar');
+                    const cf = document.getElementById('categoryFilters');
+                    const dedup = document.getElementById('sectorDedupBtn');
+                    const acc = document.getElementById('sectorAccBtn');
+                    const dist = document.getElementById('sectorDistBtn');
                     const btn1h = document.querySelector('#tfSwitcher .tf-btn[data-tf="1h"]');
                     return {
                         docScrollW: document.documentElement.scrollWidth,
-                        sectorToolsVisible: Boolean(tb && !tb.classList.contains('hidden')),
+                        sectorToolsRemoved: !tb,
+                        unifiedFiltersVisible: Boolean(
+                            cf && dedup && acc && dist
+                            && cf.contains(dedup) && cf.contains(acc) && cf.contains(dist)
+                            && dedup.getBoundingClientRect().height > 0
+                        ),
                         btn1hHidden: Boolean(btn1h && (btn1h.classList.contains('hidden') || getComputedStyle(btn1h).display === 'none')),
                     };
                 }"""
@@ -1859,7 +2127,8 @@ def run_audit() -> dict[str, Any]:
                 or not land_cat["pinned"]
                 or not land_cat["catalogDimAll"]
                 or land_sector["docScrollW"] > 844
-                or not land_sector["sectorToolsVisible"]
+                or not land_sector["sectorToolsRemoved"]
+                or not land_sector["unifiedFiltersVisible"]
                 or not land_sector["btn1hHidden"]
             ):
                 fail("MobileLandscape", metrics["mobile_landscape"])

@@ -241,6 +241,16 @@
       return this._enabled[key];
     }
 
+    setEnabledMap(map) {
+      if (!map || typeof map !== 'object') return;
+      for (const k of Object.keys(this._enabled)) {
+        if (Object.prototype.hasOwnProperty.call(map, k)) {
+          this._enabled[k] = Boolean(map[k]);
+        }
+      }
+      this.rebuild();
+    }
+
     setBars(bars) {
       this._bars = bars || [];
       this.rebuild();

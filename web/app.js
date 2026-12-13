@@ -409,6 +409,164 @@
     ],
   };
 
+  const DEFAULT_LAYERS = {
+    zigzag: true,
+    zones: true,
+    gaps: true,
+    climax: true,
+    candle_patterns: true,
+    vp: true,
+    hsr: true,
+    trendlines: true,
+    patterns: true,
+    fib: false,
+    ma_level: false,
+  };
+
+  const DEFAULT_INDICATORS = {
+    ma: false,
+    boll: false,
+    vwap: false,
+    supertrend: false,
+    vol: true,
+    macd: false,
+    rsi: false,
+    kdj: false,
+  };
+
+  const UserPrefsStore = (() => {
+    const PREFS_KEY = 'pa_alert_user_prefs_v1';
+    const VIEWPORTS_KEY = 'pa_alert_viewports_v1';
+    const TTL_MS = 30 * 24 * 3600 * 1000;
+    const MAX_VIEWPORTS = 120;
+
+    function safeGet(key) {
+      try {
+        return window.localStorage.getItem(key);
+      } catch (_) {
+        return null;
+      }
+    }
+
+    function safeSet(key, val) {
+      try {
+        window.localStorage.setItem(key, val);
+      } catch (_) {}
+    }
+
+    function safeRemove(key) {
+      try {
+        window.localStorage.removeItem(key);
+      } catch (_) {}
+    }
+
+    function loadPrefs() {
+      const raw = safeGet(PREFS_KEY);
+      if (!raw) return null;
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return null;
+        if (!Number.isFinite(parsed.updatedAt) || Date.now() - parsed.updatedAt > TTL_MS) {
+          safeRemove(PREFS_KEY);
+          return null;
+        }
+        parsed.updatedAt = Date.now();
+        safeSet(PREFS_KEY, JSON.stringify(parsed));
+        return parsed;
+      } catch (_) {
+        safeRemove(PREFS_KEY);
+        return null;
+      }
+    }
+
+    function savePrefs(prefs) {
+      if (!prefs || typeof prefs !== 'object') return;
+      const payload = Object.assign({}, prefs, { updatedAt: Date.now() });
+      try {
+        safeSet(PREFS_KEY, JSON.stringify(payload));
+      } catch (_) {}
+    }
+
+    function loadViewports() {
+      const raw = safeGet(VIEWPORTS_KEY);
+      if (!raw) return { updatedAt: Date.now(), entries: {} };
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || !parsed.entries || typeof parsed.entries !== 'object') {
+          return { updatedAt: Date.now(), entries: {} };
+        }
+        if (!Number.isFinite(parsed.updatedAt) || Date.now() - parsed.updatedAt > TTL_MS) {
+          safeRemove(VIEWPORTS_KEY);
+          return { updatedAt: Date.now(), entries: {} };
+        }
+        parsed.updatedAt = Date.now();
+        safeSet(VIEWPORTS_KEY, JSON.stringify(parsed));
+        return parsed;
+      } catch (_) {
+        safeRemove(VIEWPORTS_KEY);
+        return { updatedAt: Date.now(), entries: {} };
+      }
+    }
+
+    function saveViewports(store) {
+      try {
+        store.updatedAt = Date.now();
+        safeSet(VIEWPORTS_KEY, JSON.stringify(store));
+      } catch (_) {}
+    }
+
+    function getViewport(symbol, tf) {
+      if (!symbol || !tf) return null;
+      const store = loadViewports();
+      const key = `${symbol}|${tf}`;
+      const entry = store.entries[key];
+      if (!entry || !Number.isFinite(entry.from) || !Number.isFinite(entry.to)) return null;
+      entry.ts = Date.now();
+      saveViewports(store);
+      return { from: entry.from, to: entry.to };
+    }
+
+    function setViewport(symbol, tf, range) {
+      if (!symbol || !tf || !range || !Number.isFinite(range.from) || !Number.isFinite(range.to)) return;
+      const store = loadViewports();
+      const key = `${symbol}|${tf}`;
+      store.entries[key] = { from: range.from, to: range.to, ts: Date.now() };
+      const keys = Object.keys(store.entries);
+      if (keys.length > MAX_VIEWPORTS) {
+        keys.sort((a, b) => (store.entries[a].ts || 0) - (store.entries[b].ts || 0));
+        const toDelete = keys.length - MAX_VIEWPORTS;
+        for (let i = 0; i < toDelete; i++) {
+          delete store.entries[keys[i]];
+        }
+      }
+      saveViewports(store);
+    }
+
+    function deleteViewport(symbol, tf) {
+      if (!symbol || !tf) return;
+      const store = loadViewports();
+      const key = `${symbol}|${tf}`;
+      if (Object.prototype.hasOwnProperty.call(store.entries, key)) {
+        delete store.entries[key];
+        saveViewports(store);
+      }
+    }
+
+    function clearAll() {
+      safeRemove(PREFS_KEY);
+      safeRemove(VIEWPORTS_KEY);
+    }
+
+    return {
+      loadPrefs,
+      savePrefs,
+      getViewport,
+      setViewport,
+      deleteViewport,
+      clearAll,
+    };
+  })();
+
   const state = {
     report: null,
     board: 'etf',
@@ -437,26 +595,14 @@
     farMode: 'dim', // 'dim' | 'hide'
     showHigherTf: false,
     overlays: { '1M': false, '1w': false, '1d': true, '1h': false },
-    layers: {
-      zigzag: true,
-      zones: true,
-      gaps: true,
-      climax: true,
-      candle_patterns: true,
-      vp: true,
-      hsr: true,
-      trendlines: true,
-      patterns: true,
-      fib: false,
-      ma_level: false,
-    },
-    categoryFilter: 'all',
+    layers: Object.assign({}, DEFAULT_LAYERS),
+    selectedCategories: new Set(),
     searchQuery: '',
     sortBy: 'score',
     sortDir: 'desc',
     scoreTfs: new Set(['1w', '1d']),
-    sectorDedup: true,
-    sectorSignalFilter: null,
+    sectorDedup: false,
+    sectorSignals: new Set(),
     fundFlowPeriod: '1d',
     catalogOpen: false,
     catalogHoverItem: null,
@@ -481,6 +627,10 @@
     portraitHintDismissed: false,
     lastLayoutMode: null,
     userCollapsedInLandscape: false,
+    savedSidebarCollapsed: false,
+    pendingIndicators: null,
+    isApplyingViewport: false,
+    viewportSaveTimer: null,
   };
 
   const els = {
@@ -497,6 +647,7 @@
     catalogToggleBtn: document.getElementById('catalogToggleBtn'),
     layersBtn: document.getElementById('layersBtn'),
     layersMenu: document.getElementById('layersMenu'),
+    resetUserPrefsBtn: document.getElementById('resetUserPrefsBtn'),
     viewportSwitcher: document.getElementById('viewportSwitcher'),
     tfOverlayBar: document.getElementById('tfOverlayBar'),
     layersBar: document.getElementById('layersBar'),
@@ -509,11 +660,6 @@
     boardTabs: document.getElementById('boardTabs'),
     searchInput: document.getElementById('searchInput'),
     categoryFilters: document.getElementById('categoryFilters'),
-    sectorToolsBar: document.getElementById('sectorToolsBar'),
-    sectorDedupBtn: document.getElementById('sectorDedupBtn'),
-    sectorAccBtn: document.getElementById('sectorAccBtn'),
-    sectorDistBtn: document.getElementById('sectorDistBtn'),
-    sectorSnapMeta: document.getElementById('sectorSnapMeta'),
     sortBar: document.getElementById('sortBar'),
     scoreSortWrap: document.getElementById('scoreSortWrap'),
     scoreSortBtn: document.getElementById('scoreSortBtn'),
@@ -539,6 +685,217 @@
     catalogList: document.getElementById('catalogList'),
     toast: document.getElementById('toast'),
   };
+
+  function collectUserPrefs() {
+    const enabledInds = state.indicatorManager
+      ? state.indicatorManager.getEnabled()
+      : (state.pendingIndicators || Object.assign({}, DEFAULT_INDICATORS));
+    return {
+      board: state.board,
+      selectedSymbol: state.selectedSymbol || null,
+      timeframe: state.timeframe,
+      sortBy: state.sortBy,
+      sortDir: state.sortDir,
+      scoreTfs: Array.from(state.scoreTfs),
+      fundFlowPeriod: state.fundFlowPeriod,
+      sectorDedup: Boolean(state.sectorDedup),
+      selectedCategories: Array.from(state.selectedCategories),
+      sectorSignals: Array.from(state.sectorSignals),
+      showHigherTf: Boolean(state.showHigherTf),
+      farMode: state.farMode,
+      viewportBars: state.viewportBars,
+      layers: Object.assign({}, state.layers),
+      sidebarCollapsed: els.workspace ? els.workspace.classList.contains('sidebar-collapsed') : Boolean(state.savedSidebarCollapsed),
+      catalogOpen: Boolean(state.catalogOpen),
+      activeIndicators: Object.assign({}, enabledInds),
+    };
+  }
+
+  function saveUserPrefs() {
+    UserPrefsStore.savePrefs(collectUserPrefs());
+  }
+
+  function syncIndicatorMenuUI() {
+    if (!els.indicatorMenu || !state.indicatorManager) return;
+    const enabled = state.indicatorManager.getEnabled();
+    for (const cb of els.indicatorMenu.querySelectorAll('input[data-ind]')) {
+      cb.checked = Boolean(enabled[cb.dataset.ind]);
+    }
+  }
+
+  function syncAllUIFromState() {
+    if (els.boardTabs) {
+      for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
+        tab.classList.toggle('active', tab.dataset.board === state.board);
+      }
+    }
+    if (els.tfSwitcher) {
+      for (const btn of els.tfSwitcher.querySelectorAll('.tf-btn')) {
+        btn.classList.toggle('active', btn.dataset.tf === state.timeframe);
+      }
+    }
+    if (els.farModeBtn) {
+      const isHide = state.farMode === 'hide';
+      els.farModeBtn.textContent = isHide ? '远端: 隐藏' : '远端: 淡化';
+      els.farModeBtn.classList.toggle('active-hide', isHide);
+    }
+    if (els.viewportSwitcher) {
+      for (const b of els.viewportSwitcher.querySelectorAll('.seg-btn')) {
+        b.classList.toggle('active', b.dataset.bars === state.viewportBars);
+      }
+    }
+    if (els.layersBar) {
+      for (const chip of els.layersBar.querySelectorAll('.layer-chip')) {
+        chip.classList.toggle('active', Boolean(state.layers[chip.dataset.layer]));
+      }
+    }
+    if (els.scoreTfMenu) {
+      for (const cb of els.scoreTfMenu.querySelectorAll('input[type="checkbox"]')) {
+        cb.checked = state.scoreTfs.has(cb.value);
+      }
+    }
+    if (els.fundFlowMenu) {
+      for (const node of els.fundFlowMenu.querySelectorAll('.fund-flow-item')) {
+        node.classList.toggle('active', node.dataset.period === state.fundFlowPeriod);
+      }
+    }
+    applyHigherTfToOverlays();
+    syncOverlayButtonsState();
+    renderCategoryFilters();
+    syncSectorUI();
+    syncTimeframeAvailability();
+    syncIndicatorMenuUI();
+    renderCatalogDrawer();
+  }
+
+  function restoreUserPrefs() {
+    const prefs = UserPrefsStore.loadPrefs();
+    if (!prefs) return;
+
+    if (prefs.board === 'etf' || prefs.board === 'sector' || prefs.board === 'index') {
+      state.board = prefs.board;
+    }
+    if (typeof prefs.selectedSymbol === 'string' && prefs.selectedSymbol.trim()) {
+      state.selectedSymbol = prefs.selectedSymbol.trim();
+    }
+    if (prefs.timeframe === '1M' || prefs.timeframe === '1w' || prefs.timeframe === '1d' || prefs.timeframe === '1h') {
+      state.timeframe = prefs.timeframe;
+    }
+    if (typeof prefs.sortBy === 'string' && SORT_LABELS[prefs.sortBy]) {
+      state.sortBy = prefs.sortBy;
+    }
+    if (prefs.sortDir === 'asc' || prefs.sortDir === 'desc') {
+      state.sortDir = prefs.sortDir;
+    }
+    if (Array.isArray(prefs.scoreTfs)) {
+      const valid = prefs.scoreTfs.filter((tf) => tf === '1M' || tf === '1w' || tf === '1d' || tf === '1h');
+      state.scoreTfs = new Set(valid.length > 0 ? valid : ['1w', '1d']);
+    }
+    if (typeof prefs.fundFlowPeriod === 'string' && ['1d', '3d', '5d', '10d', '20d'].includes(prefs.fundFlowPeriod)) {
+      state.fundFlowPeriod = prefs.fundFlowPeriod;
+    }
+    if (typeof prefs.sectorDedup === 'boolean') {
+      state.sectorDedup = prefs.sectorDedup;
+    }
+    if (Array.isArray(prefs.selectedCategories)) {
+      state.selectedCategories = new Set(prefs.selectedCategories.filter((c) => typeof c === 'string' && c !== 'all'));
+    }
+    if (Array.isArray(prefs.sectorSignals)) {
+      state.sectorSignals = new Set(prefs.sectorSignals.filter((s) => s === 'accumulation' || s === 'distribution'));
+    }
+    if (typeof prefs.showHigherTf === 'boolean') {
+      state.showHigherTf = prefs.showHigherTf;
+    }
+    if (prefs.farMode === 'dim' || prefs.farMode === 'hide') {
+      state.farMode = prefs.farMode;
+    }
+    if (prefs.viewportBars === '150' || prefs.viewportBars === '250' || prefs.viewportBars === 'all') {
+      state.viewportBars = prefs.viewportBars;
+    }
+    if (prefs.layers && typeof prefs.layers === 'object') {
+      const merged = Object.assign({}, DEFAULT_LAYERS);
+      for (const k of Object.keys(DEFAULT_LAYERS)) {
+        if (Object.prototype.hasOwnProperty.call(prefs.layers, k)) {
+          merged[k] = Boolean(prefs.layers[k]);
+        }
+      }
+      state.layers = merged;
+    }
+    if (typeof prefs.catalogOpen === 'boolean') {
+      state.catalogOpen = prefs.catalogOpen;
+    }
+    if (typeof prefs.sidebarCollapsed === 'boolean') {
+      state.savedSidebarCollapsed = prefs.sidebarCollapsed;
+      if (isMobileLandscape()) {
+        state.userCollapsedInLandscape = prefs.sidebarCollapsed;
+      }
+    }
+    if (prefs.activeIndicators && typeof prefs.activeIndicators === 'object') {
+      if (Array.isArray(prefs.activeIndicators)) {
+        const indMap = {};
+        for (const k of Object.keys(DEFAULT_INDICATORS)) indMap[k] = prefs.activeIndicators.includes(k);
+        state.pendingIndicators = indMap;
+      } else {
+        const indMap = Object.assign({}, DEFAULT_INDICATORS);
+        for (const k of Object.keys(DEFAULT_INDICATORS)) {
+          if (Object.prototype.hasOwnProperty.call(prefs.activeIndicators, k)) {
+            indMap[k] = Boolean(prefs.activeIndicators[k]);
+          }
+        }
+        state.pendingIndicators = indMap;
+      }
+    }
+  }
+
+  async function resetAllUserPrefs() {
+    UserPrefsStore.clearAll();
+    state.board = 'etf';
+    state.timeframe = '1d';
+    state.sortBy = 'score';
+    state.sortDir = 'desc';
+    state.scoreTfs = new Set(['1w', '1d']);
+    state.fundFlowPeriod = '1d';
+    state.sectorDedup = false;
+    state.selectedCategories = new Set();
+    state.sectorSignals = new Set();
+    state.showHigherTf = false;
+    state.farMode = 'dim';
+    state.viewportBars = '150';
+    state.layers = Object.assign({}, DEFAULT_LAYERS);
+    state.catalogOpen = false;
+    state.catalogHoverItem = null;
+    state.catalogPinnedItem = null;
+    state.searchQuery = '';
+    state.savedSidebarCollapsed = false;
+    state.userCollapsedInLandscape = false;
+    state.pendingIndicators = Object.assign({}, DEFAULT_INDICATORS);
+
+    if (els.searchInput) els.searchInput.value = '';
+    if (state.indicatorManager) {
+      state.indicatorManager.setEnabledMap(DEFAULT_INDICATORS);
+    }
+
+    if (els.workspace && els.sidebarToggleBtn) {
+      const collapse = isMobilePortrait();
+      els.workspace.classList.toggle('sidebar-collapsed', collapse);
+      els.sidebarToggleBtn.textContent = collapse ? '▶' : '◀';
+    }
+
+    syncAllUIFromState();
+    state.items = getBoardItems(state.report, state.board);
+    applyFilters();
+
+    if (state.filteredItems.length > 0) {
+      await selectSymbol(getItemId(state.filteredItems[0]));
+    } else {
+      state.selectedSymbol = null;
+      applyViewportRange(state.currentBars);
+      refreshPrimitivesOnly();
+    }
+
+    closeAllDropdowns();
+    showToast('已恢复默认设置', 2200);
+  }
 
   let toastTimer = null;
   function showToast(msg, durationMs) {
@@ -958,6 +1315,16 @@
         const detail = state.symbolDetailCache.get(state.selectedSymbol);
         if (detail) loadOlderDailyHistory(detail, false);
       }
+      if (state.isApplyingViewport) return;
+      if (!state.selectedSymbol || !state.timeframe || !range) return;
+      if (!Number.isFinite(range.from) || !Number.isFinite(range.to) || (range.to - range.from) < 5) return;
+      if (state.viewportSaveTimer) clearTimeout(state.viewportSaveTimer);
+      const sym = state.selectedSymbol;
+      const tf = state.timeframe;
+      state.viewportSaveTimer = setTimeout(() => {
+        state.viewportSaveTimer = null;
+        UserPrefsStore.setViewport(sym, tf, range);
+      }, 250);
     });
 
     bindChartHitEvents();
@@ -1228,12 +1595,51 @@
     return raw.slice().sort((a, b) => (b.total_score || 0) - (a.total_score || 0));
   }
 
+  function syncCategoryFilterPills() {
+    if (!els.categoryFilters) return;
+    const isAllActive = state.selectedCategories.size === 0 && !state.sectorDedup && state.sectorSignals.size === 0;
+    for (const pill of els.categoryFilters.querySelectorAll('.pill')) {
+      if (pill.dataset.cat === 'all') {
+        pill.classList.toggle('active', isAllActive);
+      } else if (pill.dataset.cat) {
+        pill.classList.toggle('active', state.selectedCategories.has(pill.dataset.cat));
+      } else if (pill.dataset.filterRole === 'dedup') {
+        pill.classList.toggle('active', Boolean(state.sectorDedup));
+      } else if (pill.dataset.signal) {
+        pill.classList.toggle('active', state.sectorSignals.has(pill.dataset.signal));
+      }
+    }
+  }
+
   function renderCategoryFilters() {
     if (!els.categoryFilters) return;
     const cats = BOARD_CATEGORIES[state.board] || BOARD_CATEGORIES.etf;
-    els.categoryFilters.innerHTML = cats
-      .map((c) => `<button class="pill${c.cat === state.categoryFilter ? ' active' : ''}" data-cat="${c.cat}">${c.label}</button>`)
-      .join('');
+    const isAllActive = state.selectedCategories.size === 0 && !state.sectorDedup && state.sectorSignals.size === 0;
+    const parts = cats.map((c) => {
+      const active = c.cat === 'all' ? isAllActive : state.selectedCategories.has(c.cat);
+      return `<button class="pill${active ? ' active' : ''}" data-cat="${c.cat}">${c.label}</button>`;
+    });
+
+    if (state.board === 'sector') {
+      const rawDays = state.report && state.report.fund_flow_history_days;
+      const days = Array.isArray(rawDays) ? rawDays.length : Number(rawDays);
+      const snapDays = Number.isFinite(days) && days >= 0 ? days : 0;
+      let accCount = 0;
+      let distCount = 0;
+      for (const it of state.items) {
+        if (state.sectorDedup && it.dedup_keep === false) continue;
+        if (state.selectedCategories.size > 0 && !state.selectedCategories.has(it.category)) continue;
+        if (it.flow_signal === 'accumulation') accCount++;
+        else if (it.flow_signal === 'distribution') distCount++;
+      }
+      parts.push(
+        `<button class="pill dedup-toggle-btn${state.sectorDedup ? ' active' : ''}" id="sectorDedupBtn" data-filter-role="dedup" type="button" title="隐藏日收益率相关性≥0.92的同质细分行业">去重</button>`,
+        `<button class="pill signal-pill signal-acc${state.sectorSignals.has('accumulation') ? ' active' : ''}" id="sectorAccBtn" data-signal="accumulation" type="button" title="当日逆势建仓或多日持续流入（资金快照 ${snapDays} 天）">建仓 (${accCount})</button>`,
+        `<button class="pill signal-pill signal-dist${state.sectorSignals.has('distribution') ? ' active' : ''}" id="sectorDistBtn" data-signal="distribution" type="button" title="当日逆势出货或多日持续流出（资金快照 ${snapDays} 天）">出货 (${distCount})</button>`,
+      );
+    }
+
+    els.categoryFilters.innerHTML = parts.join('');
   }
 
   function updateSortBarUI() {
@@ -1297,31 +1703,13 @@
 
   function syncSectorUI() {
     const isSector = state.board === 'sector';
-    if (els.sectorToolsBar) els.sectorToolsBar.classList.toggle('hidden', !isSector);
     if (els.fundFlowSortWrap) els.fundFlowSortWrap.classList.toggle('hidden', !isSector);
-    if (els.sortBar) els.sortBar.classList.toggle('has-fund-flow', isSector);
 
     if (!isSector && state.sortBy === 'fund_flow') {
       state.sortBy = 'score';
       state.sortDir = 'desc';
     }
 
-    if (els.sectorDedupBtn) {
-      els.sectorDedupBtn.classList.toggle('active', Boolean(state.sectorDedup));
-    }
-    if (els.sectorAccBtn) {
-      els.sectorAccBtn.classList.toggle('active', state.sectorSignalFilter === 'accumulation');
-    }
-    if (els.sectorDistBtn) {
-      els.sectorDistBtn.classList.toggle('active', state.sectorSignalFilter === 'distribution');
-    }
-    if (els.sectorSnapMeta) {
-      const rawDays = state.report && state.report.fund_flow_history_days;
-      const days = Array.isArray(rawDays) ? rawDays.length : Number(rawDays);
-      els.sectorSnapMeta.textContent = Number.isFinite(days) && days >= 0 ? `快照 ${days} 天` : '';
-      const upd = state.report && state.report.fund_flow_updated_at;
-      els.sectorSnapMeta.title = upd ? `资金流快照 ${days} 天 · 更新于 ${upd}` : '资金流历史快照天数';
-    }
     updateSortBarUI();
   }
 
@@ -1416,8 +1804,9 @@
         tab.classList.toggle('active', tab.dataset.board === board);
       }
     }
-    state.categoryFilter = 'all';
-    state.sectorSignalFilter = null;
+    state.selectedCategories.clear();
+    state.sectorSignals.clear();
+    state.sectorDedup = false;
     state.searchQuery = '';
     if (els.searchInput) els.searchInput.value = '';
     renderCategoryFilters();
@@ -1432,6 +1821,7 @@
     } else {
       state.selectedSymbol = null;
     }
+    saveUserPrefs();
     scheduleAllBoardsPreload(board);
   }
 
@@ -1600,11 +1990,10 @@
 
   function applyFilters() {
     const q = state.searchQuery.trim().toLowerCase();
-    const cat = state.categoryFilter;
 
     const matchBase = (item) => {
       if (state.board === 'sector' && state.sectorDedup && item.dedup_keep === false) return false;
-      if (cat !== 'all' && item.category !== cat) return false;
+      if (state.selectedCategories.size > 0 && !state.selectedCategories.has(item.category)) return false;
       if (q) {
         const hay = `${item.symbol || ''} ${item.code || ''} ${item.id || ''} ${item.name || ''} ${item.sub_category || ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
@@ -1620,12 +2009,14 @@
         if (it.flow_signal === 'accumulation') accCount++;
         else if (it.flow_signal === 'distribution') distCount++;
       }
-      if (els.sectorAccBtn) els.sectorAccBtn.textContent = `建仓 (${accCount})`;
-      if (els.sectorDistBtn) els.sectorDistBtn.textContent = `出货 (${distCount})`;
+      const accBtn = document.getElementById('sectorAccBtn');
+      const distBtn = document.getElementById('sectorDistBtn');
+      if (accBtn) accBtn.textContent = `建仓 (${accCount})`;
+      if (distBtn) distBtn.textContent = `出货 (${distCount})`;
     }
 
-    const filtered = state.board === 'sector' && state.sectorSignalFilter
-      ? baseFiltered.filter((it) => it.flow_signal === state.sectorSignalFilter)
+    const filtered = state.board === 'sector' && state.sectorSignals.size > 0
+      ? baseFiltered.filter((it) => state.sectorSignals.has(it.flow_signal))
       : baseFiltered;
 
     if (state.board === 'etf' && q && state.extraEtfs.length > 0) {
@@ -1746,6 +2137,7 @@
   async function selectSymbol(symbol, forceReload) {
     const seq = ++state.selectSeq;
     state.selectedSymbol = symbol;
+    saveUserPrefs();
     state.selectedLevelIds = null;
     state.hoverFocusIds = null;
     state.selectedLeg = null;
@@ -2183,26 +2575,45 @@
 
   function applyViewportRange(bars) {
     if (!state.chart || !bars || bars.length === 0) return;
-    if (state.viewportBars === 'all') {
-      state.chart.timeScale().fitContent();
-      if (state.timeframe === '1d' && state.selectedSymbol) {
-        const detail = state.symbolDetailCache.get(state.selectedSymbol);
-        if (detail) loadOlderDailyHistory(detail, true);
-      }
-      return;
+    if (state.viewportSaveTimer) {
+      clearTimeout(state.viewportSaveTimer);
+      state.viewportSaveTimer = null;
     }
-    const count =
-      state.viewportBars === '250' ? 250
-        : state.timeframe === '1M' ? 96
-          : state.timeframe === '1w' ? 120
-            : 150;
-    if (bars.length > count) {
-      state.chart.timeScale().setVisibleLogicalRange({
-        from: bars.length - count,
-        to: bars.length + 8,
+    state.isApplyingViewport = true;
+    try {
+      const saved = UserPrefsStore.getViewport(state.selectedSymbol, state.timeframe);
+      if (saved && saved.from < bars.length && saved.to > 0 && (saved.to - saved.from) >= 5) {
+        state.chart.timeScale().setVisibleLogicalRange({
+          from: saved.from,
+          to: saved.to,
+        });
+        return;
+      }
+      if (state.viewportBars === 'all') {
+        state.chart.timeScale().fitContent();
+        if (state.timeframe === '1d' && state.selectedSymbol) {
+          const detail = state.symbolDetailCache.get(state.selectedSymbol);
+          if (detail) loadOlderDailyHistory(detail, true);
+        }
+        return;
+      }
+      const count =
+        state.viewportBars === '250' ? 250
+          : state.timeframe === '1M' ? 96
+            : state.timeframe === '1w' ? 120
+              : 150;
+      if (bars.length > count) {
+        state.chart.timeScale().setVisibleLogicalRange({
+          from: bars.length - count,
+          to: bars.length + 8,
+        });
+      } else {
+        state.chart.timeScale().fitContent();
+      }
+    } finally {
+      window.requestAnimationFrame(() => {
+        state.isApplyingViewport = false;
       });
-    } else {
-      state.chart.timeScale().fitContent();
     }
   }
 
@@ -2277,6 +2688,11 @@
     const bars = tfData.bars;
     state.currentBars = bars;
 
+    state.isApplyingViewport = true;
+    if (state.viewportSaveTimer) {
+      clearTimeout(state.viewportSaveTimer);
+      state.viewportSaveTimer = null;
+    }
     // 仅当跨时间格式切换（1h <-> 1d/1w）时先清空指标、旧图元与主图旧时间轴索引，防止 LightweightCharts 混用时间格式报错
     if (isCrossTimeFormat) {
       if (state.indicatorManager) state.indicatorManager.setBars([]);
@@ -2380,6 +2796,7 @@
     for (const btn of els.tfSwitcher.querySelectorAll('.tf-btn')) {
       btn.classList.toggle('active', btn.dataset.tf === tf);
     }
+    saveUserPrefs();
     const detail = state.symbolDetailCache.get(state.selectedSymbol);
     if (detail) renderChartForTimeframe(detail, tf);
   }
@@ -2402,8 +2819,9 @@
             tab.classList.toggle('active', tab.dataset.board === 'etf');
           }
         }
-        state.categoryFilter = 'all';
-        state.sectorSignalFilter = null;
+        state.selectedCategories.clear();
+        state.sectorSignals.clear();
+        state.sectorDedup = false;
         state.searchQuery = '';
         if (els.searchInput) els.searchInput.value = '';
         renderCategoryFilters();
@@ -2439,6 +2857,8 @@
       if (isMobileLandscape()) {
         state.userCollapsedInLandscape = collapsed;
       }
+      state.savedSidebarCollapsed = collapsed;
+      saveUserPrefs();
     });
 
     if (els.landscapeFullscreenBtn) {
@@ -2484,6 +2904,7 @@
         applyHigherTfToOverlays();
         syncOverlayButtonsState();
         refreshPrimitivesOnly();
+        saveUserPrefs();
       });
     }
 
@@ -2493,6 +2914,7 @@
       els.farModeBtn.textContent = isHide ? '远端: 隐藏' : '远端: 淡化';
       els.farModeBtn.classList.toggle('active-hide', isHide);
       refreshPrimitivesOnly();
+      saveUserPrefs();
     });
 
     els.layersBtn.addEventListener('click', (e) => {
@@ -2551,6 +2973,7 @@
         if (!cb) return;
         if (cb.checked) state.scoreTfs.add(cb.value);
         else state.scoreTfs.delete(cb.value);
+        saveUserPrefs();
         applyFilters();
         renderCatalogDrawer();
       });
@@ -2590,26 +3013,7 @@
         state.sortDir = 'desc';
         els.fundFlowMenu.classList.add('hidden');
         updateSortBarUI();
-        applyFilters();
-      });
-    }
-
-    if (els.sectorDedupBtn) {
-      els.sectorDedupBtn.addEventListener('click', () => {
-        state.sectorDedup = !state.sectorDedup;
-        els.sectorDedupBtn.classList.toggle('active', state.sectorDedup);
-        applyFilters();
-      });
-    }
-
-    for (const sigBtn of [els.sectorAccBtn, els.sectorDistBtn]) {
-      if (!sigBtn) continue;
-      sigBtn.addEventListener('click', () => {
-        const sig = sigBtn.dataset.signal;
-        if (!sig) return;
-        state.sectorSignalFilter = state.sectorSignalFilter === sig ? null : sig;
-        if (els.sectorAccBtn) els.sectorAccBtn.classList.toggle('active', state.sectorSignalFilter === 'accumulation');
-        if (els.sectorDistBtn) els.sectorDistBtn.classList.toggle('active', state.sectorSignalFilter === 'distribution');
+        saveUserPrefs();
         applyFilters();
       });
     }
@@ -2623,6 +3027,7 @@
         }
         renderCatalogDrawer();
         refreshPrimitivesOnly();
+        saveUserPrefs();
       });
     }
 
@@ -2633,6 +3038,7 @@
         state.catalogPinnedItem = null;
         renderCatalogDrawer();
         refreshPrimitivesOnly();
+        saveUserPrefs();
       });
     }
 
@@ -2678,6 +3084,10 @@
       for (const b of els.viewportSwitcher.querySelectorAll('.seg-btn')) {
         b.classList.toggle('active', b === btn);
       }
+      if (state.selectedSymbol && state.timeframe) {
+        UserPrefsStore.deleteViewport(state.selectedSymbol, state.timeframe);
+      }
+      saveUserPrefs();
       applyViewportRange(state.currentBars);
     });
 
@@ -2695,6 +3105,7 @@
       }
       syncOverlayButtonsState();
       refreshPrimitivesOnly();
+      saveUserPrefs();
     });
 
     els.layersBar.addEventListener('click', (e) => {
@@ -2704,12 +3115,20 @@
       state.layers[key] = !state.layers[key];
       chip.classList.toggle('active', state.layers[key]);
       refreshPrimitivesOnly();
+      saveUserPrefs();
     });
+
+    if (els.resetUserPrefsBtn) {
+      els.resetUserPrefsBtn.addEventListener('click', () => {
+        resetAllUserPrefs();
+      });
+    }
 
     els.indicatorMenu.addEventListener('change', (e) => {
       const cb = e.target.closest('input[data-ind]');
       if (!cb || !state.indicatorManager) return;
       state.indicatorManager.toggle(cb.dataset.ind);
+      saveUserPrefs();
     });
 
     els.drawingToolbar.addEventListener('click', (e) => {
@@ -2742,10 +3161,23 @@
     els.categoryFilters.addEventListener('click', (e) => {
       const pill = e.target.closest('.pill');
       if (!pill) return;
-      state.categoryFilter = pill.dataset.cat;
-      for (const p of els.categoryFilters.querySelectorAll('.pill')) {
-        p.classList.toggle('active', p === pill);
+      if (pill.dataset.cat === 'all') {
+        state.selectedCategories.clear();
+        state.sectorSignals.clear();
+        state.sectorDedup = false;
+      } else if (pill.dataset.cat) {
+        const cat = pill.dataset.cat;
+        if (state.selectedCategories.has(cat)) state.selectedCategories.delete(cat);
+        else state.selectedCategories.add(cat);
+      } else if (pill.dataset.filterRole === 'dedup') {
+        state.sectorDedup = !state.sectorDedup;
+      } else if (pill.dataset.signal) {
+        const sig = pill.dataset.signal;
+        if (state.sectorSignals.has(sig)) state.sectorSignals.delete(sig);
+        else state.sectorSignals.add(sig);
       }
+      syncCategoryFilterPills();
+      saveUserPrefs();
       applyFilters();
     });
 
@@ -2761,6 +3193,7 @@
           state.sortDir = 'desc';
         }
         updateSortBarUI();
+        saveUserPrefs();
         applyFilters();
       });
     }
@@ -2885,11 +3318,18 @@
     navigator.serviceWorker.register('./sw.js').catch(() => {});
   }
 
-  renderCategoryFilters();
-  syncSectorUI();
-  syncTimeframeAvailability();
+  restoreUserPrefs();
+  syncAllUIFromState();
   bindEvents();
   initChart();
+  if (state.indicatorManager && state.pendingIndicators) {
+    state.indicatorManager.setEnabledMap(state.pendingIndicators);
+    syncIndicatorMenuUI();
+  }
+  if (!isMobilePortrait() && els.workspace && els.sidebarToggleBtn) {
+    els.workspace.classList.toggle('sidebar-collapsed', Boolean(state.savedSidebarCollapsed));
+    els.sidebarToggleBtn.textContent = state.savedSidebarCollapsed ? '▶' : '◀';
+  }
   applyMobileLayoutState();
   syncFullscreenBtn();
   loadReport(false);
