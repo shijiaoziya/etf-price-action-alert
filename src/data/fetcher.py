@@ -599,13 +599,16 @@ def fetch_ths_industry_daily(
 
     records: list[dict[str, Any]] = []
     for yr in years:
-        yr_payload = _request_ths_jsonp(
-            THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
-            timeout=timeout,
-            retries=retries,
-        )
-        if yr_payload.get("data"):
-            records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
+        try:
+            yr_payload = _request_ths_jsonp(
+                THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
+                timeout=timeout,
+                retries=retries,
+            )
+            if yr_payload.get("data"):
+                records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
+        except Exception as exc:
+            logger.warning("THS year %s unavailable for %s (%s): %s", yr, cache_id, ths_code, exc)
 
     if last_payload.get("data"):
         records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
@@ -1064,13 +1067,16 @@ def fetch_ths_industry_daily(
 
     records: list[dict[str, Any]] = []
     for yr in years:
-        yr_payload = _request_ths_jsonp(
-            THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
-            timeout=timeout,
-            retries=retries,
-        )
-        if yr_payload.get("data"):
-            records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
+        try:
+            yr_payload = _request_ths_jsonp(
+                THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
+                timeout=timeout,
+                retries=retries,
+            )
+            if yr_payload.get("data"):
+                records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
+        except Exception as exc:
+            logger.warning("THS year %s unavailable for %s (%s): %s", yr, cache_id, ths_code, exc)
 
     if last_payload.get("data"):
         records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))

@@ -94,7 +94,7 @@ jobs:
               save_ohlcv(df_1w, cache_id, "1w", cache_dir=out_dir)
               return cache_id, ind["name"], df_full
 
-          with ThreadPoolExecutor(max_workers=6) as pool:
+          with ThreadPoolExecutor(max_workers=3) as pool:
               futs = {pool.submit(_fetch_one, ind): ind for ind in industries}
               for fut in as_completed(futs):
                   ind = futs[fut]
@@ -110,7 +110,10 @@ jobs:
                   print(" ", e)
               sys.exit(1)
 
-          print(f"Fetched & saved 1d + 1w for {len(daily_full_map)}/{len(industries)} industries.")
+          bar_counts = [len(df) for df in daily_full_map.values()]
+          min_ts = min(df["timestamp"].min().strftime("%Y-%m-%d") for df in daily_full_map.values())
+          max_ts = max(df["timestamp"].max().strftime("%Y-%m-%d") for df in daily_full_map.values())
+          print(f"Fetched & saved 1d + 1w for {len(daily_full_map)}/{len(industries)} industries | 1d_bars=[{min(bar_counts)}..{max(bar_counts)}] | range={min_ts}..{max_ts}")
 
           # Re-run fund flow with complete name->code mapping if any code was missing
           # (already populated via ak.stock_board_industry_name_ths() inside fetch_ths_industry_fund_flow)
