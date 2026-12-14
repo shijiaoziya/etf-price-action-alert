@@ -398,7 +398,7 @@ def test_deploy_pages_workflow_yaml_and_config() -> None:
     assert len(restore_steps) == 3
     assert restore_steps[0]["with"]["key"] == "web-data-core-deploy"
     assert "web-data-core-" in restore_steps[0]["with"]["restore-keys"]
-    assert "web-data-published-" in restore_steps[0]["with"]["restore-keys"]
+    assert "web-data-published-" not in restore_steps[0]["with"]["restore-keys"]
     assert restore_steps[1]["with"]["key"] == "extra-etfs-published-deploy"
     assert "extra-etfs-published-" in restore_steps[1]["with"]["restore-keys"]
     assert "web/data/history_1d" not in restore_steps[1]["with"]["path"]

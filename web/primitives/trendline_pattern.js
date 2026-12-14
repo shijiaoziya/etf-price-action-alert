@@ -18,6 +18,27 @@
     250: '#f43f5e',
   };
 
+  const INVALIDATED_COLOR = '#94a3b8';
+  const INVALIDATED_DASH = [4, 4];
+  const INVALIDATED_ALPHA_DEFAULT = 0.16;
+  const INVALIDATED_ALPHA_FOCUSED = 0.68;
+
+  function isItemInvalidated(item, patKey, invalidatedPatternIds) {
+    if (!item) return false;
+    if (item.invalidated === true) return true;
+    if (item.id && invalidatedPatternIds.has(item.id)) return true;
+    if (item.pattern_id && invalidatedPatternIds.has(item.pattern_id)) return true;
+    if (patKey && invalidatedPatternIds.has(patKey)) return true;
+    return false;
+  }
+
+  function computeInvalidatedAlpha(isPatFocused, catalogDimAll) {
+    if (catalogDimAll) {
+      return isPatFocused ? INVALIDATED_ALPHA_FOCUSED : 0.07;
+    }
+    return isPatFocused ? INVALIDATED_ALPHA_FOCUSED : INVALIDATED_ALPHA_DEFAULT;
+  }
+
   function extractMaPeriod(lv) {
     if (!lv) return null;
     if (Number.isFinite(Number(lv.period))) return Number(lv.period);
@@ -273,17 +294,19 @@
                 type: 'pattern_structure',
                 label: pat.label,
                 price_ref: pat.top_bottom_price,
+                invalidated: Boolean(pat.invalidated),
               },
             });
           }
           ctx.save();
           ctx.globalAlpha = pat.alpha;
           const isBear = pat.bias === 'bearish';
-          const patColor = isBear ? '#e879f9' : '#7dd3fc';
+          const isInv = Boolean(pat.invalidated);
+          const patColor = isInv ? INVALIDATED_COLOR : (isBear ? '#e879f9' : '#7dd3fc');
           const isWeeklyOverlay = pat.tf === '1w' && pat.currentTf !== '1w';
           ctx.strokeStyle = patColor;
-          ctx.lineWidth = (pat.isFocused ? (isWeeklyOverlay ? 2.4 : 2.0) : (isWeeklyOverlay ? 1.8 : 1.35)) * vRatio;
-          ctx.setLineDash([]);
+          ctx.lineWidth = (isInv ? (pat.isFocused ? 1.2 : 0.95) : (pat.isFocused ? (isWeeklyOverlay ? 2.4 : 2.0) : (isWeeklyOverlay ? 1.8 : 1.35))) * vRatio;
+          ctx.setLineDash(isInv ? INVALIDATED_DASH.map((d) => d * hRatio) : []);
           ctx.beginPath();
           pat.pts.forEach((p, idx) => {
             if (idx === 0) ctx.moveTo(p.x * hRatio, p.y * vRatio);
@@ -292,7 +315,7 @@
           ctx.stroke();
 
           ctx.fillStyle = patColor;
-          const dotR = (pat.isFocused ? 3.2 : 2.2) * vRatio;
+          const dotR = (isInv ? (pat.isFocused ? 2.4 : 1.8) : (pat.isFocused ? 3.2 : 2.2)) * vRatio;
           for (const p of pat.pts) {
             ctx.beginPath();
             ctx.arc(p.x * hRatio, p.y * vRatio, dotR, 0, Math.PI * 2);
@@ -316,6 +339,7 @@
             status: gp.status,
             bias: gp.bias,
             price_ref: gp.price_ref,
+            invalidated: Boolean(gp.invalidated),
           };
           if (gp.id) {
             if (hasUpper) hitEntries.push({ kind: 'polyline', pts: gp.upperPts, level: levelMeta });
@@ -324,13 +348,15 @@
 
           const isBear = gp.bias === 'bearish';
           const isChannel = gp.geometry_kind === 'channel';
-          const strokeColor = isBear ? '#e879f9' : (isChannel ? '#93c5fd' : '#7dd3fc');
-          const fillRgb = isBear ? '232, 121, 249' : (isChannel ? '147, 197, 253' : '125, 211, 252');
+          const isInv = Boolean(gp.invalidated);
+          const strokeColor = isInv ? INVALIDATED_COLOR : (isBear ? '#e879f9' : (isChannel ? '#93c5fd' : '#7dd3fc'));
+          const fillRgb = isInv ? '148, 163, 184' : (isBear ? '232, 121, 249' : (isChannel ? '147, 197, 253' : '125, 211, 252'));
 
           ctx.save();
           if (hasUpper && hasLower) {
             const poly = gp.upperPts.concat(gp.lowerPts.slice().reverse());
-            ctx.fillStyle = `rgba(${fillRgb}, ${gp.isFocused ? 0.12 : 0.04 * gp.alpha})`;
+            const fillAlpha = isInv ? (gp.isFocused ? 0.06 : 0.02 * gp.alpha) : (gp.isFocused ? 0.12 : 0.04 * gp.alpha);
+            ctx.fillStyle = `rgba(${fillRgb}, ${fillAlpha})`;
             ctx.beginPath();
             poly.forEach((p, idx) => {
               if (idx === 0) ctx.moveTo(p.x * hRatio, p.y * vRatio);
@@ -341,12 +367,14 @@
           }
 
           ctx.globalAlpha = gp.alpha;
-          ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = (gp.isFocused ? gp.lineWidth + 0.8 : gp.lineWidth) * vRatio;
-          ctx.setLineDash([]);
+          const gpLineWidth = isInv ? (gp.isFocused ? 1.2 : 0.95) : (gp.isFocused ? gp.lineWidth + 0.8 : gp.lineWidth);
+          const gpDash = isInv ? INVALIDATED_DASH.map((d) => d * hRatio) : [];
 
           for (const boundary of [gp.upperPts, gp.lowerPts]) {
             if (!boundary || boundary.length < 2) continue;
+            ctx.strokeStyle = strokeColor;
+            ctx.lineWidth = gpLineWidth * vRatio;
+            ctx.setLineDash(gpDash);
             ctx.beginPath();
             boundary.forEach((p, idx) => {
               if (idx === 0) ctx.moveTo(p.x * hRatio, p.y * vRatio);
@@ -354,6 +382,7 @@
             });
             ctx.stroke();
 
+            ctx.setLineDash([]);
             for (const p of boundary) {
               if (p.isProjected || p.x < -8 || p.x > logicalW + 8) continue;
               ctx.fillStyle = '#131722';
@@ -362,7 +391,7 @@
               ctx.fill();
 
               ctx.strokeStyle = strokeColor;
-              ctx.lineWidth = (gp.isFocused ? 1.4 : 1.0) * vRatio;
+              ctx.lineWidth = (isInv ? (gp.isFocused ? 1.2 : 0.95) : (gp.isFocused ? 1.4 : 1.0)) * vRatio;
               ctx.beginPath();
               ctx.arc(p.x * hRatio, p.y * vRatio, 2.6 * vRatio, 0, Math.PI * 2);
               ctx.stroke();
@@ -387,17 +416,20 @@
                 status: rp.status,
                 bias: rp.bias,
                 price_ref: rp.price_ref,
+                invalidated: Boolean(rp.invalidated),
               },
             });
           }
 
           const isBear = rp.bias === 'bearish';
-          const strokeColor = isBear ? '#e879f9' : '#7dd3fc';
-          const fillRgb = isBear ? '232, 121, 249' : '125, 211, 252';
+          const isInv = Boolean(rp.invalidated);
+          const strokeColor = isInv ? INVALIDATED_COLOR : (isBear ? '#e879f9' : '#7dd3fc');
+          const fillRgb = isInv ? '148, 163, 184' : (isBear ? '232, 121, 249' : '125, 211, 252');
           const neckYLog = rp.neckY !== null && rp.neckY !== undefined ? rp.neckY : rp.curvePts[0].y;
 
           ctx.save();
-          ctx.fillStyle = `rgba(${fillRgb}, ${rp.isFocused ? 0.12 : 0.04 * rp.alpha})`;
+          const fillAlpha = isInv ? (rp.isFocused ? 0.06 : 0.02 * rp.alpha) : (rp.isFocused ? 0.12 : 0.04 * rp.alpha);
+          ctx.fillStyle = `rgba(${fillRgb}, ${fillAlpha})`;
           ctx.beginPath();
           rp.curvePts.forEach((p, idx) => {
             if (idx === 0) ctx.moveTo(p.x * hRatio, p.y * vRatio);
@@ -410,10 +442,10 @@
 
           ctx.globalAlpha = rp.alpha;
           ctx.strokeStyle = strokeColor;
-          ctx.lineWidth = (rp.isFocused ? rp.lineWidth + 0.8 : rp.lineWidth) * vRatio;
+          ctx.lineWidth = (isInv ? (rp.isFocused ? 1.2 : 0.95) : (rp.isFocused ? rp.lineWidth + 0.8 : rp.lineWidth)) * vRatio;
           ctx.lineJoin = 'round';
           ctx.lineCap = 'round';
-          ctx.setLineDash([]);
+          ctx.setLineDash(isInv ? INVALIDATED_DASH.map((d) => d * hRatio) : []);
           ctx.beginPath();
           ctx.moveTo(rp.curvePts[0].x * hRatio, rp.curvePts[0].y * vRatio);
           for (let i = 1; i < rp.curvePts.length - 1; i++) {
@@ -462,7 +494,7 @@
           ctx.globalAlpha = lv.alpha;
           ctx.strokeStyle = lv.strokeColor;
           ctx.lineWidth = (lv.isFocused ? (lv.focusedLineWidth || (lv.lineWidth + 0.7)) : lv.lineWidth) * vRatio;
-          if (!lv.isFocused && lv.dash && lv.dash.length) {
+          if ((lv.isInvalidated || !lv.isFocused) && lv.dash && lv.dash.length) {
             ctx.setLineDash(lv.dash.map((d) => d * hRatio));
           }
           ctx.beginPath();
@@ -488,7 +520,7 @@
               ctx.fill();
 
               ctx.strokeStyle = lv.strokeColor;
-              ctx.lineWidth = (lv.isFocused ? 1.4 : 1.0) * vRatio;
+              ctx.lineWidth = (lv.isInvalidated ? (lv.isFocused ? 1.2 : 0.95) : (lv.isFocused ? 1.4 : 1.0)) * vRatio;
               ctx.beginPath();
               ctx.arc(p.x * hRatio, p.y * vRatio, dotR, 0, Math.PI * 2);
               ctx.stroke();
@@ -865,6 +897,24 @@
         }
       }
 
+      const invalidatedPatternIds = new Set();
+      for (const pat of this._patterns) {
+        if (pat && pat.invalidated === true) {
+          if (pat.id) invalidatedPatternIds.add(pat.id);
+          if (pat.pattern_id) invalidatedPatternIds.add(pat.pattern_id);
+          const patKey = extractPatternKey(pat.id, pat.pattern_id);
+          if (patKey) invalidatedPatternIds.add(patKey);
+        }
+      }
+      for (const lv of this._keyLevels) {
+        if (lv && lv.invalidated === true) {
+          if (lv.id) invalidatedPatternIds.add(lv.id);
+          if (lv.pattern_id) invalidatedPatternIds.add(lv.pattern_id);
+          const patKey = extractPatternKey(lv.id, lv.pattern_id);
+          if (patKey) invalidatedPatternIds.add(patKey);
+        }
+      }
+
       for (const lv of this._keyLevels) {
         const tf = lv.timeframe || '1d';
         const baseWidth = reg.tfLineWidth(tf);
@@ -1109,8 +1159,11 @@
           const isTB = lv.type === 'pattern_top_bottom';
           const patKey = extractPatternKey(lv.id, lv.pattern_id);
           const isPatFocused = isFocused || Boolean(patKey && focusedPatternIds.has(patKey));
+          const isInv = isItemInvalidated(lv, patKey, invalidatedPatternIds);
           const isNear = Boolean(lv.is_near_latest);
-          const patAlpha = isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.92 : (isMM ? 0.30 : 0.44));
+          const patAlpha = isInv
+            ? computeInvalidatedAlpha(isPatFocused, catalogDimAll)
+            : (isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.92 : (isMM ? 0.30 : 0.44)));
 
           let xStart = 0;
           const startTarget =
@@ -1129,18 +1182,22 @@
             y,
             xStart,
             isFocused: isPatFocused,
+            isInvalidated: isInv,
             alpha: patAlpha,
             pts: pts && pts.length >= 2 ? pts : null,
-            strokeColor: isTB ? (lv.bias === 'bearish' ? '#e879f9' : '#7dd3fc') : isNeck ? '#fbbf24' : '#c084fc',
-            lineWidth: baseWidth,
-            focusedLineWidth: baseWidth + 0.7,
-            dash: [],
+            strokeColor: isInv
+              ? INVALIDATED_COLOR
+              : (isTB ? (lv.bias === 'bearish' ? '#e879f9' : '#7dd3fc') : isNeck ? '#fbbf24' : '#c084fc'),
+            lineWidth: isInv ? 0.95 : baseWidth,
+            focusedLineWidth: isInv ? 1.2 : (baseWidth + 0.7),
+            dash: isInv ? INVALIDATED_DASH : [],
           });
         } else if (this._opts.showPatterns && lv.type === 'pattern_origin') {
           const y = this._series.priceToCoordinate(lv.price_ref);
           if (y === null) continue;
           const patKey = extractPatternKey(lv.id, lv.pattern_id);
           const isPatFocused = isFocused || Boolean(patKey && focusedPatternIds.has(patKey));
+          const isInv = isItemInvalidated(lv, patKey, invalidatedPatternIds);
           const isNear = Boolean(lv.is_near_latest);
           let xStart = 0;
           const startTarget =
@@ -1158,11 +1215,14 @@
             y,
             xStart,
             isFocused: isPatFocused,
-            alpha: isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.85 : 0.42),
-            strokeColor: isPatFocused || isNear ? '#fde047' : '#94a3b8',
-            lineWidth: Math.min(0.95, baseWidth),
-            focusedLineWidth: Math.min(1.6, baseWidth + 0.65),
-            dash: [4, 3],
+            isInvalidated: isInv,
+            alpha: isInv
+              ? computeInvalidatedAlpha(isPatFocused, catalogDimAll)
+              : (isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.85 : 0.42)),
+            strokeColor: isInv ? INVALIDATED_COLOR : (isPatFocused || isNear ? '#fde047' : '#94a3b8'),
+            lineWidth: isInv ? 0.95 : Math.min(0.95, baseWidth),
+            focusedLineWidth: isInv ? 1.2 : Math.min(1.6, baseWidth + 0.65),
+            dash: isInv ? INVALIDATED_DASH : [4, 3],
           });
         } else if (
           this._opts.showPatterns &&
@@ -1193,6 +1253,7 @@
           if (pts.length >= 2) {
             const patKey = extractPatternKey(lv.id, lv.pattern_id);
             const isPatFocused = isFocused || Boolean(patKey && focusedPatternIds.has(patKey));
+            const isInv = isItemInvalidated(lv, patKey, invalidatedPatternIds);
             const isNear = Boolean(lv.is_near_latest);
             const isChannelLv =
               String(lv.pattern_type || '').includes('channel') || String(lv.label || '').includes('通道');
@@ -1200,14 +1261,19 @@
               level: lv,
               y: pts[0].y,
               isFocused: isPatFocused,
-              alpha: isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.92 : 0.44),
+              isInvalidated: isInv,
+              alpha: isInv
+                ? computeInvalidatedAlpha(isPatFocused, catalogDimAll)
+                : (isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isNear ? 0.92 : 0.44)),
               pts,
               touchPts,
               touchDotR: 2.6,
-              strokeColor: lv.bias === 'bearish' ? '#e879f9' : (isChannelLv ? '#93c5fd' : '#7dd3fc'),
-              lineWidth: baseWidth,
-              focusedLineWidth: baseWidth + 0.8,
-              dash: [],
+              strokeColor: isInv
+                ? INVALIDATED_COLOR
+                : (lv.bias === 'bearish' ? '#e879f9' : (isChannelLv ? '#93c5fd' : '#7dd3fc')),
+              lineWidth: isInv ? 0.95 : baseWidth,
+              focusedLineWidth: isInv ? 1.2 : (baseWidth + 0.8),
+              dash: isInv ? INVALIDATED_DASH : [],
             });
           }
         } else if (
@@ -1239,9 +1305,13 @@
         for (const pat of this._patterns) {
           if (!pat) continue;
           const tf = pat.timeframe || '1d';
-          const isPatFocused = Boolean(pat.id && focusedPatternIds.has(pat.id));
+          const patKey = extractPatternKey(pat.id, pat.pattern_id);
+          const isPatFocused = Boolean((pat.id && focusedPatternIds.has(pat.id)) || (patKey && focusedPatternIds.has(patKey)));
+          const isInv = isItemInvalidated(pat, patKey, invalidatedPatternIds);
           const isAnyPatLineNear = Boolean(pat.is_near_latest || (pat.id && nearPatternIds.has(pat.id)));
-          const patAlpha = isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isAnyPatLineNear ? 0.85 : 0.38);
+          const patAlpha = isInv
+            ? computeInvalidatedAlpha(isPatFocused, catalogDimAll)
+            : (isPatFocused ? 1.0 : catalogDimAll ? 0.08 : (isAnyPatLineNear ? 0.85 : 0.38));
 
           if (
             pat.geometry_kind === 'triangle' ||
@@ -1275,8 +1345,9 @@
                 tf,
                 bias: pat.bias || 'bullish',
                 price_ref: pat.price_ref !== undefined ? pat.price_ref : pat.top_bottom_price,
-                lineWidth: reg.tfLineWidth(tf),
+                lineWidth: isInv ? 0.95 : reg.tfLineWidth(tf),
                 isFocused: isPatFocused,
+                invalidated: isInv,
                 alpha: patAlpha,
                 upperPts,
                 lowerPts,
@@ -1308,8 +1379,9 @@
                 tf,
                 bias: pat.bias || (pat.pattern_type === 'rounding_bottom' ? 'bullish' : 'bearish'),
                 price_ref: pat.top_bottom_price !== undefined ? pat.top_bottom_price : pat.price_ref,
-                lineWidth: reg.tfLineWidth(tf),
+                lineWidth: isInv ? 0.95 : reg.tfLineWidth(tf),
                 isFocused: isPatFocused,
+                invalidated: isInv,
                 alpha: patAlpha,
                 curvePts,
                 neckY,
@@ -1342,6 +1414,7 @@
               tf,
               currentTf: this._currentTf,
               isFocused: isPatFocused,
+              invalidated: isInv,
               alpha: patAlpha,
               bias: pat.bias || 'bearish',
               pts,

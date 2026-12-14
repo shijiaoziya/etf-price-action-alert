@@ -1314,9 +1314,10 @@
       }
 
       const cleanLbl = cleanLevelLabel(lv.label);
-      const name = !lv.timeframe || cleanLbl.startsWith(tfLabel(lv.timeframe))
-        ? cleanLbl
-        : `${tfLabel(lv.timeframe)} · ${cleanLbl}`;
+      const lblWithInv = lv.invalidated && !cleanLbl.includes('已失效') ? `${cleanLbl}（已失效）` : cleanLbl;
+      const name = !lv.timeframe || lblWithInv.startsWith(tfLabel(lv.timeframe))
+        ? lblWithInv
+        : `${tfLabel(lv.timeframe)} · ${lblWithInv}`;
       const priceStr = lv.kind === 'band'
         ? `${Number(lv.price_low).toFixed(3)} - ${Number(lv.price_high).toFixed(3)}`
         : `${Number(lv.price_ref).toFixed(3)}`;
@@ -1498,12 +1499,53 @@
         return;
       }
       const bars = state.currentBars;
+      let idx = -1;
+      if (Array.isArray(bars) && bars.length > 0) {
+        const rawTime = param.time;
+        const normTime =
+          rawTime && typeof rawTime === 'object' && 'year' in rawTime
+            ? `${rawTime.year}-${String(rawTime.month).padStart(2, '0')}-${String(rawTime.day).padStart(2, '0')}`
+            : rawTime;
+        if (!bars._timeMap || bars._timeMapLen !== bars.length) {
+          const map = new Map();
+          for (let i = 0; i < bars.length; i++) {
+            map.set(bars[i].time, i);
+          }
+          bars._timeMap = map;
+          bars._timeMapLen = bars.length;
+        }
+        if (bars._timeMap.has(normTime)) {
+          idx = bars._timeMap.get(normTime);
+        } else if (normTime !== rawTime && bars._timeMap.has(rawTime)) {
+          idx = bars._timeMap.get(rawTime);
+        } else {
+          for (let i = 0; i < bars.length; i++) {
+            const bt = bars[i].time;
+            if (bt === normTime || bt === rawTime) {
+              idx = i;
+              break;
+            }
+            if (bt && typeof bt === 'object' && 'year' in bt) {
+              const btStr = `${bt.year}-${String(bt.month).padStart(2, '0')}-${String(bt.day).padStart(2, '0')}`;
+              if (btStr === normTime) {
+                idx = i;
+                break;
+              }
+            }
+          }
+        }
+      }
+      const prevClose = idx > 0 ? Number(bars[idx - 1].close) : Number(bar.open);
+      const chgPct = prevClose > 0 ? ((Number(bar.close) - prevClose) / prevClose) * 100 : 0;
+      const chgCls = chgPct >= 0 ? 'up-text' : 'down-text';
+      const chgSign = chgPct >= 0 ? '+' : '';
+
       const latestClose = bars && bars.length > 0 ? Number(bars[bars.length - 1].close) : Number(bar.close);
       const distPct = bar.close > 0 ? ((latestClose - bar.close) / bar.close) * 100 : 0;
       const distCls = distPct >= 0 ? 'up-text' : 'down-text';
       const distSign = distPct >= 0 ? '+' : '';
       const timeStr = formatChartTime(param.time);
-      els.ohlcHud.innerHTML = `${timeStr} &nbsp; 开 ${Number(bar.open).toFixed(3)} &nbsp; 高 ${Number(bar.high).toFixed(3)} &nbsp; 低 ${Number(bar.low).toFixed(3)} &nbsp; 收 ${Number(bar.close).toFixed(3)} &nbsp; 距今 <span class="${distCls}">${distSign}${distPct.toFixed(2)}%</span>`;
+      els.ohlcHud.innerHTML = `${timeStr} &nbsp; 开 ${Number(bar.open).toFixed(3)} &nbsp; 高 ${Number(bar.high).toFixed(3)} &nbsp; 低 ${Number(bar.low).toFixed(3)} &nbsp; 收 ${Number(bar.close).toFixed(3)} &nbsp; 涨跌 <span class="${chgCls}">${chgSign}${chgPct.toFixed(2)}%</span> &nbsp; 距今 <span class="${distCls}">${distSign}${distPct.toFixed(2)}%</span>`;
       els.ohlcHud.classList.remove('hidden');
     });
   }

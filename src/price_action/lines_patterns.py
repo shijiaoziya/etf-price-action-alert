@@ -739,10 +739,24 @@ def detect_triangles_wedges_channels(
         # Completed long ago (broken / past apex well before today) -> previous lifecycle hint
         stale_after = max(5, span // 3)
         status_hint = ""
-        if break_idx is not None and (last_idx - break_idx) > stale_after:
-            status_hint = "previous"
-        elif t_apex is not None and break_idx is None and (last_idx - limit_idx) > stale_after:
-            status_hint = "previous"
+        is_invalidated = False
+        if geometry_kind == "channel":
+            is_invalidated = False
+        elif pattern_type in {
+            "rising_wedge",
+            "falling_wedge",
+            "ascending_triangle",
+            "descending_triangle",
+        } and break_idx is not None:
+            if (bias == "bullish" and break_dir == "down") or (bias == "bearish" and break_dir == "up"):
+                is_invalidated = True
+                status_hint = "previous"
+
+        if not status_hint:
+            if break_idx is not None and (last_idx - break_idx) > stale_after:
+                status_hint = "previous"
+            elif t_apex is not None and break_idx is None and (last_idx - limit_idx) > stale_after:
+                status_hint = "previous"
 
         measured = (u_end + w_start) if bias == "bullish" else max(1e-4, d_end - w_start)
         cand = {
@@ -750,6 +764,7 @@ def detect_triangles_wedges_channels(
             "geometry_kind": geometry_kind,
             "label": label,
             "bias": bias,
+            "invalidated": is_invalidated,
             "start_ts": win[0].ts,
             "start_idx": start_idx,
             "end_idx": end_idx,
@@ -979,8 +994,7 @@ def detect_rounding_top_bottom(
                 ext_idx = s + int(np.argmax(highs[s : e + 1]))
                 ext_price = float(highs[ext_idx])
                 dome_close = float(np.max(closes[s : e + 1]))
-                if e < last_idx and np.any(closes[e + 1 :] > dome_close + 0.5 * atr_w):
-                    continue
+                is_invalidated = bool(e < last_idx and np.any(closes[e + 1 :] > dome_close + 0.5 * atr_w))
                 measured = neck - (ext_price - neck)
                 if measured <= 0:
                     continue
@@ -993,8 +1007,7 @@ def detect_rounding_top_bottom(
                 ext_idx = s + int(np.argmin(lows[s : e + 1]))
                 ext_price = float(lows[ext_idx])
                 trough_close = float(np.min(closes[s : e + 1]))
-                if e < last_idx and np.any(closes[e + 1 :] < trough_close - 0.5 * atr_w):
-                    continue
+                is_invalidated = bool(e < last_idx and np.any(closes[e + 1 :] < trough_close - 0.5 * atr_w))
                 measured = neck + (neck - ext_price)
             # 2026-12-12 (#187) anti spike-top / surge-wall gates:
             # (a) no single body or close-to-close jump > 2.2 * ATR inside the arc;
@@ -1023,7 +1036,9 @@ def detect_rounding_top_bottom(
             else:
                 neck_broken = bool(np.any(post_c > neck + 0.2 * atr_w))
             status_hint = ""
-            if not neck_broken:
+            if is_invalidated:
+                status_hint = "previous"
+            elif not neck_broken:
                 if e < last_idx - 2:
                     continue
                 status_hint = "ongoing"
@@ -1042,6 +1057,7 @@ def detect_rounding_top_bottom(
                     "u_v": float(u_v[k]),
                     "r2": float(r2[k]),
                     "is_top": is_top,
+                    "invalidated": is_invalidated,
                     "status_hint": status_hint,
                     "neck": neck,
                     "depth": d_k,
@@ -1135,6 +1151,7 @@ def detect_rounding_top_bottom(
                 "geometry_kind": "rounding",
                 "label": "圆弧顶（看跌）" if is_top else "圆弧底（看涨）",
                 "bias": bias,
+                "invalidated": bool(r.get("invalidated", False)),
                 **origin_fields,
                 "start_idx": s,
                 "end_idx": e,
@@ -1197,6 +1214,7 @@ def detect_classic_patterns(
     last_time = times[-1]
     last_ts = ts_arr[-1]
     recency_limit = max(0, n - 90)
+    full_250_range = max(float(np.max(highs) - np.min(lows)), 1e-6)
 
     def _resolve_prior_trend_and_origin(
         first_pivot_idx: int,
@@ -1272,10 +1290,17 @@ def detect_classic_patterns(
                 and abs(p4.price - p2.price) <= 0.5 * hs_height
                 and _balanced(p1.index, p3.index, p5.index)
             ):
-                if p5.index < n - 1 and np.any(closes[p5.index + 1 :] > p3.price + 0.5 * local_atr):
-                    continue
                 dx = max(1, p4.index - p2.index)
                 slope = (p4.price - p2.price) / dx
+                is_invalidated = bool(p5.index < n - 1 and np.any(closes[p5.index + 1 :] > p3.price + 0.5 * local_atr))
+                if not is_invalidated and p5.index < n - 1:
+                    for k in range(p5.index + 1, n):
+                        neck_k = p2.price + slope * (k - p2.index)
+                        if closes[k] < neck_k - 0.35 * local_atr:
+                            break
+                        if closes[k] > p5.price + 0.5 * local_atr:
+                            is_invalidated = True
+                            break
                 neck_at_head = p2.price + slope * (p3.index - p2.index)
                 height = p3.price - neck_at_head
                 ok_leg, orig_idx, orig_price = (
@@ -1295,6 +1320,8 @@ def detect_classic_patterns(
                                 "pattern_type": "head_shoulders_top",
                                 "label": "头肩顶",
                                 "bias": "bearish",
+                                "invalidated": is_invalidated,
+                                **({"status_hint": "previous"} if is_invalidated else {}),
                                 **origin_fields,
                                 "start_idx": p1.index,
                                 "end_idx": p5.index,
@@ -1319,8 +1346,7 @@ def detect_classic_patterns(
                     and max_h - min_h <= 0.35 * tri_height
                     and _balanced(p1.index, p3.index, p5.index)
                 ):
-                    if p5.index < n - 1 and np.any(closes[p5.index + 1 :] > max_h + 0.5 * local_atr):
-                        continue
+                    is_invalidated = bool(p5.index < n - 1 and np.any(closes[p5.index + 1 :] > max_h + 0.5 * local_atr))
                     top_p = (p1.price + p3.price + p5.price) / 3.0
                     neck_p = min(p2.price, p4.price)
                     height = max_h - neck_p
@@ -1335,25 +1361,34 @@ def detect_classic_patterns(
                             origin_fields, pts_list = _build_origin_fields(
                                 orig_idx, orig_price, "bearish", height, local_atr, (p1, p2, p3, p4, p5)
                             )
-                            detected.append(
-                                {
-                                    "pattern_type": "triple_top",
-                                    "label": "三重顶",
-                                    "bias": "bearish",
-                                    **origin_fields,
+                            pat_dict: dict[str, Any] = {
+                                "pattern_type": "triple_top",
+                                "label": "三重顶",
+                                "bias": "bearish",
+                                "invalidated": is_invalidated,
+                                **({"status_hint": "previous"} if is_invalidated else {}),
+                                **origin_fields,
+                                "start_idx": p1.index,
+                                "end_idx": p5.index,
+                                "points": pts_list,
+                                "neckline_points": [
+                                    {"time": p2.time, "ts": p2.ts, "price": round(neck_p, 4)},
+                                    {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
+                                ],
+                                "top_bottom_price": round(top_p, 4),
+                                "neckline_price": round(neck_p, 4),
+                                "measured_move_price": round(measured, 4),
+                                "priority": 2.5,
+                            }
+                            if is_invalidated and span_5 >= 6 and height <= 0.22 * full_250_range:
+                                pat_dict["_degrade_zone"] = {
                                     "start_idx": p1.index,
                                     "end_idx": p5.index,
-                                    "points": pts_list,
-                                    "neckline_points": [
-                                        {"time": p2.time, "ts": p2.ts, "price": round(neck_p, 4)},
-                                        {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
-                                    ],
-                                    "top_bottom_price": round(top_p, 4),
-                                    "neckline_price": round(neck_p, 4),
-                                    "measured_move_price": round(measured, 4),
-                                    "priority": 2.5,
+                                    "price_low": round(neck_p, 4),
+                                    "price_high": round(max_h, 4),
+                                    "touches": 5,
                                 }
-                            )
+                            detected.append(pat_dict)
 
         elif p1.kind == "low" and p2.kind == "high" and p3.kind == "low" and p4.kind == "high" and p5.kind == "low":
             hs_height = 0.5 * (p2.price + p4.price) - p3.price
@@ -1363,10 +1398,17 @@ def detect_classic_patterns(
                 and abs(p4.price - p2.price) <= 0.5 * hs_height
                 and _balanced(p1.index, p3.index, p5.index)
             ):
-                if p5.index < n - 1 and np.any(closes[p5.index + 1 :] < p3.price - 0.5 * local_atr):
-                    continue
                 dx = max(1, p4.index - p2.index)
                 slope = (p4.price - p2.price) / dx
+                is_invalidated = bool(p5.index < n - 1 and np.any(closes[p5.index + 1 :] < p3.price - 0.5 * local_atr))
+                if not is_invalidated and p5.index < n - 1:
+                    for k in range(p5.index + 1, n):
+                        neck_k = p2.price + slope * (k - p2.index)
+                        if closes[k] > neck_k + 0.35 * local_atr:
+                            break
+                        if closes[k] < p5.price - 0.5 * local_atr:
+                            is_invalidated = True
+                            break
                 neck_at_head = p2.price + slope * (p3.index - p2.index)
                 height = neck_at_head - p3.price
                 ok_leg, orig_idx, orig_price = (
@@ -1386,6 +1428,8 @@ def detect_classic_patterns(
                                 "pattern_type": "head_shoulders_bottom",
                                 "label": "头肩底",
                                 "bias": "bullish",
+                                "invalidated": is_invalidated,
+                                **({"status_hint": "previous"} if is_invalidated else {}),
                                 **origin_fields,
                                 "start_idx": p1.index,
                                 "end_idx": p5.index,
@@ -1410,8 +1454,7 @@ def detect_classic_patterns(
                     and max_l - min_l <= 0.35 * tri_height
                     and _balanced(p1.index, p3.index, p5.index)
                 ):
-                    if p5.index < n - 1 and np.any(closes[p5.index + 1 :] < min_l - 0.5 * local_atr):
-                        continue
+                    is_invalidated = bool(p5.index < n - 1 and np.any(closes[p5.index + 1 :] < min_l - 0.5 * local_atr))
                     bot_p = (p1.price + p3.price + p5.price) / 3.0
                     neck_p = max(p2.price, p4.price)
                     height = neck_p - min_l
@@ -1425,25 +1468,34 @@ def detect_classic_patterns(
                         origin_fields, pts_list = _build_origin_fields(
                             orig_idx, orig_price, "bullish", height, local_atr, (p1, p2, p3, p4, p5)
                         )
-                        detected.append(
-                            {
-                                "pattern_type": "triple_bottom",
-                                "label": "三重底",
-                                "bias": "bullish",
-                                **origin_fields,
+                        pat_dict = {
+                            "pattern_type": "triple_bottom",
+                            "label": "三重底",
+                            "bias": "bullish",
+                            "invalidated": is_invalidated,
+                            **({"status_hint": "previous"} if is_invalidated else {}),
+                            **origin_fields,
+                            "start_idx": p1.index,
+                            "end_idx": p5.index,
+                            "points": pts_list,
+                            "neckline_points": [
+                                {"time": p2.time, "ts": p2.ts, "price": round(neck_p, 4)},
+                                {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
+                            ],
+                            "top_bottom_price": round(bot_p, 4),
+                            "neckline_price": round(neck_p, 4),
+                            "measured_move_price": round(measured, 4),
+                            "priority": 2.5,
+                        }
+                        if is_invalidated and span_5 >= 6 and height <= 0.22 * full_250_range:
+                            pat_dict["_degrade_zone"] = {
                                 "start_idx": p1.index,
                                 "end_idx": p5.index,
-                                "points": pts_list,
-                                "neckline_points": [
-                                    {"time": p2.time, "ts": p2.ts, "price": round(neck_p, 4)},
-                                    {"time": last_time, "ts": last_ts, "price": round(neck_p, 4)},
-                                ],
-                                "top_bottom_price": round(bot_p, 4),
-                                "neckline_price": round(neck_p, 4),
-                                "measured_move_price": round(measured, 4),
-                                "priority": 2.5,
+                                "price_low": round(min_l, 4),
+                                "price_high": round(neck_p, 4),
+                                "touches": 5,
                             }
-                        )
+                        detected.append(pat_dict)
 
     # 2. Confirmed M-Top / W-Bottom (3 pivots + preceding P0 anchor when available)
     for i in range(len(pivots) - 2):
@@ -1456,19 +1508,28 @@ def detect_classic_patterns(
         if p1.kind == "high" and p2.kind == "low" and p3.kind == "high":
             max_h = max(p1.price, p3.price)
             height = max_h - p2.price
+            span_mw = p3.index - p1.index
             if (
-                p3.index - p1.index >= min_sep
+                span_mw >= min_sep
                 and abs(p1.price - p3.price) <= 1.0 * local_atr
                 and abs(p1.price - p3.price) <= 0.35 * height
             ):
-                if np.any(closes[p3.index :] > p1.price + 0.5 * local_atr) or (
-                    p3.index < n - 1 and np.any(closes[p3.index + 1 :] > max(p1.price, p3.price) + 0.5 * local_atr)
-                ):
-                    continue
+                is_invalidated = bool(
+                    np.any(closes[p3.index :] > p1.price + 0.5 * local_atr)
+                    or (p3.index < n - 1 and np.any(closes[p3.index + 1 :] > max_h + 0.5 * local_atr))
+                )
+                post_c = closes[p3.index + 1 :] if p3.index < n - 1 else np.empty(0, dtype=np.float64)
+                break_hits = np.where(post_c < p2.price - 0.35 * local_atr)[0]
+                true_neck_break = False
+                if len(break_hits) > 0:
+                    k_break = p3.index + 1 + int(break_hits[0])
+                    if max_h - float(np.min(lows[k_break:])) >= 2.5 * local_atr:
+                        true_neck_break = True
+                eff_min_height = 1.5 if true_neck_break else min_height_mult
                 top_p = 0.5 * (p1.price + p3.price)
                 ok_leg, orig_idx, orig_price = (
-                    _resolve_prior_trend_and_origin(p1.index, max_h, p2.price, height, p3.index - p1.index, local_atr, "bearish")
-                    if height >= min_height_mult * local_atr
+                    _resolve_prior_trend_and_origin(p1.index, max_h, p2.price, height, span_mw, local_atr, "bearish")
+                    if height >= eff_min_height * local_atr
                     else (False, None, None)
                 )
                 if ok_leg:
@@ -1477,54 +1538,12 @@ def detect_classic_patterns(
                         origin_fields, pts_list = _build_origin_fields(
                             orig_idx, orig_price, "bearish", height, local_atr, (p1, p2, p3)
                         )
-                        detected.append(
-                            {
-                                "pattern_type": "double_top",
-                                "label": "M顶",
-                                "bias": "bearish",
-                                **origin_fields,
-                                "start_idx": p1.index,
-                                "end_idx": p3.index,
-                                "points": pts_list,
-                                "neckline_points": [
-                                    {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
-                                    {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
-                                ],
-                                "top_bottom_price": round(top_p, 4),
-                                "neckline_price": round(p2.price, 4),
-                                "measured_move_price": round(measured, 4),
-                                "priority": 1,
-                            }
-                        )
-
-        elif p1.kind == "low" and p2.kind == "high" and p3.kind == "low":
-            min_l = min(p1.price, p3.price)
-            height = p2.price - min_l
-            if (
-                p3.index - p1.index >= min_sep
-                and abs(p1.price - p3.price) <= 1.0 * local_atr
-                and abs(p1.price - p3.price) <= 0.35 * height
-            ):
-                if np.any(closes[p3.index :] < p1.price - 0.5 * local_atr) or (
-                    p3.index < n - 1 and np.any(closes[p3.index + 1 :] < min(p1.price, p3.price) - 0.5 * local_atr)
-                ):
-                    continue
-                bot_p = 0.5 * (p1.price + p3.price)
-                ok_leg, orig_idx, orig_price = (
-                    _resolve_prior_trend_and_origin(p1.index, min_l, p2.price, height, p3.index - p1.index, local_atr, "bullish")
-                    if height >= min_height_mult * local_atr
-                    else (False, None, None)
-                )
-                if ok_leg:
-                    measured = p2.price + height
-                    origin_fields, pts_list = _build_origin_fields(
-                        orig_idx, orig_price, "bullish", height, local_atr, (p1, p2, p3)
-                    )
-                    detected.append(
-                        {
-                            "pattern_type": "double_bottom",
-                            "label": "W底",
-                            "bias": "bullish",
+                        pat_dict = {
+                            "pattern_type": "double_top",
+                            "label": "M顶",
+                            "bias": "bearish",
+                            "invalidated": is_invalidated,
+                            **({"status_hint": "previous"} if is_invalidated else {}),
                             **origin_fields,
                             "start_idx": p1.index,
                             "end_idx": p3.index,
@@ -1533,12 +1552,81 @@ def detect_classic_patterns(
                                 {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
                                 {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
                             ],
-                            "top_bottom_price": round(bot_p, 4),
+                            "top_bottom_price": round(top_p, 4),
                             "neckline_price": round(p2.price, 4),
                             "measured_move_price": round(measured, 4),
                             "priority": 1,
                         }
+                        if is_invalidated and span_mw >= 6 and height <= 0.22 * full_250_range:
+                            pat_dict["_degrade_zone"] = {
+                                "start_idx": p1.index,
+                                "end_idx": p3.index,
+                                "price_low": round(p2.price, 4),
+                                "price_high": round(max_h, 4),
+                                "touches": 3,
+                            }
+                        detected.append(pat_dict)
+
+        elif p1.kind == "low" and p2.kind == "high" and p3.kind == "low":
+            min_l = min(p1.price, p3.price)
+            height = p2.price - min_l
+            span_mw = p3.index - p1.index
+            if (
+                span_mw >= min_sep
+                and abs(p1.price - p3.price) <= 1.0 * local_atr
+                and abs(p1.price - p3.price) <= 0.35 * height
+            ):
+                is_invalidated = bool(
+                    np.any(closes[p3.index :] < p1.price - 0.5 * local_atr)
+                    or (p3.index < n - 1 and np.any(closes[p3.index + 1 :] < min_l - 0.5 * local_atr))
+                )
+                post_c = closes[p3.index + 1 :] if p3.index < n - 1 else np.empty(0, dtype=np.float64)
+                break_hits = np.where(post_c > p2.price + 0.35 * local_atr)[0]
+                true_neck_break = False
+                if len(break_hits) > 0:
+                    k_break = p3.index + 1 + int(break_hits[0])
+                    if float(np.max(highs[k_break:])) - min_l >= 2.5 * local_atr:
+                        true_neck_break = True
+                eff_min_height = 1.5 if true_neck_break else min_height_mult
+                bot_p = 0.5 * (p1.price + p3.price)
+                ok_leg, orig_idx, orig_price = (
+                    _resolve_prior_trend_and_origin(p1.index, min_l, p2.price, height, span_mw, local_atr, "bullish")
+                    if height >= eff_min_height * local_atr
+                    else (False, None, None)
+                )
+                if ok_leg:
+                    measured = p2.price + height
+                    origin_fields, pts_list = _build_origin_fields(
+                        orig_idx, orig_price, "bullish", height, local_atr, (p1, p2, p3)
                     )
+                    pat_dict = {
+                        "pattern_type": "double_bottom",
+                        "label": "W底",
+                        "bias": "bullish",
+                        "invalidated": is_invalidated,
+                        **({"status_hint": "previous"} if is_invalidated else {}),
+                        **origin_fields,
+                        "start_idx": p1.index,
+                        "end_idx": p3.index,
+                        "points": pts_list,
+                        "neckline_points": [
+                            {"time": p2.time, "ts": p2.ts, "price": round(p2.price, 4)},
+                            {"time": last_time, "ts": last_ts, "price": round(p2.price, 4)},
+                        ],
+                        "top_bottom_price": round(bot_p, 4),
+                        "neckline_price": round(p2.price, 4),
+                        "measured_move_price": round(measured, 4),
+                        "priority": 1,
+                    }
+                    if is_invalidated and span_mw >= 6 and height <= 0.22 * full_250_range:
+                        pat_dict["_degrade_zone"] = {
+                            "start_idx": p1.index,
+                            "end_idx": p3.index,
+                            "price_low": round(min_l, 4),
+                            "price_high": round(p2.price, 4),
+                            "touches": 3,
+                        }
+                    detected.append(pat_dict)
 
     # 3. Live forming M-Top / W-Bottom on the 3rd leg (P0 -> P1 -> P2 -> P3_live)
     p0, p1, p2 = (pivots[-3], pivots[-2], pivots[-1]) if len(pivots) >= 3 else (None, None, None)
@@ -1770,47 +1858,117 @@ def detect_classic_patterns(
 
     last_confirmed_pivot_idx = pivots[-1].index if pivots else last_idx
     for pat in detected:
-        if pat.get("status_hint") in ("previous", "ongoing"):
+        pat["invalidated"] = bool(pat.get("invalidated", False))
+        if pat["invalidated"]:
+            pat.pop("status_hint", None)
+            pat["status"] = "invalidated"
+        elif pat.get("status_hint") in ("previous", "ongoing"):
             pat["status"] = pat.pop("status_hint")
         else:
             pat.pop("status_hint", None)
             pat["status"] = "ongoing" if pat["end_idx"] >= last_confirmed_pivot_idx else "previous"
 
-    # Unified mutually exclusive lifecycle selector (<= 2: at most 1 ongoing + 1 previous)
+    # Unified mutually exclusive lifecycle selector (<= 2: at most 1 ongoing, at most 1 previous)
     max_keep = min(2, max(1, int(max_patterns))) if max_patterns != 1 else 2
-    ongoing_cands = sorted(
-        [c for c in detected if c["status"] == "ongoing"],
+    valid_cands = [c for c in detected if not c["invalidated"]]
+    valid_ongoing = sorted(
+        [c for c in valid_cands if c["status"] == "ongoing"],
         key=lambda d: (d["end_idx"], d["priority"], len(d["points"])),
         reverse=True,
     )
-    prev_cands = sorted(
-        [c for c in detected if c["status"] == "previous"],
+    valid_prev = sorted(
+        [c for c in valid_cands if c["status"] == "previous"],
         key=lambda d: (d["end_idx"], d["priority"], len(d["points"])),
         reverse=True,
     )
 
     selected: list[dict] = []
-    if ongoing_cands:
-        ongoing_pick = ongoing_cands[0]
-        selected.append(ongoing_pick)
+    dominant: dict | None = None
+    if valid_ongoing:
+        dominant = valid_ongoing[0]
+    elif valid_prev:
+        dominant = valid_prev[0]
+
+    if dominant is not None:
+        selected.append(dominant)
+        # Opposite-direction invalidation check against older non-channel structures overlapping dominant's tail
+        for q in detected:
+            if q is dominant or q["invalidated"]:
+                continue
+            if (
+                q["end_idx"] <= dominant["end_idx"]
+                and q.get("bias") != dominant.get("bias")
+                and q.get("geometry_kind") != "channel"
+                and dominant["start_idx"] <= q["end_idx"] + 2
+            ):
+                q["invalidated"] = True
+                q["status"] = "invalidated"
+
         if len(selected) < max_keep:
-            for cand in prev_cands:
-                if cand["end_idx"] <= ongoing_pick["start_idx"] + 2:
-                    selected.append(cand)
-                    break
-    elif prev_cands:
-        selected.append(prev_cands[0])
+            second_pick: dict | None = None
+            if dominant["status"] == "ongoing":
+                non_overlap_valid_prev = sorted(
+                    [
+                        c
+                        for c in detected
+                        if c is not dominant
+                        and not c["invalidated"]
+                        and c["status"] == "previous"
+                        and c["end_idx"] <= dominant["start_idx"] + 2
+                    ],
+                    key=lambda d: (d["end_idx"], d["priority"], len(d["points"])),
+                    reverse=True,
+                )
+                if non_overlap_valid_prev:
+                    second_pick = non_overlap_valid_prev[0]
+                else:
+                    invalid_sorted = sorted(
+                        [c for c in detected if c is not dominant and c["invalidated"]],
+                        key=lambda d: (d["end_idx"], d["priority"], len(d["points"])),
+                        reverse=True,
+                    )
+                    if invalid_sorted:
+                        second_pick = invalid_sorted[0]
+            else:
+                # dominant["status"] == "previous": 2nd slot only allows invalidated with end_idx < dominant["end_idx"]
+                invalid_sorted = sorted(
+                    [
+                        c
+                        for c in detected
+                        if c is not dominant and c["invalidated"] and c["end_idx"] < dominant["end_idx"]
+                    ],
+                    key=lambda d: (d["end_idx"], d["priority"], len(d["points"])),
+                    reverse=True,
+                )
+                if invalid_sorted:
+                    second_pick = invalid_sorted[0]
+            if second_pick is not None:
+                selected.append(second_pick)
+    else:
+        invalid_sorted = sorted(
+            [c for c in detected if c["invalidated"]],
+            key=lambda d: (d["end_idx"], d["priority"], len(d["points"])),
+            reverse=True,
+        )
+        if invalid_sorted:
+            selected.append(invalid_sorted[0])
 
     key_levels: list[dict] = []
     patterns_out: list[dict] = []
 
     for idx, pat in enumerate(selected):
-        pat_clean = {k: v for k, v in pat.items() if k not in {"start_idx", "end_idx", "priority"}}
+        is_inv = bool(pat.get("invalidated", False))
+        base_label = pat["label"]
+        display_label = f"{base_label}（已失效）" if (is_inv and not base_label.endswith("（已失效）")) else base_label
+        pat_clean = {k: v for k, v in pat.items() if k not in {"start_idx", "end_idx", "priority", "_degrade_zone"}}
         pat_clean["id"] = f"{timeframe}_pattern_{idx}"
         pat_clean["end_ts"] = last_ts
+        pat_clean["label"] = display_label
+        pat_clean["invalidated"] = is_inv
         patterns_out.append(pat_clean)
 
-        label_prefix = pat["label"]
+        label_prefix = base_label
+        pat_level_start = len(key_levels)
         # 2026-12-12 (#187 有始有终): top/bottom line starts at the first pattern top/bottom (skip the P0
         # origin anchor), measured-move line starts at the neckline start; only pattern_origin uses origin_ts.
         pts_all = pat.get("points", [])
@@ -1941,9 +2099,42 @@ def detect_classic_patterns(
                 }
             )
 
-    status_by_id = {p["id"]: p.get("status", "ongoing") for p in patterns_out}
-    for lv in key_levels:
-        lv["status"] = status_by_id.get(lv["pattern_id"], "ongoing")
+        pat_status = pat_clean.get("status", "ongoing")
+        for lv in key_levels[pat_level_start:]:
+            lv["status"] = pat_status
+            lv["pattern_label"] = display_label
+            if is_inv:
+                lv["invalidated"] = True
+                lv["counted_in_score"] = False
+                lv["score"] = 0.0
+                if not str(lv.get("label", "")).endswith("（已失效）"):
+                    lv["label"] = f"{lv['label']}（已失效）"
+
+        dz = pat.get("_degrade_zone")
+        if is_inv and isinstance(dz, dict):
+            z_s, z_e = int(dz["start_idx"]), int(dz["end_idx"])
+            z_lo, z_hi = float(dz["price_low"]), float(dz["price_high"])
+            key_levels.append(
+                {
+                    "id": f"{timeframe}_pat_degraded_zone_{idx}",
+                    "timeframe": timeframe,
+                    "type": "consolidation_zone",
+                    "kind": "band",
+                    "label": f"盘整中枢（原{base_label}降级）",
+                    "bars_count": z_e - z_s + 1,
+                    "price_ref": round(0.5 * (z_lo + z_hi), 4),
+                    "price_low": z_lo,
+                    "price_high": z_hi,
+                    "start_time": times[z_s],
+                    "end_time": times[z_e],
+                    "start_ts": ts_arr[z_s],
+                    "end_ts": ts_arr[z_e],
+                    "touches": int(dz["touches"]),
+                    "degraded_from_pattern": True,
+                    "invalidated": False,
+                }
+            )
+
     return key_levels, patterns_out
 
 

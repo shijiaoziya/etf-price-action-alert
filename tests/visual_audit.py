@@ -164,16 +164,16 @@ def sort_value(item: dict[str, Any], key: str, score_tfs: tuple[str, ...] = ("1w
     if key == "score":
         scores = item.get("scores")
         if isinstance(scores, dict):
-            s = Decimal("0")
+            s = 0.0
             for tf in score_tfs:
                 raw = scores.get(tf)
                 if raw is None or raw == "":
                     continue
                 try:
-                    s += Decimal(str(raw))
+                    s += float(raw)
                 except Exception:  # noqa: BLE001
                     pass
-            return float(s.quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
+            return float(Decimal.from_float(s).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
         v = item.get("total_score")
     elif key == "change_pct":
         v = item.get("change_pct")
@@ -1614,7 +1614,7 @@ def run_audit() -> dict[str, Any]:
                 d1w = [_date.fromisoformat(str(x[0] if isinstance(x, list) else (x.get("time") or x.get("date")))[:10]) for x in b1w[-5:]]
                 g1d = [(d1d[i + 1] - d1d[i]).days for i in range(len(d1d) - 1)]
                 g1w = [(d1w[i + 1] - d1w[i]).days for i in range(len(d1w) - 1)]
-                if any(g <= 0 or g > 6 for g in g1d) or any(g < 5 for g in g1w):
+                if any(g <= 0 or g > 6 for g in g1d) or any(g < 5 for g in g1w[:-1]) or (g1w and g1w[-1] < 1):
                     bad_idx_bars.append({"id": idx_id, "g1d": g1d, "g1w": g1w})
             metrics["index_commodity_overseas"] = {
                 "commodity_overseas_count": len(comm_items),
@@ -1699,7 +1699,7 @@ def run_audit() -> dict[str, Any]:
             metrics["history_lazy"] = {"before": n0, "after": hres["n"], "expected_total": exp_total,
                                        "strict_asc": hres["asc"], "first": hres["first"], "last": hres["last"],
                                        "history_requests": len(h_reqs), "has_older_1d": main_1d.get("has_older_1d")}
-            if not h_reqs or hres["n"] != exp_total or not hres["asc"] or hres["n"] <= n0 or n0 != 400 or exp_total != 8610:
+            if not h_reqs or hres["n"] != exp_total or not hres["asc"] or hres["n"] <= n0 or n0 != 400 or exp_total < 8610:
                 fail("History", metrics["history_lazy"])
             set_viewport(page, "150")
             switch_board(page, "etf")

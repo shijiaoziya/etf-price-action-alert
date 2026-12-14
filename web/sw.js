@@ -5,7 +5,7 @@
  * - 对其余静态外壳资源做 Network-First（no-cache），断网/异常时回退缓存
  * - ./llms.txt、./data/* 及非静态资源请求全部直通放行
  */
-const CACHE_NAME = 'pa-alert-shell-v11';
+const CACHE_NAME = 'pa-alert-shell-v12';
 const PRECACHE_URLS = [
   './',
   './index.html',

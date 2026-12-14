@@ -92,6 +92,8 @@ def resolve_weights(settings: dict[str, Any]) -> dict[str, int]:
 
 def _is_scored_level(lv: dict[str, Any]) -> bool:
     """Return True if a key level type participates in the 6-tier scoring system."""
+    if lv.get("invalidated") is True:
+        return False
     lv_type = str(lv.get("type", ""))
     return lv_type not in NON_SCORING_LEVEL_TYPES
 
@@ -118,6 +120,8 @@ def _score_key_level(
     dist: float,
 ) -> tuple[float, str, str] | None:
     """Compute (single_score, reason, category_tag) for a near key level, or None if excluded."""
+    if lv.get("invalidated") is True:
+        return None
     lv_type = str(lv.get("type", ""))
     if lv_type in NON_SCORING_LEVEL_TYPES:
         return None
@@ -142,6 +146,8 @@ def _score_key_level(
         "pattern_lower",
     }:
         pat = pattern_map.get(str(lv.get("pattern_id") or ""))
+        if pat is not None and pat.get("invalidated") is True:
+            return None
         status = str((pat or lv).get("status", "ongoing"))
         is_ongoing = status == "ongoing"
         pat_type = str((pat or lv).get("pattern_type", ""))
@@ -413,6 +419,7 @@ def analyze_timeframe(
     trendlines = detect_trendlines(df_win, atr, swing_highs, swing_lows, pivots=pivots, timeframe=timeframe, recent_k=max(recent_k, 8))
     pattern_levels, patterns = detect_classic_patterns(df_win, atr, pivots, timeframe=timeframe)
     zones = _filter_zones_overlapping_patterns(zones, patterns)
+    pattern_levels = _deduplicate_degraded_zones(zones, pattern_levels)
     if skip_candle_patterns:
         candle_patterns: list[dict[str, Any]] = []
     else:
@@ -492,6 +499,44 @@ def _filter_zones_overlapping_patterns(zones: list[dict[str, Any]], patterns: li
                 break
         if not drop:
             kept.append(z)
+    return kept
+
+
+def _deduplicate_degraded_zones(
+    zones: list[dict[str, Any]],
+    pattern_levels: list[dict[str, Any]],
+    max_total_zones: int = 10,
+) -> list[dict[str, Any]]:
+    """Drop pattern-degraded consolidation zones that overlap >40% in time and >50% in price with native zones,
+    and enforce the total consolidation_zone cap (<= max_total_zones)."""
+    if not pattern_levels:
+        return pattern_levels
+    kept: list[dict[str, Any]] = []
+    zone_budget = max(0, max_total_zones - len(zones))
+    for lv in pattern_levels:
+        if lv.get("degraded_from_pattern") is not True:
+            kept.append(lv)
+            continue
+        if zone_budget <= 0:
+            continue
+        d_s, d_e = int(lv.get("start_ts", 0)), int(lv.get("end_ts", 0))
+        d_lo, d_hi = float(lv.get("price_low", 0.0)), float(lv.get("price_high", 0.0))
+        d_len = max(1, d_e - d_s)
+        d_h = max(1e-9, d_hi - d_lo)
+        duplicate = False
+        for z in zones:
+            z_s, z_e = int(z.get("start_ts", 0)), int(z.get("end_ts", 0))
+            z_lo, z_hi = float(z.get("price_low", 0.0)), float(z.get("price_high", 0.0))
+            z_len = max(1, z_e - z_s)
+            z_h = max(1e-9, z_hi - z_lo)
+            t_inter = max(0, min(z_e, d_e) - max(z_s, d_s))
+            p_inter = max(0.0, min(z_hi, d_hi) - max(z_lo, d_lo))
+            if (t_inter / min(z_len, d_len)) > 0.40 and (p_inter / min(z_h, d_h)) > 0.50:
+                duplicate = True
+                break
+        if not duplicate:
+            kept.append(lv)
+            zone_budget -= 1
     return kept
 
 
