@@ -2515,6 +2515,245 @@ def run_audit() -> dict[str, Any]:
             ):
                 fail("MobilePortrait", metrics["mobile_portrait"])
 
+            # ---------- 12. AI Agent Clean Mode URL (?board=etf&symbol=588000&tf=1d&higher_tf=1&clean=1) ----------
+            ctx_clean = browser.new_context(viewport={"width": 1600, "height": 1000})
+            clean_page = ctx_clean.new_page()
+            clean_page.add_init_script(AUDIT_INIT_SCRIPT)
+            attach_error_listeners(clean_page)
+
+            # Seed sentinel localStorage user prefs on origin before opening clean URL
+            clean_page.goto(f"{BASE_URL}/llms.txt", wait_until="load", timeout=15000)
+            sentinel_prefs = clean_page.evaluate(
+                """() => {
+                    const sentinel = JSON.stringify({
+                        version: 1,
+                        updatedAt: Date.now(),
+                        board: 'sector',
+                        selectedSymbol: '881155',
+                        timeframe: '1w',
+                        showHigherTf: false
+                    });
+                    localStorage.setItem('pa_alert_user_prefs_v1', sentinel);
+                    return localStorage.getItem('pa_alert_user_prefs_v1');
+                }"""
+            )
+
+            err_snap = (len(console_errors), len(page_errors), len(request_failures), len(http_errors))
+            clean_page.goto(
+                f"{BASE_URL}/?board=etf&symbol=588000&tf=1d&higher_tf=1&clean=1",
+                wait_until="load",
+                timeout=30000,
+            )
+            clean_page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(clean_page)
+            clean_page.wait_for_timeout(400)
+
+            clean_state = clean_page.evaluate(
+                """() => {
+                    const sb = document.querySelector('.sidebar-left');
+                    const sbRect = sb ? sb.getBoundingClientRect() : null;
+                    const cc = document.getElementById('chartContainer');
+                    const ccRect = cc ? cc.getBoundingClientRect() : null;
+                    const codeEl = document.getElementById('hdrCode');
+                    const activeTfBtn = document.querySelector('#tfSwitcher .tf-btn.active');
+                    return {
+                        hasCleanClass: document.body.classList.contains('agent-clean-mode'),
+                        sidebarHidden: Boolean(
+                            !sb || getComputedStyle(sb).display === 'none' || !sbRect || sbRect.width === 0
+                        ),
+                        symbolCode: codeEl ? codeEl.textContent.trim() : '',
+                        activeTf: activeTfBtn ? activeTfBtn.dataset.tf : null,
+                        barsCount: Array.isArray(window.__auditBars) ? window.__auditBars.length : 0,
+                        chartW: ccRect ? Math.round(ccRect.width) : 0,
+                        chartH: ccRect ? Math.round(ccRect.height) : 0,
+                        prefsAfter: localStorage.getItem('pa_alert_user_prefs_v1'),
+                    };
+                }"""
+            )
+            ctx_clean.close()
+
+            clean_err_delta = (
+                len(console_errors) - err_snap[0],
+                len(page_errors) - err_snap[1],
+                len(request_failures) - err_snap[2],
+                len(http_errors) - err_snap[3],
+            )
+            before_obj = {k: v for k, v in json.loads(sentinel_prefs).items() if k != "updatedAt"}
+            after_obj = (
+                {k: v for k, v in json.loads(clean_state["prefsAfter"]).items() if k != "updatedAt"}
+                if clean_state["prefsAfter"]
+                else None
+            )
+            prefs_preserved = before_obj == after_obj
+            metrics["agent_clean_mode"] = {
+                **clean_state,
+                "sentinelPrefs": sentinel_prefs,
+                "prefsPreserved": prefs_preserved,
+                "errorDelta": clean_err_delta,
+            }
+            if (
+                not clean_state["hasCleanClass"]
+                or not clean_state["sidebarHidden"]
+                or "588000" not in clean_state["symbolCode"]
+                or clean_state["activeTf"] != "1d"
+                or clean_state["barsCount"] <= 0
+                or clean_state["chartW"] < 1200
+                or clean_state["chartH"] < 500
+                or not prefs_preserved
+                or any(x > 0 for x in clean_err_delta)
+            ):
+                fail("AgentCleanMode", metrics["agent_clean_mode"])
+
+            # ---------- 13. Today Recommended Filter (active vs post-close gap) ----------
+            # 13a. Active watchlist period (intercept watchlist.json with future expiry)
+            ctx_rec_active = browser.new_context(viewport={"width": 1600, "height": 1000})
+            rec_page = ctx_rec_active.new_page()
+            rec_page.add_init_script(AUDIT_INIT_SCRIPT)
+            attach_error_listeners(rec_page)
+            active_payload = json.dumps(
+                {
+                    "updated_date": "2099-12-30",
+                    "valid_for_date": "2099-12-31",
+                    "expires_after_close_of": "2099-12-31",
+                    "active": [
+                        {
+                            "id": "588000",
+                            "code": "588000",
+                            "name": "科创50ETF华夏",
+                            "board": "etf",
+                            "side": "left",
+                            "entry_zone": "0.95-0.96",
+                            "stop_loss": "0.93",
+                            "target_1": "1.05",
+                            "est_rr": 2.5,
+                            "thesis": "test left",
+                        },
+                        {
+                            "id": "518880",
+                            "code": "518880",
+                            "name": "黄金ETF华安",
+                            "board": "etf",
+                            "side": "right",
+                            "entry_zone": "5.80",
+                            "stop_loss": "5.65",
+                            "target_1": "6.20",
+                            "est_rr": 2.67,
+                            "thesis": "test right",
+                        },
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            rec_page.route(
+                "**/data/watchlist.json*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json; charset=utf-8",
+                    body=active_payload,
+                ),
+            )
+            rec_page.goto(BASE_URL, wait_until="load", timeout=30000)
+            rec_page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            rec_page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            rec_page.wait_for_function(
+                "document.getElementById('todayRecBtn')?.textContent?.includes('(2)')",
+                timeout=8000,
+            )
+            two_raf(rec_page)
+            rec_page.locator("#todayRecBtn").click()
+            two_raf(rec_page)
+            rec_page.wait_for_timeout(200)
+            rec_active_res = rec_page.evaluate(
+                """() => {
+                    const cf = document.getElementById('categoryFilters');
+                    const btn = document.getElementById('todayRecBtn');
+                    const rows = Array.from(document.querySelectorAll('#etfList .etf-item'));
+                    const syms = rows.map(r => r.dataset.symbol);
+                    const badges = rows.map(r => {
+                        const b = r.querySelector('.rec-badge');
+                        return b ? { text: b.textContent.trim(), visible: getComputedStyle(b).display !== 'none' && b.getBoundingClientRect().width > 0 } : null;
+                    });
+                    return {
+                        inCategoryFilters: Boolean(cf && btn && cf.contains(btn)),
+                        btnText: btn ? btn.textContent.trim() : '',
+                        btnActive: Boolean(btn && btn.classList.contains('active')),
+                        syms,
+                        badges,
+                    };
+                }"""
+            )
+            ctx_rec_active.close()
+
+            # 13b. Post-close gap period (expired watchlist)
+            ctx_rec_gap = browser.new_context(viewport={"width": 1600, "height": 1000})
+            gap_page = ctx_rec_gap.new_page()
+            gap_page.add_init_script(AUDIT_INIT_SCRIPT)
+            attach_error_listeners(gap_page)
+            expired_payload = json.dumps(
+                {
+                    "updated_date": "2026-12-01",
+                    "valid_for_date": "2026-12-02",
+                    "expires_after_close_of": "2026-12-02",
+                    "active": [
+                        {
+                            "id": "588000",
+                            "code": "588000",
+                            "name": "科创50ETF华夏",
+                            "board": "etf",
+                            "side": "left",
+                        }
+                    ],
+                },
+                ensure_ascii=False,
+            )
+            gap_page.route(
+                "**/data/watchlist.json*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json; charset=utf-8",
+                    body=expired_payload,
+                ),
+            )
+            gap_page.goto(BASE_URL, wait_until="load", timeout=30000)
+            gap_page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            gap_page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(gap_page)
+            gap_page.locator("#todayRecBtn").click()
+            two_raf(gap_page)
+            gap_page.wait_for_timeout(200)
+            rec_gap_res = gap_page.evaluate(
+                """() => {
+                    const btn = document.getElementById('todayRecBtn');
+                    const rows = document.querySelectorAll('#etfList .etf-item');
+                    const hint = document.querySelector('#etfList .rec-gap-hint');
+                    return {
+                        btnText: btn ? btn.textContent.trim() : '',
+                        rowCount: rows.length,
+                        hintVisible: Boolean(hint && getComputedStyle(hint).display !== 'none' && hint.getBoundingClientRect().height > 0),
+                        hintText: hint ? hint.textContent.trim() : '',
+                    };
+                }"""
+            )
+            ctx_rec_gap.close()
+
+            metrics["today_rec_filter"] = {
+                "active": rec_active_res,
+                "gap": rec_gap_res,
+            }
+            if (
+                not rec_active_res["inCategoryFilters"]
+                or rec_active_res["btnText"] != "今日推荐 (2)"
+                or not rec_active_res["btnActive"]
+                or set(rec_active_res["syms"]) != {"588000", "518880"}
+                or len(rec_active_res["badges"]) != 2
+                or any(not b or not b["visible"] for b in rec_active_res["badges"])
+                or rec_gap_res["btnText"] != "今日推荐 (0)"
+                or rec_gap_res["rowCount"] != 0
+                or not rec_gap_res["hintVisible"]
+                or "2026-12-01" not in rec_gap_res["hintText"]
+            ):
+                fail("TodayRecFilter", metrics["today_rec_filter"])
+
             browser.close()
     finally:
         proc.terminate()

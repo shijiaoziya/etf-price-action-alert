@@ -13,3 +13,4 @@ web/data/etf_extra_index.json
 *.tmp
 .DS_Store
 Thumbs.db
+docs/reviews/charts/

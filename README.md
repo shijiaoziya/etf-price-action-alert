@@ -134,6 +134,47 @@
 
 ---
 
+## AI Agent & 多模态接入指南
+
+本项目内置面向 LLM / AI Agent 与多模态视觉模型的标准静态数据层与纯净看盘视图（部署路径位于站点根目录下，源码对应 `web/` 目录）：
+
+### 1. 标准入口与规范文档
+
+- **标准索引入口**：[`web/llms.txt`](web/llms.txt)（在线路径 `/llms.txt`），汇总三层数据路径、URL 直达参数与 CLI 用法；
+- **机器可读词典**：[`web/data/agent/schema.json`](web/data/agent/schema.json)（在线路径 `data/agent/schema.json`），定义全部字段含义、4 类近价交互、6 档关键度打分、`shared_vp` 三元组解包公式与双归一化资金流背离公式；
+- **逐像素视觉图例**：[`web/data/agent/visual_legend.md`](web/data/agent/visual_legend.md)（在线路径 `data/agent/visual_legend.md`），与前端 `web/primitives/*.js` 严格对齐的配色、线型、极值高亮与图层视觉规范；
+- **价格行为决策指南**：[`web/data/agent/pa_guide.md`](web/data/agent/pa_guide.md)（在线路径 `data/agent/pa_guide.md`），提供主信号与辅助信号判定、左右侧买点、盈亏比（R:R）估算及顺大顺小/剔除规则。
+
+### 2. 三层无损数据架构
+
+1. **Layer 1 · 全市场索引（`data/agent/universe_map.json`）**：覆盖全 **241** 只核心标的（120 ETF + 90 行业 + 31 指数），提供 `market_regime` 宏观快照、多周期趋势、6 档关键度、动量/反转多因子、资金流背离信号、风格标签与相似走势聚类，支持毫秒级初筛；
+2. **Layer 2 · 单标的全景视图（`data/agent/charts/{id}.md`）**：241 份紧凑 Markdown 全景图，包含上下价位阶梯（`R3~R1` / `S1~S3`）、4 周期 ZigZag 结构链、筹码分布（VP）及最近 `20日 / 12周 / 8月 / 16小时` 紧凑 K 线（OHLCV + 量比 + 影线）；
+3. **Layer 3 · 原始无损明细（`data/symbols/{id}.json` + `data/history_1d/{id}.json` + `data/ths_fund_flow_history.json`）**：提供全量 `1M / 1w / 1d（近 400 根）/ 1h` K 线、完整 `key_levels`、`patterns`、`shared_vp`、更早期日线历史及同花顺 90 行业 30 日资金流快照。
+
+### 3. 多模态纯净截屏直达与配套 CLI 工具
+
+- **纯净截屏直达 URL**：支持通过查询参数直达指定标的、周期并开启大周期叠加与无干扰纯净模式（自动隐藏侧边栏与无关控件，专为多模态 VLM 截屏识图设计）：
+  ```text
+  ?board={etf|sector|index}&symbol={id}&tf=1d&higher_tf=1&clean=1
+  ```
+- **命令行筛选与看盘工具（`scripts/agent_radar.py`）**：
+  ```powershell
+  # 查看核心指数宏观环境
+  python scripts/agent_radar.py --market-regime
+  # 按板块、关键度等条件筛选与排序
+  python scripts/agent_radar.py --board etf --sort score --limit 10
+  # 输出单标的 Layer 2 Markdown 全景图 / Layer 3 无损 JSON
+  python scripts/agent_radar.py --chart 159930
+  python scripts/agent_radar.py --raw 159930
+  ```
+- **无头 Playwright 批量截屏工具（`scripts/render_agent_chart.py`）**：
+  ```powershell
+  # 自动拉起本地静态服务并批量渲染纯净 K 线截图
+  python scripts/render_agent_chart.py --symbols 588000,159930 --tfs 1d,1w --out-dir tmp/charts
+  ```
+
+---
+
 ## 目录结构
 
 ```text
@@ -152,8 +193,10 @@
 │   ├── screenshots/            # README 预览截图
 │   └── TASK_SPEC.md            # 系统规格与设计说明
 ├── scripts/
+│   ├── agent_radar.py          # AI Agent 三层数据命令行筛选与全景导出工具
 │   ├── launch_viewer.ps1       # 本地看盘服务启动脚本
 │   ├── register_task.ps1       # Windows 计划任务注册脚本（可选 15:30 本地定时）
+│   ├── render_agent_chart.py   # 无头 Playwright 纯净 K 线批量截屏工具（多模态用）
 │   └── run_1530.ps1            # 本地定时跑批入口脚本
 ├── src/
 │   ├── data/                   # 多源行情拉取、清洗与缓存
@@ -164,10 +207,13 @@
 │   ├── test_pa_invariants.py   # 价格行为结构与评分不变量测试
 │   └── visual_audit.py         # 图形绘制与视觉回归审计脚本
 ├── web/
+│   ├── data/                   # 导出数据包（symbols/、history_1d/、latest_report.json、ths_fund_flow_history.json 等）
+│   │   └── agent/              # AI Agent 数据层（universe_map.json、schema.json、visual_legend.md、pa_guide.md、charts/）
 │   ├── indicators/             # 离线指标计算
 │   ├── primitives/             # Lightweight Charts 自定义图层（水平区、斜线形态、筹码、极端PA高亮、手绘批注等）
 │   ├── vendor/                 # Lightweight Charts 独立运行时
 │   ├── app.js / index.html / styles.css / sw.js / manifest.webmanifest / icon.svg
+│   └── llms.txt                # AI Agent 标准数据层入口索引
 ├── LICENSE
 ├── requirements.txt
 └── start_viewer.bat            # Windows 一键启动本地看盘看板

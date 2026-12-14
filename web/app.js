@@ -603,6 +603,8 @@
     scoreTfs: new Set(['1w', '1d']),
     sectorDedup: false,
     sectorSignals: new Set(),
+    onlyTodayRec: false,
+    watchlist: null,
     fundFlowPeriod: '1d',
     catalogOpen: false,
     catalogHoverItem: null,
@@ -631,6 +633,10 @@
     pendingIndicators: null,
     isApplyingViewport: false,
     viewportSaveTimer: null,
+    ephemeralSession: false,
+    cleanMode: false,
+    urlOverrideBoard: null,
+    urlOverrideSymbol: null,
   };
 
   const els = {
@@ -704,6 +710,7 @@
       sectorDedup: Boolean(state.sectorDedup),
       selectedCategories: Array.from(state.selectedCategories),
       sectorSignals: Array.from(state.sectorSignals),
+      onlyTodayRec: Boolean(state.onlyTodayRec),
       showHigherTf: Boolean(state.showHigherTf),
       farMode: state.farMode,
       viewportBars: state.viewportBars,
@@ -715,6 +722,7 @@
   }
 
   function saveUserPrefs() {
+    if (state.ephemeralSession) return;
     UserPrefsStore.savePrefs(collectUserPrefs());
   }
 
@@ -806,6 +814,9 @@
     if (Array.isArray(prefs.sectorSignals)) {
       state.sectorSignals = new Set(prefs.sectorSignals.filter((s) => s === 'accumulation' || s === 'distribution'));
     }
+    if (typeof prefs.onlyTodayRec === 'boolean') {
+      state.onlyTodayRec = prefs.onlyTodayRec;
+    }
     if (typeof prefs.showHigherTf === 'boolean') {
       state.showHigherTf = prefs.showHigherTf;
     }
@@ -850,6 +861,59 @@
     }
   }
 
+  function parseUrlLaunchParams() {
+    let params;
+    try {
+      params = new URLSearchParams(window.location.search || '');
+    } catch (_) {
+      return null;
+    }
+    const rawBoard = (params.get('board') || '').trim().toLowerCase();
+    const board = (rawBoard === 'etf' || rawBoard === 'sector' || rawBoard === 'index') ? rawBoard : null;
+    const rawSymbol = (params.get('symbol') || '').trim();
+    const symbol = rawSymbol || null;
+    const rawTf = (params.get('tf') || '').trim();
+    const tf = (rawTf === '1M' || rawTf === '1w' || rawTf === '1d' || rawTf === '1h') ? rawTf : null;
+    const rawHigher = (params.get('higher_tf') || '').trim().toLowerCase();
+    const higherTf = (rawHigher === '1' || rawHigher === 'true')
+      ? true
+      : ((rawHigher === '0' || rawHigher === 'false') ? false : null);
+    const rawClean = (params.get('clean') || '').trim().toLowerCase();
+    const clean = rawClean === '1' || rawClean === 'true';
+    return { board, symbol, tf, higherTf, clean };
+  }
+
+  function applyUrlLaunchParams() {
+    const p = parseUrlLaunchParams();
+    if (!p) return;
+    if (p.board || p.symbol || p.clean) {
+      // 仅用于本次会话直达渲染，不覆盖 localStorage 中保存的用户偏好
+      state.ephemeralSession = true;
+    }
+    if (p.board) {
+      state.board = p.board;
+      state.urlOverrideBoard = p.board;
+    }
+    if (p.symbol) {
+      state.selectedSymbol = p.symbol;
+      state.urlOverrideSymbol = p.symbol;
+    }
+    if (p.tf) {
+      state.timeframe = p.tf;
+    }
+    if (p.higherTf !== null) {
+      state.showHigherTf = p.higherTf;
+    }
+    if (p.clean) {
+      state.cleanMode = true;
+      state.savedSidebarCollapsed = true;
+      state.catalogOpen = false;
+      if (document.body) document.body.classList.add('agent-clean-mode');
+      if (els.coldStartNotice) els.coldStartNotice.classList.add('hidden');
+      if (els.mobilePortraitHint) els.mobilePortraitHint.classList.add('hidden');
+    }
+  }
+
   async function resetAllUserPrefs() {
     UserPrefsStore.clearAll();
     state.board = 'etf';
@@ -861,6 +925,7 @@
     state.sectorDedup = false;
     state.selectedCategories = new Set();
     state.sectorSignals = new Set();
+    state.onlyTodayRec = false;
     state.showHigherTf = false;
     state.farMode = 'dim';
     state.viewportBars = '150';
@@ -933,7 +998,7 @@
   }
 
   function showColdStartNotice(text, autoHideMs) {
-    if (!els.coldStartNotice) return;
+    if (state.cleanMode || !els.coldStartNotice) return;
     if (coldStartTimer) {
       clearTimeout(coldStartTimer);
       coldStartTimer = null;
@@ -991,7 +1056,10 @@
     const modeChanged = state.lastLayoutMode !== nextMode;
 
     if (els.workspace && els.sidebarToggleBtn) {
-      if (portrait && modeChanged) {
+      if (state.cleanMode) {
+        els.workspace.classList.add('sidebar-collapsed');
+        els.sidebarToggleBtn.textContent = '▶';
+      } else if (portrait && modeChanged) {
         els.workspace.classList.add('sidebar-collapsed');
         els.sidebarToggleBtn.textContent = '▶';
       } else if (landscape && modeChanged) {
@@ -1005,7 +1073,7 @@
     }
 
     if (els.mobilePortraitHint) {
-      const showHint = portrait && !state.portraitHintDismissed;
+      const showHint = !state.cleanMode && portrait && !state.portraitHintDismissed;
       els.mobilePortraitHint.classList.toggle('hidden', !showHint);
     }
 
@@ -1370,7 +1438,9 @@
       const tf = state.timeframe;
       state.viewportSaveTimer = setTimeout(() => {
         state.viewportSaveTimer = null;
-        UserPrefsStore.setViewport(sym, tf, range);
+        if (!state.ephemeralSession) {
+          UserPrefsStore.setViewport(sym, tf, range);
+        }
       }, 250);
     });
 
@@ -1642,9 +1712,82 @@
     return raw.slice().sort((a, b) => (b.total_score || 0) - (a.total_score || 0));
   }
 
+  function getBeijingNowParts() {
+    const now = new Date();
+    try {
+      const fmt = new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Shanghai',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      });
+      const parts = Object.fromEntries(fmt.formatToParts(now).map((p) => [p.type, p.value]));
+      const hour = parts.hour === '24' ? '00' : parts.hour;
+      return {
+        date: `${parts.year}-${parts.month}-${parts.day}`,
+        hhmm: `${hour}:${parts.minute}`,
+      };
+    } catch (_) {
+      const utc8 = new Date(now.getTime() + 8 * 3600 * 1000);
+      const iso = utc8.toISOString();
+      return { date: iso.slice(0, 10), hhmm: iso.slice(11, 16) };
+    }
+  }
+
+  function getWatchlistState() {
+    const wl = state.watchlist;
+    const { date: beijingDate, hhmm: beijingHHMM } = getBeijingNowParts();
+    const hasActive = Boolean(wl && Array.isArray(wl.active) && wl.active.length > 0);
+    const staleByReport = Boolean(
+      state.report &&
+      state.report.trading_date &&
+      wl &&
+      wl.updated_date &&
+      state.report.trading_date > wl.updated_date
+    );
+    const expiredByClose = Boolean(
+      wl &&
+      wl.expires_after_close_of &&
+      (beijingDate > wl.expires_after_close_of ||
+        (beijingDate === wl.expires_after_close_of && beijingHHMM >= '15:00'))
+    );
+    const isExpired = !hasActive || staleByReport || expiredByClose;
+    const activeMap = new Map();
+    if (!isExpired) {
+      for (const entry of wl.active) {
+        if (!entry || typeof entry !== 'object') continue;
+        const key = String(entry.id || entry.symbol || entry.code || '').trim();
+        if (key) activeMap.set(key, entry);
+      }
+    }
+    const gapMessage = isExpired
+      ? (wl && wl.updated_date
+        ? `当日收盘已结束，上一期推荐（基于 ${wl.updated_date} 收盘）已自动清空；等待 AI 助理盘后看盘复盘后更新下一交易日推荐。`
+        : '当前暂无有效推荐；等待 AI 助理盘后看盘复盘后自动更新。')
+      : '';
+    return {
+      isExpired,
+      activeMap,
+      gapMessage,
+      updatedDate: wl && wl.updated_date ? wl.updated_date : null,
+    };
+  }
+
+  function getBoardRecCount(wlState) {
+    if (!wlState || wlState.isExpired || wlState.activeMap.size === 0) return 0;
+    let count = 0;
+    for (const it of state.items) {
+      if (wlState.activeMap.has(getItemId(it))) count++;
+    }
+    return count;
+  }
+
   function syncCategoryFilterPills() {
     if (!els.categoryFilters) return;
-    const isAllActive = state.selectedCategories.size === 0 && !state.sectorDedup && state.sectorSignals.size === 0;
+    const isAllActive = state.selectedCategories.size === 0 && !state.sectorDedup && state.sectorSignals.size === 0 && !state.onlyTodayRec;
     for (const pill of els.categoryFilters.querySelectorAll('.pill')) {
       if (pill.dataset.cat === 'all') {
         pill.classList.toggle('active', isAllActive);
@@ -1652,6 +1795,8 @@
         pill.classList.toggle('active', state.selectedCategories.has(pill.dataset.cat));
       } else if (pill.dataset.filterRole === 'dedup') {
         pill.classList.toggle('active', Boolean(state.sectorDedup));
+      } else if (pill.dataset.filterRole === 'today_rec') {
+        pill.classList.toggle('active', Boolean(state.onlyTodayRec));
       } else if (pill.dataset.signal) {
         pill.classList.toggle('active', state.sectorSignals.has(pill.dataset.signal));
       }
@@ -1661,11 +1806,17 @@
   function renderCategoryFilters() {
     if (!els.categoryFilters) return;
     const cats = BOARD_CATEGORIES[state.board] || BOARD_CATEGORIES.etf;
-    const isAllActive = state.selectedCategories.size === 0 && !state.sectorDedup && state.sectorSignals.size === 0;
+    const isAllActive = state.selectedCategories.size === 0 && !state.sectorDedup && state.sectorSignals.size === 0 && !state.onlyTodayRec;
     const parts = cats.map((c) => {
       const active = c.cat === 'all' ? isAllActive : state.selectedCategories.has(c.cat);
       return `<button class="pill${active ? ' active' : ''}" data-cat="${c.cat}">${c.label}</button>`;
     });
+
+    const wlState = getWatchlistState();
+    const recCount = getBoardRecCount(wlState);
+    parts.push(
+      `<button class="pill rec-pill${state.onlyTodayRec ? ' active' : ''}" id="todayRecBtn" data-filter-role="today_rec" type="button" title="${escapeHtml(wlState.gapMessage || '筛选今日 AI 复盘推荐标的')}">今日推荐 (${recCount})</button>`
+    );
 
     if (state.board === 'sector') {
       const rawDays = state.report && state.report.fund_flow_history_days;
@@ -2020,13 +2171,30 @@
     DiskCache.putMeta('latest_report', data);
 
     state.items = getBoardItems(data, state.board);
+    if (state.urlOverrideSymbol && !state.urlOverrideBoard && !state.items.some((it) => getItemId(it) === state.urlOverrideSymbol)) {
+      for (const candidateBoard of ['etf', 'sector', 'index']) {
+        if (candidateBoard === state.board) continue;
+        const candidateItems = getBoardItems(data, candidateBoard);
+        if (candidateItems.some((it) => getItemId(it) === state.urlOverrideSymbol)) {
+          state.board = candidateBoard;
+          state.items = candidateItems;
+          if (els.boardTabs) {
+            for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
+              tab.classList.toggle('active', tab.dataset.board === state.board);
+            }
+          }
+          break;
+        }
+      }
+    }
     syncSectorUI();
     syncTimeframeAvailability();
     applyFilters();
 
     const hasSelected = state.selectedSymbol && (
       state.items.some((it) => getItemId(it) === state.selectedSymbol) ||
-      state.extraEtfMap.has(state.selectedSymbol)
+      state.extraEtfMap.has(state.selectedSymbol) ||
+      state.urlOverrideSymbol === state.selectedSymbol
     );
     if ((!state.selectedSymbol || !hasSelected) && state.filteredItems.length > 0) {
       await selectSymbol(getItemId(state.filteredItems[0]), forceSymbolReload);
@@ -2039,8 +2207,25 @@
     idleFn(() => loadExtraEtfsIndex());
   }
 
+  async function loadWatchlist() {
+    try {
+      const resp = await fetch(`./data/watchlist.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (!resp.ok) {
+        state.watchlist = null;
+        return;
+      }
+      const wl = await resp.json();
+      state.watchlist = wl && typeof wl === 'object' ? wl : null;
+    } catch (_) {
+      state.watchlist = null;
+    }
+    renderCategoryFilters();
+    if (state.report) applyFilters();
+  }
+
   async function loadReport(bustCache) {
     let renderedFromCache = false;
+    const watchlistPromise = loadWatchlist();
     try {
       if (!bustCache) {
         const cachedReport = await DiskCache.getMeta('latest_report');
@@ -2055,6 +2240,7 @@
       const resp = await fetch(`./data/latest_report.json?t=${Date.now()}`, { cache: 'no-store' });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
+      await watchlistPromise;
       const netVersion = getReportVersion(data);
 
       if (renderedFromCache && netVersion && netVersion === state.cacheVersion) {
@@ -2107,9 +2293,23 @@
       if (distBtn) distBtn.textContent = `流出背离 (${distCount})`;
     }
 
-    const filtered = state.board === 'sector' && state.sectorSignals.size > 0
+    const wlState = getWatchlistState();
+    const recCount = getBoardRecCount(wlState);
+    const todayRecBtn = document.getElementById('todayRecBtn');
+    if (todayRecBtn) {
+      todayRecBtn.textContent = `今日推荐 (${recCount})`;
+      todayRecBtn.title = wlState.gapMessage || '筛选今日 AI 复盘推荐标的';
+    }
+
+    let filtered = state.board === 'sector' && state.sectorSignals.size > 0
       ? baseFiltered.filter((it) => state.sectorSignals.has(it.flow_signal))
       : baseFiltered;
+
+    if (state.onlyTodayRec) {
+      filtered = wlState.isExpired
+        ? []
+        : filtered.filter((it) => wlState.activeMap.has(getItemId(it)));
+    }
 
     if (state.board === 'etf' && q && state.extraEtfs.length > 0) {
       const seenIds = new Set(filtered.map((it) => getItemId(it)));
@@ -2147,8 +2347,13 @@
   }
 
   function renderEtfList() {
+    const wlState = getWatchlistState();
     if (state.filteredItems.length === 0) {
-      els.etfList.innerHTML = '<div class="empty-hint">无匹配标的</div>';
+      if (state.onlyTodayRec && (wlState.isExpired || getBoardRecCount(wlState) === 0)) {
+        els.etfList.innerHTML = `<div class="rec-gap-hint">${escapeHtml(wlState.gapMessage || '当前暂无有效推荐；等待 AI 助理盘后看盘复盘后自动更新。')}</div>`;
+      } else {
+        els.etfList.innerHTML = '<div class="empty-hint">无匹配标的</div>';
+      }
       return;
     }
 
@@ -2217,6 +2422,20 @@
         signalBadgeHtml = `<span class="signal-badge ${isAcc ? 'acc' : 'dist'}"${titleAttr}>${escapeHtml(label)}</span>`;
       }
       const extraBadgeHtml = item.in_pool === false ? '<span class="extra-badge">库外</span>' : '';
+      let recBadgeHtml = '';
+      if (!wlState.isExpired && wlState.activeMap.has(itemId)) {
+        const rec = wlState.activeMap.get(itemId);
+        const sideLabel = rec.side === 'right' ? '荐·右侧' : (rec.side === 'left' ? '荐·左侧' : '荐');
+        const recTitleParts = [];
+        if (rec.setup_type) recTitleParts.push(rec.setup_type);
+        if (rec.entry_zone) recTitleParts.push(`入场: ${rec.entry_zone}`);
+        if (rec.stop_loss) recTitleParts.push(`止损: ${rec.stop_loss}`);
+        if (rec.target_1 || rec.target_2) recTitleParts.push(`目标: ${[rec.target_1, rec.target_2].filter(Boolean).join(' / ')}`);
+        if (rec.est_rr !== undefined && rec.est_rr !== null) recTitleParts.push(`R:R ${rec.est_rr}`);
+        if (rec.thesis) recTitleParts.push(rec.thesis);
+        const recTitleAttr = recTitleParts.length > 0 ? ` title="${escapeHtml(recTitleParts.join(' | '))}"` : '';
+        recBadgeHtml = `<span class="rec-badge"${recTitleAttr}>${escapeHtml(sideLabel)}</span>`;
+      }
 
       div.innerHTML = `
         <div class="etf-row-top">
@@ -2224,7 +2443,7 @@
           <span class="etf-price ${chgCls}">${priceStr}</span>
         </div>
         <div class="etf-row-bot">
-          <span class="etf-code-wrap"><span class="etf-code">${displayCode}</span>${extraBadgeHtml}${signalBadgeHtml}${factorBadgeHtml}</span>
+          <span class="etf-code-wrap"><span class="etf-code">${displayCode}</span>${extraBadgeHtml}${recBadgeHtml}${signalBadgeHtml}${factorBadgeHtml}</span>
           ${hasChg ? `<span class="etf-chg ${chgCls}">${chgStr}</span>` : '<span class="etf-chg"></span>'}
         </div>
       `;
@@ -3290,12 +3509,15 @@
         state.selectedCategories.clear();
         state.sectorSignals.clear();
         state.sectorDedup = false;
+        state.onlyTodayRec = false;
       } else if (pill.dataset.cat) {
         const cat = pill.dataset.cat;
         if (state.selectedCategories.has(cat)) state.selectedCategories.delete(cat);
         else state.selectedCategories.add(cat);
       } else if (pill.dataset.filterRole === 'dedup') {
         state.sectorDedup = !state.sectorDedup;
+      } else if (pill.dataset.filterRole === 'today_rec') {
+        state.onlyTodayRec = !state.onlyTodayRec;
       } else if (pill.dataset.signal) {
         const sig = pill.dataset.signal;
         if (state.sectorSignals.has(sig)) state.sectorSignals.delete(sig);
@@ -3448,6 +3670,7 @@
   }
 
   restoreUserPrefs();
+  applyUrlLaunchParams();
   syncAllUIFromState();
   bindEvents();
   initChart();

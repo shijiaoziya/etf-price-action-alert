@@ -2,9 +2,9 @@
  * sw.js
  * 静态外壳离线 Service Worker：
  * - 仅对静态外壳资源做 Cache-First + 后台 SWR 更新
- * - ./data/* 及非静态资源请求全部直通放行
+ * - ./llms.txt、./data/* 及非静态资源请求全部直通放行
  */
-const CACHE_NAME = 'pa-alert-shell-v4';
+const CACHE_NAME = 'pa-alert-shell-v5';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -33,7 +33,7 @@ function isStaticShellAsset(url) {
   if (url.origin !== self.location.origin) return false;
   const scopePath = getScopePath();
   const path = url.pathname;
-  if (path.startsWith(scopePath + 'data/')) return false;
+  if (path.startsWith(scopePath + 'data/') || path === scopePath + 'llms.txt') return false;
   if (path === scopePath || path === scopePath + 'index.html') return true;
   if (path === scopePath + 'manifest.webmanifest' || path === scopePath + 'icon.svg') return true;
   if (path === scopePath + 'styles.css' || path === scopePath + 'app.js') return true;
@@ -80,7 +80,7 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  // ./data/* 及非静态资源全部直通放行
+  // ./llms.txt、./data/* 及非静态资源全部直通放行
   if (!isStaticShellAsset(url)) return;
 
   event.respondWith(

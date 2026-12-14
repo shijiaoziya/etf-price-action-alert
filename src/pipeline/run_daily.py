@@ -31,6 +31,7 @@ from src.data.universe import (
     load_universe,
     save_extra_etf_universe,
 )
+from src.pipeline.agent_export import export_agent_layer
 from src.price_action.ai_reviewer import review_top_symbols
 from src.price_action.factors import compute_raw_factors, score_board_factors
 from src.price_action.scorer import analyze_symbol, load_settings, rank_universe
@@ -1380,6 +1381,11 @@ def run_pipeline(
     }
     _atomic_write_json(latest_report_path, report_payload)
     _attach_best_etf_to_boards(data_dir=latest_report_path.parent, symbols_dir=symbols_dir)
+    agent_summary = export_agent_layer(
+        data_dir=latest_report_path.parent,
+        symbols_dir=symbols_dir,
+        ths_flow_history_path=DEFAULT_THS_FLOW_HISTORY_PATH,
+    )
 
     elapsed = round(time.perf_counter() - t0, 2)
     logger.info(

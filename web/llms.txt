@@ -1,0 +1,29 @@
+# ETF Price Action Alert — AI Agent Data Layer
+
+> 三层无损 + 空间感 + 完整筛选排序的 Price Action 看盘数据层（覆盖 120 核心 ETF + 90 同花顺行业 + 31 核心指数，共 241 只标的）。
+
+## Layer 1: 宏观与全市场索引
+- [Agent Universe Map](data/agent/universe_map.json): 241 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流、风格标签与相似走势聚类，含 `market_regime` 核心指数快照。
+- [Agent Schema](data/agent/schema.json): 全部字段、4 类交互、6 档关键度打分、`shared_vp` `tuple3` 解包公式、双归一化资金流背离公式的机器可读词典。
+- [PA Decision Guide](data/agent/pa_guide.md): 主信号 vs 辅助信号、左右侧买点、R:R 估算、顺大顺小与剔除规则。
+- [Visual Legend](data/agent/visual_legend.md): 与 Web 前端 `web/primitives/*.js` 完全对齐的像素级视觉图例。
+
+## Layer 2: 单标的紧凑全景空间视图
+- [Single Symbol Chart MD](data/agent/charts/{id}.md): 241 份单标的 Markdown 全景图，包含概览、上下价位阶梯 (R3~R1 / S1~S3)、4 周期 ZigZag 结构链、VP、最近 `20日/12周/8月/16小时` OHLCV+量比+影线表。
+
+## Layer 3: 全量无损原始数据与资金流
+- [Latest Report](data/latest_report.json): 每日全量榜单摘要。
+- [Symbol Detail JSON](data/symbols/{id}.json): 单标的全量 `1M/1w/1d(近400根)/1h` K线、完整 `key_levels`、`patterns`、`zigzag`、`shared_vp`。
+- [Older 1d History](data/history_1d/{id}.json): 超过 400 根的更早期日线紧凑元组 `[time, open, high, low, close, volume]`。
+- [THS Fund Flow History](data/ths_fund_flow_history.json): 同花顺 90 行业近 30 日资金流与双归一化背离历史。
+- [Active Watchlist](data/watchlist.json): 今日推荐与重点跟踪池（含有效期与多空计划，收盘空档期由前端自动清空展示）。
+
+## Web 干净直达 URL 参数
+- `?board={etf|sector|index}&symbol={id}&tf={1M|1w|1d|1h}&higher_tf=1&clean=1`
+
+## CLI 工具
+- `E:\Python\python.exe scripts/agent_radar.py --market-regime` — 查看核心指数宏观环境
+- `E:\Python\python.exe scripts/agent_radar.py --board etf --sort score --limit 10` — 多维筛选与排序
+- `E:\Python\python.exe scripts/agent_radar.py --chart 159930` — 输出单标的 Layer 2 Markdown 全景图
+- `E:\Python\python.exe scripts/agent_radar.py --raw 159930` — 读取单标的 Layer 3 无损 JSON
+- 可选图表渲染：`scripts/render_agent_chart.py`（若本地/工作区配置）

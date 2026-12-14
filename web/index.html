@@ -11,7 +11,35 @@
   <link rel="manifest" href="./manifest.webmanifest" />
   <link rel="icon" type="image/svg+xml" href="./icon.svg" />
   <link rel="apple-touch-icon" href="./icon.svg" />
+  <link rel="alternate" type="text/plain" href="./llms.txt" title="LLM & AI Agent Guide" />
+  <link rel="describedby" type="application/json" href="./data/agent/schema.json" />
   <link rel="stylesheet" href="./styles.css" />
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@type": "WebApplication",
+      "name": "A股ETF关键位雷达",
+      "description": "A股ETF、行业板块与主要指数的价格行为学关键支撑阻力位、结构形态与多周期K线分析系统，支持Agent静态JSON读取与URL直达纯净看图。",
+      "applicationCategory": "FinanceApplication",
+      "operatingSystem": "Web",
+      "inLanguage": "zh-CN",
+      "isAccessibleForFree": true,
+      "subjectOf": [
+        {
+          "@type": "CreativeWork",
+          "name": "LLM & AI Agent Guide",
+          "encodingFormat": "text/plain",
+          "url": "./llms.txt"
+        },
+        {
+          "@type": "Dataset",
+          "name": "Agent Data Schema",
+          "encodingFormat": "application/json",
+          "url": "./data/agent/schema.json"
+        }
+      ]
+    }
+  </script>
 </head>
 <body>
   <div id="app" class="app-shell">
