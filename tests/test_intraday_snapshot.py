@@ -304,14 +304,15 @@ def test_workflows_yaml_syntax_and_config() -> None:
     intraday_text = (ROOT_DIR / ".github" / "workflows" / "intraday_1h.yml").read_text(encoding="utf-8")
     intraday_wf = yaml.safe_load(intraday_text)
 
-    # daily_1530.yml saves extra-etfs-published-${{ github.run_id }} before Pages upload
+    # daily_1530.yml saves extra-etfs-published-* and web-data-published-* before Pages upload
     merge_steps = daily_wf["jobs"]["merge-and-deploy"]["steps"]
     save_steps = [s for s in merge_steps if s.get("uses") == "actions/cache/save@v4"]
-    assert len(save_steps) == 1
+    assert len(save_steps) == 2
     assert save_steps[0]["with"]["key"] == "extra-etfs-published-${{ github.run_id }}"
-    save_idx = merge_steps.index(save_steps[0])
+    assert save_steps[1]["with"]["key"] == "web-data-published-${{ github.run_id }}"
     upload_idx = next(i for i, s in enumerate(merge_steps) if s.get("uses") == "actions/upload-pages-artifact@v3")
-    assert save_idx < upload_idx
+    for s in save_steps:
+        assert merge_steps.index(s) < upload_idx
 
     # intraday_1h.yml crons, permissions, concurrency, cache restore, no fund flow commit
     on_block = intraday_wf.get(True) or intraday_wf.get("on")
@@ -328,11 +329,13 @@ def test_workflows_yaml_syntax_and_config() -> None:
 
 
 def test_deploy_pages_workflow_yaml_and_config() -> None:
-    deploy_wf = yaml.safe_load((ROOT_DIR / ".github" / "workflows" / "deploy_pages.yml").read_text(encoding="utf-8"))
+    deploy_text = (ROOT_DIR / ".github" / "workflows" / "deploy_pages.yml").read_text(encoding="utf-8")
+    deploy_wf = yaml.safe_load(deploy_text)
 
     on_block = deploy_wf.get(True) or deploy_wf.get("on")
     assert "main" in on_block["push"]["branches"]
     assert "web/**" in on_block["push"]["paths"]
+    assert "data/watchlist/**" in on_block["push"]["paths"]
     assert ".github/workflows/deploy_pages.yml" in on_block["push"]["paths"]
     assert "workflow_dispatch" in on_block
     assert deploy_wf["permissions"] == {"contents": "read", "pages": "write", "id-token": "write"}
@@ -341,9 +344,32 @@ def test_deploy_pages_workflow_yaml_and_config() -> None:
     assert "deploy-pages" in deploy_wf["jobs"]
     steps = deploy_wf["jobs"]["deploy-pages"]["steps"]
     restore_steps = [s for s in steps if s.get("uses") == "actions/cache/restore@v4"]
-    assert len(restore_steps) == 1
-    assert restore_steps[0]["with"]["key"] == "extra-etfs-published-deploy"
-    assert "extra-etfs-published-" in restore_steps[0]["with"]["restore-keys"]
+    assert len(restore_steps) == 3
+    assert restore_steps[0]["with"]["key"] == "web-data-published-deploy"
+    assert "web-data-published-" in restore_steps[0]["with"]["restore-keys"]
+    assert restore_steps[1]["with"]["key"] == "extra-etfs-published-deploy"
+    assert "extra-etfs-published-" in restore_steps[1]["with"]["restore-keys"]
+    assert restore_steps[2]["with"]["key"] == "multiboard-cache-deploy"
+    assert "multiboard-cache-" in restore_steps[2]["with"]["restore-keys"]
+
+    assert "--skip-fetch" in deploy_text
+    assert "steps.check-data.outputs.has_data != 'true'" in deploy_text
+    assert "data/watchlist/active_watchlist.json" in deploy_text
+    for required_file in (
+        "web/data/latest_report.json",
+        "web/data/watchlist.json",
+        "web/data/bundle_etf.json",
+        "web/data/bundle_sector.json",
+        "web/data/bundle_index.json",
+    ):
+        assert f"test -s {required_file}" in deploy_text
+
+    daily_text = (ROOT_DIR / ".github" / "workflows" / "daily_1530.yml").read_text(encoding="utf-8")
+    intraday_text = (ROOT_DIR / ".github" / "workflows" / "intraday_1h.yml").read_text(encoding="utf-8")
+    assert "web-data-published-${{ github.run_id }}" in daily_text
+    assert "web-data-published-${{ github.run_id }}" in intraday_text
+    assert "test -s web/data/latest_report.json" in intraday_text
+    assert "test -s web/data/watchlist.json" in intraday_text
 
     uses_list = [s.get("uses") for s in steps if s.get("uses")]
     assert "actions/configure-pages@v5" in uses_list

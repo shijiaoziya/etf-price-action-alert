@@ -82,6 +82,17 @@ jobs:
             exit 1
           fi
 
+      - name: Verify required web/data files exist
+        run: |
+          test -s web/data/latest_report.json
+          test -s web/data/watchlist.json
+
+      - name: Save full web/data cache for fast Pages deploys
+        uses: actions/cache/save@v4
+        with:
+          path: web/data
+          key: web-data-published-${{ github.run_id }}
+
       - name: Configure GitHub Pages
         uses: actions/configure-pages@v5
 

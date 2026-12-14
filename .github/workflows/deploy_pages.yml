@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'web/**'
+      - 'data/watchlist/**'
       - '.github/workflows/deploy_pages.yml'
   workflow_dispatch:
 
@@ -27,7 +28,17 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore published extra ETFs cache
+      - name: Restore full web/data cache
+        id: restore-web-data
+        uses: actions/cache/restore@v4
+        with:
+          path: web/data
+          key: web-data-published-deploy
+          restore-keys: |
+            web-data-published-
+
+      - name: Restore published extra ETFs cache if missing
+        if: hashFiles('web/data/etf_extra_index.json') == ''
         uses: actions/cache/restore@v4
         with:
           path: |
@@ -37,6 +48,57 @@ jobs:
           key: extra-etfs-published-deploy
           restore-keys: |
             extra-etfs-published-
+
+      - name: Check if web/data/latest_report.json exists
+        id: check-data
+        run: |
+          if [ -s web/data/latest_report.json ]; then
+            echo "has_data=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_data=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Python 3.12 (fallback rebuild)
+        if: steps.check-data.outputs.has_data != 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Restore core data/cache (fallback rebuild)
+        if: steps.check-data.outputs.has_data != 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: data/cache
+          key: multiboard-cache-deploy
+          restore-keys: |
+            multiboard-cache-
+
+      - name: Install dependencies (fallback rebuild)
+        if: steps.check-data.outputs.has_data != 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Rebuild web/data from local cache (fallback)
+        if: steps.check-data.outputs.has_data != 'true'
+        run: |
+          python -m src.pipeline.run_daily --skip-fetch
+
+      - name: Save full web/data cache for fast Pages deploys
+        if: steps.check-data.outputs.has_data != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: web/data
+          key: web-data-published-${{ github.run_id }}
+
+      - name: Sync latest active watchlist before deploy
+        run: |
+          mkdir -p web/data && if [ -f data/watchlist/active_watchlist.json ]; then cp data/watchlist/active_watchlist.json web/data/watchlist.json; fi
+
+      - name: Verify required web/data artifacts (pre-deploy gate)
+        run: |
+          test -s web/data/latest_report.json && test -s web/data/watchlist.json && test -s web/data/bundle_etf.json && test -s web/data/bundle_sector.json && test -s web/data/bundle_index.json
 
       - name: Verify web/ size is under 900 MB
         run: |
