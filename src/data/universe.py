@@ -243,6 +243,22 @@ BROAD_KEYWORDS = (
     "MSCI",
 )
 
+# Minimum daily turnover (in 10k RMB) required for broad/style/regional ETFs
+# to prevent low-liquidity ETFs from re-entering the core pool on future rebuilds.
+MIN_BROAD_TURNOVER_WAN: float = 3000.0
+BROAD_LIQUIDITY_KEYWORDS: tuple[str, ...] = (
+    "ESG",
+    "基本面",
+    "G60",
+    "成渝",
+    "一带一路",
+    "国货",
+    "专精特新",
+    "新经济",
+    "超大盘",
+    "A100",
+)
+
 
 def _make_session() -> requests.Session:
     """Create a requests.Session bypassing system proxy with standard UA."""
@@ -349,6 +365,13 @@ def fetch_live_quotes_and_dedupe_indices(
             )
             floor = min_scarce_turnover_wan if is_scarce else min_turnover_wan
             if turn_wan < floor:
+                continue
+
+            cat, _ = classify_etf(tname, item["ftype"])
+            is_broad_or_style = cat == "宽基策略" or any(
+                k in tname for k in BROAD_LIQUIDITY_KEYWORDS
+            )
+            if is_broad_or_style and turn_wan < MIN_BROAD_TURNOVER_WAN:
                 continue
 
             live_rows.append(

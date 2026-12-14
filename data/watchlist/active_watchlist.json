@@ -79,29 +79,6 @@
       "invalidation": "跌破1.282（失守11-23前低1.291及周线上升支撑线）。"
     },
     {
-      "id": "517180",
-      "code": "517180",
-      "name": "中国国企ETF南方",
-      "board": "etf",
-      "sub_board": "broad_strategy",
-      "setup_type": "channel_lower_limit",
-      "side": "left",
-      "entry_zone": [
-        1.678,
-        1.69
-      ],
-      "stop_loss": 1.658,
-      "target_1": 1.745,
-      "target_2": 1.771,
-      "est_rr": 2.35,
-      "est_win_rate": 0.53,
-      "status": "watching",
-      "added_date": "2026-12-14",
-      "last_reviewed_date": "2026-12-14",
-      "thesis": "1W 5触上升支撑线(1.6818)、1D 7触上升线(1.6725)与周线VP POC(1.683)三重交汇；12-14 1H精准下探1.6822后连续4阳拉回1.7148，挂单回踩1.678-1.690支撑带介入。",
-      "invalidation": "跌破1.658（失守12-07前低1.6626及周线上升支撑）。"
-    },
-    {
       "id": "563010",
       "code": "563010",
       "name": "电信ETF易方达",

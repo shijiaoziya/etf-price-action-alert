@@ -3982,6 +3982,17 @@
     "in_pool": false
   },
   {
+    "id": "159391",
+    "symbol": "159391",
+    "code": "159391",
+    "board": "etf_extra",
+    "name": "大盘价值ETF博时",
+    "exchange": "sz",
+    "category": "宽基策略",
+    "sub_category": "大盘价值",
+    "in_pool": false
+  },
+  {
     "id": "159392",
     "symbol": "159392",
     "code": "159392",
@@ -5145,6 +5156,17 @@
     "exchange": "sz",
     "category": "行业",
     "sub_category": "创新药",
+    "in_pool": false
+  },
+  {
+    "id": "159623",
+    "symbol": "159623",
+    "code": "159623",
+    "board": "etf_extra",
+    "name": "成渝经济圈ETF博时",
+    "exchange": "sz",
+    "category": "行业",
+    "sub_category": "成渝经济圈",
     "in_pool": false
   },
   {
@@ -6633,6 +6655,17 @@
     "in_pool": false
   },
   {
+    "id": "159822",
+    "symbol": "159822",
+    "code": "159822",
+    "board": "etf_extra",
+    "name": "新经济ETF银华",
+    "exchange": "sz",
+    "category": "跨境",
+    "sub_category": "新经济",
+    "in_pool": false
+  },
+  {
     "id": "159824",
     "symbol": "159824",
     "code": "159824",
@@ -7887,6 +7920,17 @@
     "in_pool": false
   },
   {
+    "id": "510020",
+    "symbol": "510020",
+    "code": "510020",
+    "board": "etf_extra",
+    "name": "超大盘ETF博时",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "超大盘",
+    "in_pool": false
+  },
+  {
     "id": "510030",
     "symbol": "510030",
     "code": "510030",
@@ -8360,6 +8404,17 @@
     "in_pool": false
   },
   {
+    "id": "510770",
+    "symbol": "510770",
+    "code": "510770",
+    "board": "etf_extra",
+    "name": "G60创新ETF申万菱信",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "G60创新",
+    "in_pool": false
+  },
+  {
     "id": "510800",
     "symbol": "510800",
     "code": "510800",
@@ -8434,6 +8489,17 @@
     "exchange": "sh",
     "category": "宽基策略",
     "sub_category": "上证指数",
+    "in_pool": false
+  },
+  {
+    "id": "510990",
+    "symbol": "510990",
+    "code": "510990",
+    "board": "etf_extra",
+    "name": "180ESGETF工银",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "180ESG",
     "in_pool": false
   },
   {
@@ -9064,6 +9130,17 @@
     "in_pool": false
   },
   {
+    "id": "512530",
+    "symbol": "512530",
+    "code": "512530",
+    "board": "etf_extra",
+    "name": "沪深300红利ETF建信",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "沪深300红利",
+    "in_pool": false
+  },
+  {
     "id": "512550",
     "symbol": "512550",
     "code": "512550",
@@ -9240,6 +9317,17 @@
     "in_pool": false
   },
   {
+    "id": "512750",
+    "symbol": "512750",
+    "code": "512750",
+    "board": "etf_extra",
+    "name": "基本面50ETF嘉实",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "基本面50",
+    "in_pool": false
+  },
+  {
     "id": "512760",
     "symbol": "512760",
     "code": "512760",
@@ -9336,6 +9424,17 @@
     "exchange": "sh",
     "category": "行业",
     "sub_category": "有色",
+    "in_pool": false
+  },
+  {
+    "id": "512950",
+    "symbol": "512950",
+    "code": "512950",
+    "board": "etf_extra",
+    "name": "央企改革ETF华夏",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "央企改革",
     "in_pool": false
   },
   {
@@ -10153,6 +10252,17 @@
     "in_pool": false
   },
   {
+    "id": "515110",
+    "symbol": "515110",
+    "code": "515110",
+    "board": "etf_extra",
+    "name": "一带一路ETF易方达",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "一带一路",
+    "in_pool": false
+  },
+  {
     "id": "515120",
     "symbol": "515120",
     "code": "515120",
@@ -10579,6 +10689,17 @@
     "exchange": "sh",
     "category": "行业",
     "sub_category": "金融科技",
+    "in_pool": false
+  },
+  {
+    "id": "515750",
+    "symbol": "515750",
+    "code": "515750",
+    "board": "etf_extra",
+    "name": "科技50ETF富国",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "科技50",
     "in_pool": false
   },
   {
@@ -11679,6 +11800,17 @@
     "exchange": "sh",
     "category": "宽基策略",
     "sub_category": "沪港深500",
+    "in_pool": false
+  },
+  {
+    "id": "517180",
+    "symbol": "517180",
+    "code": "517180",
+    "board": "etf_extra",
+    "name": "中国国企ETF南方",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "中国国企",
     "in_pool": false
   },
   {
@@ -12914,6 +13046,17 @@
     "in_pool": false
   },
   {
+    "id": "561130",
+    "symbol": "561130",
+    "code": "561130",
+    "board": "etf_extra",
+    "name": "国货ETF富国",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "国货",
+    "in_pool": false
+  },
+  {
     "id": "561160",
     "symbol": "561160",
     "code": "561160",
@@ -12955,6 +13098,17 @@
     "exchange": "sh",
     "category": "行业",
     "sub_category": "碳中和",
+    "in_pool": false
+  },
+  {
+    "id": "561200",
+    "symbol": "561200",
+    "code": "561200",
+    "board": "etf_extra",
+    "name": "中证A100ETF工银",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "中证A100",
     "in_pool": false
   },
   {
@@ -13351,6 +13505,17 @@
     "exchange": "sh",
     "category": "宽基策略",
     "sub_category": "A500红利低波",
+    "in_pool": false
+  },
+  {
+    "id": "561690",
+    "symbol": "561690",
+    "code": "561690",
+    "board": "etf_extra",
+    "name": "300质量ETF农银",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "300质量",
     "in_pool": false
   },
   {
@@ -13860,6 +14025,17 @@
     "in_pool": false
   },
   {
+    "id": "562530",
+    "symbol": "562530",
+    "code": "562530",
+    "board": "etf_extra",
+    "name": "中证1000价值ETF华夏",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "中证1000价值",
+    "in_pool": false
+  },
+  {
     "id": "562550",
     "symbol": "562550",
     "code": "562550",
@@ -14000,6 +14176,17 @@
     "exchange": "sh",
     "category": "行业",
     "sub_category": "集成电路",
+    "in_pool": false
+  },
+  {
+    "id": "562850",
+    "symbol": "562850",
+    "code": "562850",
+    "board": "etf_extra",
+    "name": "央企能源ETF嘉实",
+    "exchange": "sh",
+    "category": "宽基策略",
+    "sub_category": "央企能源",
     "in_pool": false
   },
   {
@@ -14231,6 +14418,17 @@
     "exchange": "sh",
     "category": "宽基策略",
     "sub_category": "中证2000",
+    "in_pool": false
+  },
+  {
+    "id": "563210",
+    "symbol": "563210",
+    "code": "563210",
+    "board": "etf_extra",
+    "name": "专精特新ETF富国",
+    "exchange": "sh",
+    "category": "行业",
+    "sub_category": "专精特新",
     "in_pool": false
   },
   {

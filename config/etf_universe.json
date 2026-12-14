@@ -483,13 +483,6 @@
     "sub_category": "家电"
   },
   {
-    "symbol": "510020",
-    "name": "超大盘ETF博时",
-    "exchange": "sh",
-    "category": "宽基策略",
-    "sub_category": "超大盘"
-  },
-  {
     "symbol": "159707",
     "name": "地产ETF华宝",
     "exchange": "sz",
@@ -637,13 +630,6 @@
     "sub_category": "东南亚科技"
   },
   {
-    "symbol": "512530",
-    "name": "沪深300红利ETF建信",
-    "exchange": "sh",
-    "category": "宽基策略",
-    "sub_category": "沪深300红利"
-  },
-  {
     "symbol": "159666",
     "name": "交通运输ETF华夏",
     "exchange": "sz",
@@ -658,25 +644,11 @@
     "sub_category": "银行AH优选"
   },
   {
-    "symbol": "515750",
-    "name": "科技50ETF富国",
-    "exchange": "sh",
-    "category": "行业",
-    "sub_category": "科技50"
-  },
-  {
     "symbol": "159616",
     "name": "农牧ETF建信",
     "exchange": "sz",
     "category": "行业",
     "sub_category": "农牧"
-  },
-  {
-    "symbol": "561130",
-    "name": "国货ETF富国",
-    "exchange": "sh",
-    "category": "行业",
-    "sub_category": "国货"
   },
   {
     "symbol": "159151",
@@ -686,46 +658,11 @@
     "sub_category": "食品"
   },
   {
-    "symbol": "563210",
-    "name": "专精特新ETF富国",
-    "exchange": "sh",
-    "category": "行业",
-    "sub_category": "专精特新"
-  },
-  {
-    "symbol": "510990",
-    "name": "180ESGETF工银",
-    "exchange": "sh",
-    "category": "行业",
-    "sub_category": "180ESG"
-  },
-  {
-    "symbol": "562850",
-    "name": "央企能源ETF嘉实",
-    "exchange": "sh",
-    "category": "宽基策略",
-    "sub_category": "央企能源"
-  },
-  {
     "symbol": "159643",
     "name": "疫苗ETF国泰",
     "exchange": "sz",
     "category": "行业",
     "sub_category": "疫苗"
-  },
-  {
-    "symbol": "517180",
-    "name": "中国国企ETF南方",
-    "exchange": "sh",
-    "category": "宽基策略",
-    "sub_category": "中国国企"
-  },
-  {
-    "symbol": "561690",
-    "name": "300质量ETF农银",
-    "exchange": "sh",
-    "category": "宽基策略",
-    "sub_category": "300质量"
   },
   {
     "symbol": "159703",
@@ -763,20 +700,6 @@
     "sub_category": "高端制造"
   },
   {
-    "symbol": "512950",
-    "name": "央企改革ETF华夏",
-    "exchange": "sh",
-    "category": "宽基策略",
-    "sub_category": "央企改革"
-  },
-  {
-    "symbol": "159623",
-    "name": "成渝经济圈ETF博时",
-    "exchange": "sz",
-    "category": "行业",
-    "sub_category": "成渝经济圈"
-  },
-  {
     "symbol": "159701",
     "name": "物联网ETF招商",
     "exchange": "sz",
@@ -784,59 +707,10 @@
     "sub_category": "物联网"
   },
   {
-    "symbol": "561200",
-    "name": "中证A100ETF工银",
-    "exchange": "sh",
-    "category": "宽基策略",
-    "sub_category": "中证A100"
-  },
-  {
-    "symbol": "515110",
-    "name": "一带一路ETF易方达",
-    "exchange": "sh",
-    "category": "行业",
-    "sub_category": "一带一路"
-  },
-  {
-    "symbol": "159391",
-    "name": "大盘价值ETF博时",
-    "exchange": "sz",
-    "category": "宽基策略",
-    "sub_category": "大盘价值"
-  },
-  {
-    "symbol": "512750",
-    "name": "基本面50ETF嘉实",
-    "exchange": "sh",
-    "category": "行业",
-    "sub_category": "基本面50"
-  },
-  {
-    "symbol": "562530",
-    "name": "中证1000价值ETF华夏",
-    "exchange": "sh",
-    "category": "宽基策略",
-    "sub_category": "中证1000价值"
-  },
-  {
-    "symbol": "159822",
-    "name": "新经济ETF银华",
-    "exchange": "sz",
-    "category": "跨境",
-    "sub_category": "新经济"
-  },
-  {
     "symbol": "515730",
     "name": "家居家电ETF永赢",
     "exchange": "sh",
     "category": "行业",
     "sub_category": "家居家电"
-  },
-  {
-    "symbol": "510770",
-    "name": "G60创新ETF申万菱信",
-    "exchange": "sh",
-    "category": "行业",
-    "sub_category": "G60创新"
   }
 ]

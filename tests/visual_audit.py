@@ -907,7 +907,7 @@ def run_audit() -> dict[str, Any]:
             page.wait_for_timeout(200)
             all_tf_sidebar = read_sidebar_scores()
             all_tf_ids = [x["id"] for x in all_tf_sidebar]
-            all_tf_vals = [sort_value(pool_by_id[i], "score", ("1M", "1w", "1d", "1h")) for i in all_tf_ids if i in pool_by_id]
+            all_tf_vals = [sort_value(pool_by_id[i], "score", ("1w", "1d", "1h", "1M")) for i in all_tf_ids if i in pool_by_id]
             all_tf_mono = all(all_tf_vals[i] >= all_tf_vals[i + 1] for i in range(len(all_tf_vals) - 1))
             scores_changed = [x["score"] for x in all_tf_sidebar] != [x["score"] for x in base_sidebar]
             order_changed = all_tf_ids != [x["id"] for x in base_sidebar]
@@ -1630,8 +1630,9 @@ def run_audit() -> dict[str, Any]:
             clear_search(page)
             empty = list_dom_items(page)
             metrics["search_empty"] = {"n": len(empty), "extra": sum(1 for d in empty if d["extra"])}
-            if len(empty) != 120 or any(d["extra"] for d in empty):
-                fail("Search", f"empty search should list 120 in-pool only: {metrics['search_empty']}")
+            expected_pool_count = len(load_json(ROOT_DIR / "config" / "etf_universe.json"))
+            if len(empty) != expected_pool_count or any(d["extra"] for d in empty):
+                fail("Search", f"empty search should list {expected_pool_count} in-pool only: {metrics['search_empty']}")
             kw, exp_in, exp_ex = pick_search_keyword(pool_etf, extras)
             page.locator("#searchInput").fill(kw)
             page.wait_for_timeout(300)
@@ -1723,7 +1724,7 @@ def run_audit() -> dict[str, Any]:
                 ("159131", "1d", "audit_v9_mw_origin.png", "159131 港股通信息技术ETF华宝 1d W底+起涨点"),
                 # 2026-12-12 #193: 159151/159206 结构已按审查意见被拒绝，换为新导出的代表标的
                 ("159323", "1d", "audit_v9_diag.png", "159323 港股通汽车ETF华夏 1d 下降楔形"),
-                ("159623", "1w", "audit_v9_rounding.png", "159623 成渝经济圈ETF博时 1w 圆弧顶"),
+                ("516560", "1w", "audit_v9_rounding.png", "516560 养老ETF华宝 1w 圆弧顶"),
                 ("159866", "1h", "audit_v9_rounding_1h.png", "159866 日经ETF工银 1h 圆弧顶"),
             ]
             hover_all: dict[str, Any] = {}

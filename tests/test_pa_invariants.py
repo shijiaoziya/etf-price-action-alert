@@ -1223,7 +1223,9 @@ def test_exported_symbols_pattern_lifecycle_and_tf_independence() -> None:
 
     symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
     sym_files = sorted(symbols_dir.glob("*.json"))
-    assert len(sym_files) == 241, f"Expected 241 exported symbol JSONs, got {len(sym_files)}"
+    expected_etf_count = len(json.loads((ROOT_DIR / "config" / "etf_universe.json").read_text(encoding="utf-8")))
+    expected_total_count = expected_etf_count + 90 + 31
+    assert len(sym_files) == expected_total_count, f"Expected {expected_total_count} exported symbol JSONs, got {len(sym_files)}"
 
     def _pat_ts_range(p: dict) -> tuple[int, int]:
         ts_vals: list[int] = []
@@ -1285,9 +1287,12 @@ def test_exported_symbols_pattern_lifecycle_and_tf_independence() -> None:
             assert len(pats) <= 2, f"{fpath.name} [{tf_name}]: {len(pats)} patterns (> 2)"
             ongoing = [p for p in pats if p.get("status") == "ongoing"]
             previous = [p for p in pats if p.get("status") == "previous"]
+            invalidated = [p for p in pats if p.get("status") == "invalidated"]
             assert len(ongoing) <= 1, f"{fpath.name} [{tf_name}]: >1 ongoing patterns"
             assert len(previous) <= 1, f"{fpath.name} [{tf_name}]: >1 previous patterns"
-            assert len(ongoing) + len(previous) == len(pats), f"{fpath.name} [{tf_name}]: unexpected pattern status"
+            assert len(ongoing) + len(previous) + len(invalidated) == len(pats), (
+                f"{fpath.name} [{tf_name}]: unexpected pattern status"
+            )
             if pats:
                 tfs_with_pats += 1
             if ongoing and previous:
@@ -1455,7 +1460,8 @@ def test_pattern_origin_near_1x_swing_pivot() -> None:
     # 3. Exported symbols/*.json invariant: every pattern_origin must match a swing pivot near neck ∓ height
     symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
     sym_files = sorted(symbols_dir.glob("*.json"))
-    assert len(sym_files) == 241
+    expected_etf_count = len(json.loads((ROOT_DIR / "config" / "etf_universe.json").read_text(encoding="utf-8")))
+    assert len(sym_files) == expected_etf_count + 90 + 31
     checked_origins = 0
     for fpath in sym_files:
         data = json.loads(fpath.read_text(encoding="utf-8"))

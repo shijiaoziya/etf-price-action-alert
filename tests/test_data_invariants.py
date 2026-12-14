@@ -35,11 +35,25 @@ def universe() -> list[dict[str, str]]:
     return data
 
 
+PRUNED_18_ETFS = {
+    "510770", "562530", "159822", "512750", "159391", "561200", "510020", "510990", "561690", "512530", "159623",
+    "515110", "512950", "562850", "515750", "561130", "563210", "517180",
+}
+
+
 def test_universe_count_uniqueness_and_categories(universe: list[dict[str, str]]) -> None:
-    """Universe must contain exactly 120 unique valid A-share ETFs with exact category counts."""
-    assert len(universe) == 120, f"Expected 120 ETFs, got {len(universe)}"
+    """Universe must contain exactly 102 unique valid A-share ETFs with exact category counts."""
+    expected_etf_count = len(universe)
+    assert expected_etf_count == 102, f"Expected 102 ETFs, got {expected_etf_count}"
 
     symbols = [item["symbol"] for item in universe]
+    assert not (set(symbols) & PRUNED_18_ETFS), f"Pruned ETFs still in universe: {set(symbols) & PRUNED_18_ETFS}"
+
+    extra_path = ROOT_DIR / "config" / "etf_extra_universe.json"
+    extra_data = json.loads(extra_path.read_text(encoding="utf-8"))
+    extra_syms = {item["symbol"] for item in extra_data}
+    assert PRUNED_18_ETFS <= extra_syms, f"Pruned ETFs missing from extra universe: {PRUNED_18_ETFS - extra_syms}"
+    assert not (set(symbols) & extra_syms), f"Overlap between universe and extra universe: {set(symbols) & extra_syms}"
     dupes = [sym for sym, cnt in Counter(symbols).items() if cnt > 1]
     assert not dupes, f"Duplicate symbols in universe: {dupes}"
 
@@ -261,7 +275,7 @@ def test_universe_low_correlation(universe: list[dict[str, str]]) -> None:
     assert not high_pairs, f"Found {len(high_pairs)} ETF pairs with corr >= 0.94: {high_pairs[:20]}"
 
 
-def test_sector_and_index_boards_valid() -> None:
+def test_sector_and_index_boards_valid(universe: list[dict[str, str]]) -> None:
     """Verify sector (90 THS, no 1h) and index (31) parquet caches pass validate_ohlcv and latest_report boards are sorted."""
     sector_items = load_board_universe("sector")
     index_items = load_board_universe("index")
@@ -298,7 +312,8 @@ def test_sector_and_index_boards_valid() -> None:
     boards = report.get("boards")
     assert isinstance(boards, dict), "latest_report.json missing 'boards' dict"
     assert {"etf", "sector", "index"} <= set(boards.keys())
-    assert len(boards["etf"]) == 120
+    expected_etf_count = len(universe)
+    assert len(boards["etf"]) == expected_etf_count
     assert len(boards["sector"]) == 90
     assert len(boards["index"]) == 31
 
@@ -335,7 +350,8 @@ def test_web_data_artifacts_bundles_extra_and_history_1d(universe: list[dict[str
             assert 0.0 <= pct <= 1.0, f"{ctx}: bin[{idx}] pct out of [0, 1]: {pct}"
 
     # 2. bundle_{etf,sector,index}.json compact_v1 validation
-    expected_counts = {"etf": 120, "sector": 90, "index": 31}
+    expected_etf_count = len(universe)
+    expected_counts = {"etf": expected_etf_count, "sector": 90, "index": 31}
     bundle_1d_map: dict[str, dict] = {}
     for b_name, exp_cnt in expected_counts.items():
         bundle_path = data_dir / f"bundle_{b_name}.json"
@@ -607,11 +623,15 @@ def test_sector_and_index_best_etf_attached() -> None:
                 )
 
 
-def test_exported_241_symbols_scoring_invariants() -> None:
-    """Validate 6-tier scoring schema, descending order, and anti-spam caps across all 241 web/data/symbols/*.json."""
+def test_exported_241_symbols_scoring_invariants(universe: list[dict[str, str]]) -> None:
+    """Validate 6-tier scoring schema, descending order, and anti-spam caps across all exported web/data/symbols/*.json."""
+    expected_etf_count = len(universe)
+    expected_total_count = expected_etf_count + 90 + 31
     symbols_dir = ROOT_DIR / "web" / "data" / "symbols"
     sym_files = sorted(symbols_dir.glob("*.json"))
-    assert len(sym_files) == 241, f"Expected 241 exported symbol JSONs (120 ETF + 90 THS sector + 31 index), got {len(sym_files)}"
+    assert len(sym_files) == expected_total_count, (
+        f"Expected {expected_total_count} exported symbol JSONs ({expected_etf_count} ETF + 90 THS sector + 31 index), got {len(sym_files)}"
+    )
 
     expected_score_keys = {"1M", "1w", "1d", "1h", "total"}
     for fpath in sym_files:
@@ -951,8 +971,8 @@ def test_compute_sector_flow_signals_rules_and_exclusion() -> None:
         assert rec["flow_signal"] in (None, "accumulation", "distribution")
 
 
-def test_agent_layer_files_and_universe_map_invariants() -> None:
-    """Verify AI Agent Layer docs, schemas, universe_map (241 items, no market_regime/style), and 241 chart markdowns."""
+def test_agent_layer_files_and_universe_map_invariants(universe: list[dict[str, str]]) -> None:
+    """Verify AI Agent Layer docs, schemas, universe_map (no market_regime/style), and chart markdowns."""
     import re
 
     web_dir = ROOT_DIR / "web"
@@ -991,25 +1011,31 @@ def test_agent_layer_files_and_universe_map_invariants() -> None:
         assert md_path.exists(), f"Missing {md_path}"
         assert len(md_path.read_text(encoding="utf-8").strip()) > 200, f"{md_name} unexpectedly short"
 
+    expected_etf_count = len(universe)
+    expected_total_count = expected_etf_count + 90 + 31
     um_path = agent_dir / "universe_map.json"
     assert um_path.exists(), f"Missing {um_path}"
     um = json.loads(um_path.read_text(encoding="utf-8"))
-    assert um.get("universe_count") == 241
-    assert um.get("board_counts") == {"etf": 120, "sector": 90, "index": 31}
+    assert um.get("universe_count") == expected_total_count
+    assert um.get("board_counts") == {"etf": expected_etf_count, "sector": 90, "index": 31}
     assert "market_regime" not in um, "universe_map.json must not contain market_regime"
 
     items = um.get("items")
-    assert isinstance(items, list) and len(items) == 241, f"Expected 241 items, got {len(items or [])}"
+    assert isinstance(items, list) and len(items) == expected_total_count, (
+        f"Expected {expected_total_count} items, got {len(items or [])}"
+    )
     item_ids = [str(it["id"]) for it in items]
-    assert len(set(item_ids)) == 241, "Duplicate item ids in universe_map.json"
-    assert sum(1 for it in items if it.get("board") == "etf") == 120
+    assert len(set(item_ids)) == expected_total_count, "Duplicate item ids in universe_map.json"
+    assert sum(1 for it in items if it.get("board") == "etf") == expected_etf_count
     assert sum(1 for it in items if it.get("board") == "sector") == 90
     assert sum(1 for it in items if it.get("board") == "index") == 31
 
     charts_dir = agent_dir / "charts"
     assert charts_dir.is_dir(), f"Missing {charts_dir}"
     chart_files = list(charts_dir.glob("*.md"))
-    assert len(chart_files) == 241, f"Expected 241 chart markdowns, got {len(chart_files)}"
+    assert len(chart_files) == expected_total_count, (
+        f"Expected {expected_total_count} chart markdowns, got {len(chart_files)}"
+    )
 
     for it in items:
         sym_id = str(it["id"])

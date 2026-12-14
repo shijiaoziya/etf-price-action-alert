@@ -1,15 +1,15 @@
 # ETF Price Action Alert — AI Agent Data Layer
 
-> 三层无损 + 空间感 + 完整筛选排序的 Price Action 看盘数据层（覆盖 120 核心 ETF + 90 同花顺行业 + 31 核心指数，共 241 只标的）。
+> 三层无损 + 空间感 + 完整筛选排序的 Price Action 看盘数据层（覆盖 102 核心 ETF + 90 同花顺行业 + 31 核心指数，共 223 只标的）。
 
 ## Layer 1: 全市场客观索引
-- [Agent Universe Map](data/agent/universe_map.json): 241 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流与相似走势聚类（**AI 边界红线**：大盘/指数仅作客观原始数据供人类交易员研判，AI 严禁分析大盘、严禁贴防御/中性/进攻标签或给仓位建议，仅客观分析 ETF 与同花顺行业板块）。
+- [Agent Universe Map](data/agent/universe_map.json): 223 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流与相似走势聚类（**AI 边界红线**：大盘/指数仅作客观原始数据供人类交易员研判，AI 严禁分析大盘、严禁贴防御/中性/进攻标签或给仓位建议，仅客观分析 ETF 与同花顺行业板块）。
 - [Agent Schema](data/agent/schema.json): 全部字段、4 类交互、6 档关键度打分、`shared_vp` `tuple3` 解包公式、双归一化资金流背离公式及 `update_mode` / `snapshot_slot` / `data_version` 元数据的机器可读词典。
 - [PA Decision Guide](data/agent/pa_guide.md): 主信号 vs 辅助信号、左右侧买点、R:R 估算、顺大顺小、剔除规则与 AI 客观边界红线。
 - [Visual Legend](data/agent/visual_legend.md): 与 Web 前端 `web/primitives/*.js` 完全对齐的像素级视觉图例。
 
 ## Layer 2: 单标的紧凑全景空间视图
-- [Single Symbol Chart MD](data/agent/charts/{id}.md): 241 份单标的 Markdown 全景图，包含概览、上下价位阶梯 (R3~R1 / S1~S3)、4 周期 ZigZag 结构链、VP、最近 `20日/12周/8月/16小时` OHLCV+量比+影线表。
+- [Single Symbol Chart MD](data/agent/charts/{id}.md): 223 份单标的 Markdown 全景图，包含概览、上下价位阶梯 (R3~R1 / S1~S3)、4 周期 ZigZag 结构链、VP、最近 `20日/12周/8月/16小时` OHLCV+量比+影线表。
 
 ## Layer 3: 全量无损原始数据与资金流
 - [Latest Report](data/latest_report.json): 每日 `4+1` 次更新（盘中 `10:31, 10:45, 11:31, 11:45, 14:01, 14:15, 14:30, 15:01, 15:15` 共 9 个过时自检时点驱动 4 次 1h 快照，延迟约 3–15 分钟 + `15:30` 盘后全量，延迟约 10–15 分钟于 `15:40–15:50` 上线）全量榜单摘要，含 `update_mode`（`intraday`/`post_close`）、`snapshot_slot`（`10:30`/`11:30`/`14:00`/`15:00`/`close`）、`latest_1h_bar_time` 与 `data_version`（`bundle_{b}.json` 与 `universe_map.json` 同步携带）。
