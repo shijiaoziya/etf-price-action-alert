@@ -28,13 +28,14 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Restore full web/data cache
+      - name: Restore core web/data cache
         id: restore-web-data
         uses: actions/cache/restore@v4
         with:
           path: web/data
-          key: web-data-published-deploy
+          key: web-data-core-deploy
           restore-keys: |
+            web-data-core-
             web-data-published-
 
       - name: Restore published extra ETFs cache if missing
@@ -44,7 +45,6 @@ jobs:
           path: |
             web/data/symbols_extra
             web/data/etf_extra_index.json
-            web/data/history_1d
           key: extra-etfs-published-deploy
           restore-keys: |
             extra-etfs-published-
@@ -85,12 +85,19 @@ jobs:
         run: |
           python -m src.pipeline.run_daily --skip-fetch
 
-      - name: Save full web/data cache for fast Pages deploys
+      - name: Save core web/data cache for fast Pages deploys
         if: steps.check-data.outputs.has_data != 'true'
         uses: actions/cache/save@v4
         with:
-          path: web/data
-          key: web-data-published-${{ github.run_id }}
+          path: |
+            web/data/latest_report.json
+            web/data/watchlist.json
+            web/data/ths_fund_flow_history.json
+            web/data/bundle_*.json
+            web/data/symbols
+            web/data/history_1d
+            web/data/agent
+          key: web-data-core-${{ github.run_id }}
 
       - name: Sync latest active watchlist before deploy
         run: |

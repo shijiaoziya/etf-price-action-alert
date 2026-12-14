@@ -602,7 +602,7 @@ def _align_higher_tf_to_1d(res_htf: dict[str, Any], df_1d: pd.DataFrame, timefra
         if is_month:
             idxs = np.flatnonzero(d1_periods == w_dt.to_period("M"))
         else:
-            w_start = w_dt - pd.Timedelta(days=6)
+            w_start = w_dt - pd.Timedelta(days=w_dt.weekday())
             mask = (d1_dates >= w_start) & (d1_dates <= w_dt)
             idxs = np.flatnonzero(mask.to_numpy())
         if len(idxs) > 0:

@@ -12,7 +12,7 @@
 - [Single Symbol Chart MD](data/agent/charts/{id}.md): 241 份单标的 Markdown 全景图，包含概览、上下价位阶梯 (R3~R1 / S1~S3)、4 周期 ZigZag 结构链、VP、最近 `20日/12周/8月/16小时` OHLCV+量比+影线表。
 
 ## Layer 3: 全量无损原始数据与资金流
-- [Latest Report](data/latest_report.json): 每日 `4+1` 次更新（盘中 `:01` 首发 + 15 分钟过时自检共 4 次 1h 快照，延迟约 3–15 分钟 + `15:30` 盘后全量，延迟约 10–15 分钟于 `15:40–15:50` 上线）全量榜单摘要，含 `update_mode`（`intraday`/`post_close`）、`snapshot_slot`（`10:30`/`11:30`/`14:00`/`15:00`/`close`）、`latest_1h_bar_time` 与 `data_version`（`bundle_{b}.json` 同步携带）。
+- [Latest Report](data/latest_report.json): 每日 `4+1` 次更新（盘中 `10:31, 10:45, 11:31, 11:45, 14:01, 14:15, 14:30, 15:01, 15:15` 共 9 个过时自检时点驱动 4 次 1h 快照，延迟约 3–15 分钟 + `15:30` 盘后全量，延迟约 10–15 分钟于 `15:40–15:50` 上线）全量榜单摘要，含 `update_mode`（`intraday`/`post_close`）、`snapshot_slot`（`10:30`/`11:30`/`14:00`/`15:00`/`close`）、`latest_1h_bar_time` 与 `data_version`（`bundle_{b}.json` 与 `universe_map.json` 同步携带）。
 - [Symbol Detail JSON](data/symbols/{id}.json): 单标的全量 `1M/1w/1d(近400根)/1h` K线、完整 `key_levels`、`patterns`、`zigzag`、`shared_vp`。
 - [Older 1d History](data/history_1d/{id}.json): 超过 400 根的更早期日线紧凑元组 `[time, open, high, low, close, volume]`。
 - [THS Fund Flow History](data/ths_fund_flow_history.json): 同花顺 90 行业近 30 日资金流与双归一化背离历史（仅 `15:30` 盘后写入，盘中 1h 快照绝不污染）。
@@ -20,7 +20,7 @@
 
 ## Web 干净直达 URL 参数与零阻塞架构
 - `?board={etf|sector|index}&symbol={id}&tf={1M|1w|1d|1h}&higher_tf=1&clean=1`
-- 前端通过 `web/cache_worker.js`（Web Worker 后台分片写入 IndexedDB）、`web/indicators/offline_indicators.js`（副图/Series 原地复用）、`#snapshotStatusBadge` 与 `data_version` 实现主线程零阻塞与版本一致。
+- 前端通过 `web/cache_worker.js`（Web Worker 后台分片写入 IndexedDB）、`web/indicators/offline_indicators.js`（副图/Series 原地复用）、`#snapshotStatusBadge`（「最新数据」徽标）与 `data_version` 实现主线程零阻塞与版本一致。
 
 ## CLI 工具
 - `E:\Python\python.exe scripts/check_intraday_stale.py` — 校验 `latest_report.json` 中 `latest_1h_bar_time` 是否过时（交易时段每 15 分钟自检防漏更）

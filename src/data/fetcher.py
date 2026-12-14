@@ -11,6 +11,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -323,6 +324,8 @@ def _fetch_tencent_daily_and_adj(
                     on="timestamp",
                     how="inner",
                 )
+                if len(ov) > 1:
+                    ov = ov.loc[ov["timestamp"] < ov["timestamp"].max()]
                 if not ov.empty:
                     rel_diff = np.abs(ov["new_close"] - ov["old_close"]) / np.maximum(ov["old_close"], 1e-12)
                     max_rel_diff = float(rel_diff.max())
@@ -480,6 +483,58 @@ def synthesize_intraday_daily_bar(
     return pd.DataFrame([bar], columns=CANONICAL_COLUMNS)
 
 
+_VALID_INTRADAY_1H_SLOTS = ("10:30", "11:30", "14:00", "15:00")
+
+
+def resolve_intraday_1h_cutoff(
+    snapshot_slot: str | None = None,
+    now_cst: datetime | None = None,
+) -> pd.Timestamp:
+    """Resolve naive Asia/Shanghai cutoff timestamp for closed intraday 1h bars."""
+    tz_cst = ZoneInfo("Asia/Shanghai")
+    if now_cst is None:
+        ref_naive = datetime.now(tz_cst).replace(tzinfo=None)
+    elif now_cst.tzinfo is not None:
+        ref_naive = now_cst.astimezone(tz_cst).replace(tzinfo=None)
+    else:
+        ref_naive = now_cst
+
+    slot = snapshot_slot.strip() if isinstance(snapshot_slot, str) else None
+    if slot in _VALID_INTRADAY_1H_SLOTS:
+        hh, mm = map(int, slot.split(":"))
+        slot_ts = pd.Timestamp(ref_naive.replace(hour=hh, minute=mm, second=0, microsecond=0))
+        return min(slot_ts, pd.Timestamp(ref_naive))
+
+    hm = (ref_naive.hour, ref_naive.minute)
+    if hm >= (15, 0):
+        return pd.Timestamp(ref_naive.replace(hour=15, minute=0, second=0, microsecond=0))
+    if hm >= (14, 0):
+        return pd.Timestamp(ref_naive.replace(hour=14, minute=0, second=0, microsecond=0))
+    if hm >= (11, 30):
+        return pd.Timestamp(ref_naive.replace(hour=11, minute=30, second=0, microsecond=0))
+    if hm >= (10, 30):
+        return pd.Timestamp(ref_naive.replace(hour=10, minute=30, second=0, microsecond=0))
+    prev_day = ref_naive.date() - timedelta(days=1)
+    return pd.Timestamp(datetime.combine(prev_day, datetime.max.time()).replace(microsecond=0))
+
+
+def filter_closed_intraday_1h_bars(
+    df_1h: pd.DataFrame,
+    cutoff_ts: pd.Timestamp,
+) -> pd.DataFrame:
+    """Strictly drop unclosed intraday 1h bars with timestamp > cutoff_ts."""
+    if df_1h is None or df_1h.empty:
+        return df_1h if df_1h is not None else pd.DataFrame(columns=CANONICAL_COLUMNS)
+    cutoff_naive = pd.Timestamp(cutoff_ts)
+    if cutoff_naive.tzinfo is not None:
+        cutoff_naive = cutoff_naive.tz_convert("Asia/Shanghai").tz_localize(None)
+    ts = pd.to_datetime(df_1h["timestamp"], errors="coerce")
+    if getattr(ts.dt, "tz", None) is not None:
+        ts = ts.dt.tz_convert("Asia/Shanghai").dt.tz_localize(None)
+    mask = ts.notna() & (ts <= cutoff_naive)
+    return df_1h.loc[mask].reset_index(drop=True)
+
+
 def upsert_intraday_daily_snapshot(
     df_1d: pd.DataFrame,
     df_1h: pd.DataFrame,
@@ -509,6 +564,13 @@ def upsert_intraday_daily_snapshot(
         return df_1d if df_1d is not None else pd.DataFrame(columns=CANONICAL_COLUMNS)
 
     if not base_1d.empty:
+        same_day = base_1d.loc[base_1d["timestamp"].dt.normalize() == latest_1h_date]
+        if not same_day.empty:
+            orig_vol = float(pd.to_numeric(same_day["volume"], errors="coerce").fillna(0.0).max())
+            snap_vol = float(pd.to_numeric(snap_bar["volume"].iloc[0], errors="coerce") or 0.0)
+            if snap_vol <= 24.0 and orig_vol > snap_vol * 10.0:
+                snap_bar = snap_bar.copy()
+                snap_bar.loc[snap_bar.index[0], "volume"] = orig_vol
         base_1d = base_1d.loc[base_1d["timestamp"].dt.normalize() != latest_1h_date]
         combined = pd.concat([base_1d[CANONICAL_COLUMNS], snap_bar], ignore_index=True)
     else:
@@ -559,406 +621,6 @@ def _fetch_tencent_hourly_incremental(
 
     return clean_ohlcv(combined, cache_id, timeframe="1h")
 
-
-def _get_ths_v_cookie() -> str | None:
-    """Generate THS 'v' cookie via py_mini_racer + akshare ths.js, or return None on fallback."""
-    try:
-        import akshare as ak
-        from py_mini_racer import MiniRacer
-
-        ths_js_path = Path(ak.__file__).resolve().parent / "data" / "ths.js"
-        if not ths_js_path.exists():
-            return None
-        js_code = ths_js_path.read_text(encoding="utf-8")
-        with _ths_v_lock:
-            ctx = MiniRacer()
-            ctx.eval(js_code)
-            token = ctx.call("v")
-        return str(token) if token else None
-    except Exception as exc:
-        logger.debug("THS v-cookie generation unavailable, falling back to standard headers: %s", exc)
-        return None
-
-
-def _get_ths_headers() -> dict[str, str]:
-    """Build HTTP headers for 10jqka requests, attaching dynamic 'v' cookie when available."""
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        "Referer": "https://q.10jqka.com.cn/",
-    }
-    v_cookie = _get_ths_v_cookie()
-    if v_cookie:
-        headers["Cookie"] = f"v={v_cookie}"
-    return headers
-
-
-def _request_ths_jsonp(url: str, timeout: int = 15, retries: int = 3) -> dict[str, Any]:
-    """GET 10jqka JSONP endpoint with retries and return parsed JSON dict (empty dict on 404)."""
-    sess = _get_session()
-    last_exc: Exception | None = None
-    for attempt in range(retries):
-        try:
-            resp = sess.get(url, headers=_get_ths_headers(), timeout=timeout)
-            if resp.status_code == 404:
-                return {}
-            resp.raise_for_status()
-            text = resp.text.strip()
-            l_idx = text.find("(")
-            r_idx = text.rfind(")")
-            if l_idx == -1 or r_idx == -1 or r_idx <= l_idx:
-                raise ValueError(f"Unexpected JSONP payload from {url}: {text[:120]!r}")
-            return json.loads(text[l_idx + 1 : r_idx])
-        except Exception as exc:
-            last_exc = exc
-            if attempt < retries - 1:
-                time.sleep(0.5 * (2**attempt))
-    raise RuntimeError(f"THS request failed after {retries} attempts: {url} -> {last_exc}")
-
-
-def _parse_ths_kline_data(data_str: str, cache_id: str) -> list[dict[str, Any]]:
-    """Parse THS semicolon-separated kline string 'YYYYMMDD,o,h,l,c,vol,amt,...' into records."""
-    records: list[dict[str, Any]] = []
-    if not data_str:
-        return records
-    for raw_row in str(data_str).split(";"):
-        row = raw_row.strip()
-        if not row:
-            continue
-        parts = row.split(",")
-        if len(parts) < 6:
-            continue
-        dt_str = parts[0].strip()
-        ts = pd.to_datetime(dt_str, format="%Y%m%d", errors="coerce")
-        if pd.isna(ts):
-            ts = pd.to_datetime(dt_str, errors="coerce")
-        if pd.isna(ts):
-            continue
-        amt_val: Any = parts[6].strip() if len(parts) >= 7 and parts[6].strip() else 0.0
-        records.append(
-            {
-                "timestamp": ts,
-                "symbol": cache_id,
-                "open": parts[1],
-                "high": parts[2],
-                "low": parts[3],
-                "close": parts[4],
-                "volume": parts[5],
-                "amount": amt_val,
-            }
-        )
-    return records
-
-
-def fetch_ths_industry_daily(
-    ths_code: str,
-    cache_id: str,
-    timeout: int = 15,
-    retries: int = 3,
-) -> pd.DataFrame:
-    """Fetch full-history daily OHLCV + amount for a THS industry index from d.10jqka.com.cn."""
-    last_payload = _request_ths_jsonp(
-        THS_KLINE_LAST_URL.format(ths_code=ths_code),
-        timeout=timeout,
-        retries=retries,
-    )
-    years_raw = last_payload.get("year")
-    if isinstance(years_raw, dict):
-        years = sorted(str(y) for y in years_raw.keys())
-    elif isinstance(years_raw, list):
-        years = sorted(str(y) for y in years_raw)
-    else:
-        years = []
-
-    records: list[dict[str, Any]] = []
-    for yr in years:
-        try:
-            yr_payload = _request_ths_jsonp(
-                THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
-                timeout=timeout,
-                retries=retries,
-            )
-            if yr_payload.get("data"):
-                records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
-        except Exception as exc:
-            logger.warning("THS year %s unavailable for %s (%s): %s", yr, cache_id, ths_code, exc)
-
-    if last_payload.get("data"):
-        records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
-
-    cols_with_amt = CANONICAL_COLUMNS + ["amount"]
-    if not records:
-        return pd.DataFrame(columns=cols_with_amt)
-
-    raw_df = pd.DataFrame(records)
-    raw_df["amount"] = pd.to_numeric(raw_df["amount"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0).astype("float64")
-    clean_df = clean_ohlcv(raw_df[CANONICAL_COLUMNS], cache_id, timeframe="1d")
-    if clean_df.empty:
-        return pd.DataFrame(columns=cols_with_amt)
-
-    amt_df = (
-        raw_df[["timestamp", "amount"]]
-        .dropna(subset=["timestamp"])
-        .sort_values("timestamp", kind="mergesort")
-        .drop_duplicates(subset=["timestamp"], keep="last")
-    )
-    merged = pd.merge(clean_df, amt_df, on="timestamp", how="left")
-    merged["amount"] = merged["amount"].fillna(0.0).astype("float64")
-    return merged[cols_with_amt].reset_index(drop=True)
-
-
-def _parse_ths_today_payload(payload: dict[str, Any], ths_code: str, cache_id: str) -> list[dict[str, Any]]:
-    """Best-effort parse of THS today.js JSONP payload into kline records."""
-    if not isinstance(payload, dict) or not payload:
-        return []
-    if payload.get("data"):
-        return _parse_ths_kline_data(str(payload["data"]), cache_id)
-
-    candidate = payload.get(f"bk_{ths_code}") or payload.get(ths_code)
-    if not isinstance(candidate, dict):
-        for val in payload.values():
-            if isinstance(val, dict) and "1" in val and "11" in val:
-                candidate = val
-                break
-    if not isinstance(candidate, dict):
-        return []
-
-    dt_str = str(candidate.get("1") or "").strip()
-    ts = pd.to_datetime(dt_str, format="%Y%m%d", errors="coerce")
-    if pd.isna(ts):
-        ts = pd.to_datetime(dt_str, errors="coerce")
-    if pd.isna(ts):
-        return []
-
-    o = candidate.get("7")
-    h = candidate.get("8")
-    l_val = candidate.get("9")
-    c = candidate.get("11")
-    v = candidate.get("13")
-    if any(x is None or str(x).strip() == "" for x in (o, h, l_val, c, v)):
-        return []
-
-    return [
-        {
-            "timestamp": ts,
-            "symbol": cache_id,
-            "open": o,
-            "high": h,
-            "low": l_val,
-            "close": c,
-            "volume": v,
-        }
-    ]
-
-
-def fetch_ths_industry_intraday(
-    ths_code: str,
-    cache_id: str,
-    existing_1d: pd.DataFrame | None,
-    timeout: int = 15,
-    retries: int = 3,
-) -> pd.DataFrame:
-    """Fetch intraday THS industry daily bar (last.js + optional today.js) and merge with existing_1d."""
-    if existing_1d is None or existing_1d.empty:
-        return fetch_ths_industry_daily(ths_code, cache_id, timeout=timeout, retries=retries)
-
-    records: list[dict[str, Any]] = []
-    last_payload = _request_ths_jsonp(
-        THS_KLINE_LAST_URL.format(ths_code=ths_code),
-        timeout=timeout,
-        retries=retries,
-    )
-    if last_payload.get("data"):
-        records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
-
-    try:
-        today_payload = _request_ths_jsonp(
-            THS_KLINE_TODAY_URL.format(ths_code=ths_code),
-            timeout=timeout,
-            retries=1,
-        )
-        today_records = _parse_ths_today_payload(today_payload, ths_code, cache_id)
-        if today_records:
-            records.extend(today_records)
-    except Exception as exc:
-        logger.debug("THS today.js fallback to last.js for %s (%s): %s", cache_id, ths_code, exc)
-
-    if not records:
-        return clean_ohlcv(existing_1d[CANONICAL_COLUMNS], cache_id, timeframe="1d")
-
-    new_df = pd.DataFrame(records)[CANONICAL_COLUMNS]
-    combined = pd.concat([existing_1d[CANONICAL_COLUMNS], new_df], ignore_index=True)
-    return clean_ohlcv(combined, cache_id, timeframe="1d")
-
-
-def _parse_cn_amount_yi(val: Any) -> float | None:
-    """Convert Chinese monetary string (e.g. '12.34亿', '-5600万') or number into float in 亿元."""
-    if val is None:
-        return None
-    if isinstance(val, (int, float, np.number)):
-        fval = float(val)
-        return None if not np.isfinite(fval) else fval
-    text = str(val).strip().replace(",", "")
-    if not text or text in {"-", "--", "nan", "NaN", "None"}:
-        return None
-    mult = 1.0
-    if text.endswith("亿元"):
-        text = text[:-2].strip()
-    elif text.endswith("亿"):
-        text = text[:-1].strip()
-    elif text.endswith("万元"):
-        text = text[:-2].strip()
-        mult = 1e-4
-    elif text.endswith("万"):
-        text = text[:-1].strip()
-        mult = 1e-4
-    elif text.endswith("元"):
-        text = text[:-1].strip()
-        mult = 1e-8
-    try:
-        fval = float(text) * mult
-        return None if not np.isfinite(fval) else round(fval, 6)
-    except ValueError:
-        return None
-
-
-def _parse_pct_float(val: Any) -> float | None:
-    """Parse percentage string like '+3.45%' or numeric value into float."""
-    if val is None:
-        return None
-    if isinstance(val, (int, float, np.number)):
-        fval = float(val)
-        return None if not np.isfinite(fval) else fval
-    text = str(val).strip().rstrip("%").strip()
-    if not text or text in {"-", "--", "nan", "NaN", "None"}:
-        return None
-    try:
-        fval = float(text)
-        return None if not np.isfinite(fval) else fval
-    except ValueError:
-        return None
-
-
-def _find_col(columns: list[str], *candidates: str) -> str | None:
-    """Return first matching column name by exact match or substring priority."""
-    for cand in candidates:
-        if cand in columns:
-            return cand
-    for cand in candidates:
-        for col in columns:
-            if cand in col:
-                return col
-    return None
-
-
-def fetch_ths_industry_fund_flow(cache_dir: Path | None = None) -> dict[str, Any]:
-    """Fetch 5-period THS industry fund flows via akshare and persist data/cache/ths_fund_flow.json."""
-    import akshare as ak
-
-    if cache_dir is None:
-        settings = _load_settings()
-        rel_dir = settings.get("data_source", {}).get("cache", {}).get("dir", "data/cache")
-        resolved_dir = ROOT_DIR / rel_dir
-    else:
-        resolved_dir = Path(cache_dir)
-
-    name_to_code: dict[str, str] = {}
-    sector_path = ROOT_DIR / "config" / "sector_universe.json"
-    if sector_path.exists():
-        try:
-            items = json.loads(sector_path.read_text(encoding="utf-8"))
-            for it in items:
-                if it.get("source") == "ths" and it.get("name") and it.get("code"):
-                    name_to_code[str(it["name"]).strip()] = str(it["code"]).strip()
-        except Exception:
-            pass
-
-    if not name_to_code:
-        df_names = ak.stock_board_industry_name_ths()
-        if df_names is not None and not df_names.empty:
-            for _, row in df_names.iterrows():
-                nm = str(row.get("name", "")).strip()
-                cd = str(row.get("code", "")).strip()
-                if nm and cd:
-                    name_to_code[nm] = cd
-
-    periods: tuple[tuple[str, str], ...] = (
-        ("即时", "net_1d"),
-        ("3日排行", "net_3d"),
-        ("5日排行", "net_5d"),
-        ("10日排行", "net_10d"),
-        ("20日排行", "net_20d"),
-    )
-
-    by_name: dict[str, dict[str, Any]] = {}
-
-    def _ensure_entry(ind_name: str) -> dict[str, Any]:
-        if ind_name not in by_name:
-            by_name[ind_name] = {
-                "name": ind_name,
-                "code": name_to_code.get(ind_name, ""),
-                "net_1d": None,
-                "inflow_1d": None,
-                "outflow_1d": None,
-                "net_3d": None,
-                "net_5d": None,
-                "net_10d": None,
-                "net_20d": None,
-                "lead_stock": None,
-                "lead_pct": None,
-            }
-        return by_name[ind_name]
-
-    for sym_label, net_key in periods:
-        df = ak.stock_fund_flow_industry_ths(symbol=sym_label)
-        if df is None or df.empty:
-            raise RuntimeError(f"ak.stock_fund_flow_industry_ths(symbol={sym_label!r}) returned empty DataFrame")
-        cols = [str(c) for c in df.columns]
-        name_col = _find_col(cols, "行业", "行业名称", "板块名称", "名称")
-        net_col = _find_col(cols, "净额", "净流入", "资金净流入")
-        if name_col is None or net_col is None:
-            raise RuntimeError(
-                f"Unexpected columns for symbol={sym_label!r}: {cols}"
-            )
-        inflow_col = _find_col(cols, "流入资金", "流入") if sym_label == "即时" else None
-        outflow_col = _find_col(cols, "流出资金", "流出") if sym_label == "即时" else None
-        lead_stock_col = _find_col(cols, "领涨股") if sym_label == "即时" else None
-        lead_pct_col = _find_col(cols, "领涨股-涨跌幅", "领涨股涨跌幅") if sym_label == "即时" else None
-
-        for _, row in df.iterrows():
-            ind_name = str(row[name_col]).strip()
-            if not ind_name:
-                continue
-            entry = _ensure_entry(ind_name)
-            entry[net_key] = _parse_cn_amount_yi(row[net_col])
-            if sym_label == "即时":
-                if inflow_col:
-                    entry["inflow_1d"] = _parse_cn_amount_yi(row[inflow_col])
-                if outflow_col:
-                    entry["outflow_1d"] = _parse_cn_amount_yi(row[outflow_col])
-                if lead_stock_col:
-                    ls = str(row[lead_stock_col]).strip()
-                    entry["lead_stock"] = ls if ls and ls not in {"-", "nan", "None"} else None
-                if lead_pct_col:
-                    entry["lead_pct"] = _parse_pct_float(row[lead_pct_col])
-
-    by_code: dict[str, dict[str, Any]] = {}
-    for entry in by_name.values():
-        code = entry.get("code")
-        if code:
-            by_code[str(code)] = entry
-
-    result: dict[str, Any] = {
-        "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "by_name": by_name,
-        "by_code": by_code,
-    }
-    resolved_dir.mkdir(parents=True, exist_ok=True)
-    out_path = resolved_dir / "ths_fund_flow.json"
-    out_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    return result
 
 
 def fetch_hourly_incremental(
@@ -1317,13 +979,21 @@ def fetch_ths_industry_intraday(
         return fetch_ths_industry_daily(ths_code, cache_id, timeout=timeout, retries=retries)
 
     records: list[dict[str, Any]] = []
-    last_payload = _request_ths_jsonp(
-        THS_KLINE_LAST_URL.format(ths_code=ths_code),
-        timeout=timeout,
-        retries=retries,
-    )
-    if last_payload.get("data"):
-        records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
+    try:
+        last_payload = _request_ths_jsonp(
+            THS_KLINE_LAST_URL.format(ths_code=ths_code),
+            timeout=timeout,
+            retries=retries,
+        )
+        if last_payload.get("data"):
+            records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
+    except Exception as exc:
+        logger.warning(
+            "THS last.js failed for %s (%s); falling back to existing_1d/today.js: %s",
+            cache_id,
+            ths_code,
+            exc,
+        )
 
     try:
         today_payload = _request_ths_jsonp(
@@ -1522,6 +1192,7 @@ def process_one_item(
     retries: int = 3,
     full_history: bool = False,
     intraday: bool = False,
+    snapshot_slot: str | None = None,
 ) -> dict[str, Any]:
     """Fetch, clean, validate, and cache 1d, 1w, and 1h data for an ETF, sector, or index item."""
     cache_id = str(item.get("id") or item["symbol"])
@@ -1631,6 +1302,10 @@ def process_one_item(
                 logger.warning("Yahoo 1h empty/failed for %s (%s): %s", cache_id, yahoo_sym, yh_exc)
                 df_1h = pd.DataFrame(columns=CANONICAL_COLUMNS)
 
+            if intraday and not df_1h.empty:
+                cutoff_ts = resolve_intraday_1h_cutoff(snapshot_slot=snapshot_slot)
+                df_1h = filter_closed_intraday_1h_bars(df_1h, cutoff_ts)
+
             if not df_1h.empty:
                 save_ohlcv(df_1h, cache_id, "1h", cache_dir=cache_dir)
             elif not allow_empty_1h:
@@ -1684,6 +1359,10 @@ def process_one_item(
                     if not allow_empty_1h:
                         raise
                     logger.warning("Yahoo 1h fallback failed for %s: %s", cache_id, yh_exc)
+
+            if intraday and not df_1h.empty:
+                cutoff_ts = resolve_intraday_1h_cutoff(snapshot_slot=snapshot_slot)
+                df_1h = filter_closed_intraday_1h_bars(df_1h, cutoff_ts)
 
             if not df_1h.empty:
                 save_ohlcv(df_1h, cache_id, "1h", cache_dir=cache_dir)
@@ -1747,6 +1426,7 @@ def _fetch_items_concurrently(
     max_workers: int | None = None,
     cache_dir: Path | str | None = None,
     intraday: bool = False,
+    snapshot_slot: str | None = None,
 ) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache a list of normalized board items."""
     settings = _load_settings()
@@ -1773,6 +1453,7 @@ def _fetch_items_concurrently(
                 retries,
                 full_history,
                 intraday,
+                snapshot_slot,
             ): item
             for item in items
         }
@@ -1789,6 +1470,7 @@ def fetch_board(
     symbols: list[str] | None = None,
     full_history: bool = False,
     intraday: bool = False,
+    snapshot_slot: str | None = None,
 ) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache all items in a given board ('etf', 'sector', 'index')."""
     items = load_board_universe(board)
@@ -1798,17 +1480,31 @@ def fetch_board(
             it for it in items
             if it.get("id") in sym_set or it.get("symbol") in sym_set or it.get("code") in sym_set
         ]
-    return _fetch_items_concurrently(items, full_history=full_history, intraday=intraday)
+    return _fetch_items_concurrently(
+        items,
+        full_history=full_history,
+        intraday=intraday,
+        snapshot_slot=snapshot_slot,
+    )
 
 
 def fetch_all_boards(
     boards: list[str] | None = None,
     full_history: bool = False,
     intraday: bool = False,
+    snapshot_slot: str | None = None,
 ) -> dict[str, list[dict[str, Any]]]:
     """Fetch all requested boards (defaults to etf, sector, index)."""
     selected = boards if boards is not None else get_board_names()
-    return {b: fetch_board(b, full_history=full_history, intraday=intraday) for b in selected}
+    return {
+        b: fetch_board(
+            b,
+            full_history=full_history,
+            intraday=intraday,
+            snapshot_slot=snapshot_slot,
+        )
+        for b in selected
+    }
 
 
 def fetch_all(
@@ -1816,6 +1512,7 @@ def fetch_all(
     symbols: list[str] | None = None,
     full_history: bool = False,
     intraday: bool = False,
+    snapshot_slot: str | None = None,
 ) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache all ETFs in the universe."""
     etfs = load_universe(universe_path)
@@ -1831,7 +1528,12 @@ def fetch_all(
     if symbols:
         sym_set = set(symbols)
         items = [e for e in items if e["symbol"] in sym_set or e["id"] in sym_set]
-    return _fetch_items_concurrently(items, full_history=full_history, intraday=intraday)
+    return _fetch_items_concurrently(
+        items,
+        full_history=full_history,
+        intraday=intraday,
+        snapshot_slot=snapshot_slot,
+    )
 
 
 def fetch_extra_etfs(

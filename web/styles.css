@@ -97,6 +97,15 @@ html, body {
   gap: 8px;
 }
 
+.topbar-left {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.topbar-right {
+  flex-shrink: 0;
+}
+
 .icon-btn {
   width: 26px;
   height: 26px;
@@ -124,6 +133,9 @@ html, body {
   gap: 7px;
   padding-right: 6px;
   border-right: 1px solid var(--border);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .symbol-name {
@@ -131,6 +143,9 @@ html, body {
   font-weight: 700;
   color: #f3f5fa;
   white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .symbol-code {
@@ -316,6 +331,13 @@ html, body {
   align-items: center;
   gap: 5px;
   user-select: none;
+}
+
+#snapshotStatusBadge {
+  max-width: 210px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .snapshot-badge.is-intraday {
@@ -909,6 +931,12 @@ html, body {
   line-height: 1.35;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+#ohlcHud {
+  max-width: calc(100% - 16px);
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 /* 点击关键位浮层卡片 */
@@ -1539,6 +1567,26 @@ html, body {
   line-height: 1;
   padding: 0 3px;
   cursor: pointer;
+}
+
+@media (min-width: 961px) and (max-width: 1360px) {
+  .topbar {
+    gap: 6px;
+    padding: 0 8px;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    gap: 5px;
+  }
+
+  .best-etf-pill {
+    max-width: 170px;
+  }
+
+  #snapshotStatusBadge {
+    max-width: 165px;
+  }
 }
 
 @media (pointer: coarse) {

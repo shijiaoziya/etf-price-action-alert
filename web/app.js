@@ -612,11 +612,13 @@
     preloadingBoards: new Set(),
     preloadQueue: [],
     preloadRunning: false,
+    preloadNeedsRestart: false,
     activePreloadBoard: null,
     extraEtfs: [],
     extraEtfMap: new Map(),
     extraEtfsLoaded: false,
     extraEtfsLoading: false,
+    extraEtfsPromise: null,
     loadingOlderHistory: new Set(),
     selectSeq: 0,
     lastRenderedTimeKind: null,
@@ -967,6 +969,10 @@
     state.catalogOpen = false;
     state.catalogHoverItem = null;
     state.catalogPinnedItem = null;
+    state.selectedLevelIds = null;
+    state.hoverFocusIds = null;
+    state.selectedLeg = null;
+    hideLevelPopover();
     state.searchQuery = '';
     state.savedSidebarCollapsed = false;
     state.userCollapsedInLandscape = false;
@@ -1706,9 +1712,7 @@
           refreshPrimitivesOnly();
         } else {
           const patLeg = buildPatternLegFromHits(nonLegHits);
-          if (patLeg) {
-            state.selectedLeg = patLeg;
-          }
+          state.selectedLeg = patLeg || null;
           state.selectedLevelIds = new Set(nonLegHits.map((h) => h.level.id));
           showLevelPopover(x, y, nonLegHits);
           refreshPrimitivesOnly();
@@ -1776,20 +1780,22 @@
     const { date: beijingDate, hhmm: beijingHHMM } = getBeijingNowParts();
     const hasActive = Boolean(wl && Array.isArray(wl.active) && wl.active.length > 0);
     const reportDate = state.report && state.report.trading_date ? String(state.report.trading_date) : '';
+    const hasUpdateMode = Boolean(state.report && state.report.update_mode);
     const isIntradayReport = Boolean(state.report && state.report.update_mode === 'intraday');
+    const isPostCloseReport = Boolean(state.report && state.report.update_mode === 'post_close');
     const validUntilDate = wl ? (wl.valid_for_date || wl.expires_after_close_of || wl.updated_date || '') : '';
     const staleByReport = Boolean(
       reportDate &&
       wl &&
-      (isIntradayReport
-        ? (validUntilDate && reportDate > validUntilDate)
-        : (wl.updated_date && reportDate > wl.updated_date))
+      (isPostCloseReport || (hasUpdateMode && !isIntradayReport)
+        ? (wl.updated_date && reportDate > wl.updated_date && !(wl.valid_for_date && wl.valid_for_date >= reportDate))
+        : (validUntilDate && reportDate > validUntilDate))
     );
+    const expireDate = wl ? (wl.expires_after_close_of || wl.valid_for_date || '') : '';
     const expiredByClose = Boolean(
-      wl &&
-      wl.expires_after_close_of &&
-      (beijingDate > wl.expires_after_close_of ||
-        (beijingDate === wl.expires_after_close_of && beijingHHMM >= '15:00'))
+      expireDate &&
+      (beijingDate > expireDate ||
+        (beijingDate === expireDate && beijingHHMM >= '15:00'))
     );
     const isExpired = !hasActive || staleByReport || expiredByClose;
     const activeMap = new Map();
@@ -1805,11 +1811,16 @@
         }
       }
     }
-    const gapMessage = isExpired
-      ? (wl && wl.updated_date
-        ? `当日收盘已结束，上一期盯盘（基于 ${wl.updated_date} 收盘）已自动清空；等待 AI 助理盘后看盘复盘后更新下一交易日盯盘清单。`
-        : '当前暂无有效盯盘标的；等待 AI 助理盘后看盘复盘后自动更新。')
-      : '';
+    let gapMessage = '';
+    if (isExpired) {
+      if (!hasActive && !staleByReport && !expiredByClose) {
+        gapMessage = '当前暂无有效盯盘标的；等待 AI 助理盘后看盘复盘后自动更新。';
+      } else if (wl && wl.updated_date) {
+        gapMessage = `当日收盘已结束，上一期盯盘（基于 ${wl.updated_date} 收盘）已自动清空；等待 AI 助理盘后看盘复盘后更新下一交易日盯盘清单。`;
+      } else {
+        gapMessage = '当前暂无有效盯盘标的；等待 AI 助理盘后看盘复盘后自动更新。';
+      }
+    }
     return {
       isExpired,
       activeMap,
@@ -1822,7 +1833,13 @@
     if (!wlState || wlState.isExpired || wlState.activeMap.size === 0) return 0;
     let count = 0;
     for (const it of state.items) {
-      if (wlState.activeMap.has(getItemId(it))) count++;
+      const matched = [getItemId(it), it && it.symbol, it && it.code].some((raw) => {
+        const key = String(raw || '').trim();
+        if (!key) return false;
+        const bare = key.replace(/^etf_/i, '');
+        return wlState.activeMap.has(key) || (bare && wlState.activeMap.has(bare));
+      });
+      if (matched) count++;
     }
     return count;
   }
@@ -2022,9 +2039,13 @@
           const msg = e && e.data;
           if (!msg || typeof msg !== 'object') return;
           if (msg.type === 'versionSynced') {
-            while (versionWaiters.length > 0) {
-              const resolve = versionWaiters.shift();
-              resolve(msg);
+            const idx = versionWaiters.findIndex((w) => w.versionKey === msg.versionKey);
+            if (idx >= 0) {
+              const [waiter] = versionWaiters.splice(idx, 1);
+              waiter.resolve(msg);
+            } else if (versionWaiters.length > 0) {
+              const waiter = versionWaiters.shift();
+              waiter.resolve(msg);
             }
           } else if (msg.type === 'boardDone') {
             const list = boardWaiters.get(msg.board);
@@ -2038,8 +2059,8 @@
           disabled = true;
           worker = null;
           while (versionWaiters.length > 0) {
-            const resolve = versionWaiters.shift();
-            resolve(null);
+            const waiter = versionWaiters.shift();
+            waiter.resolve(null);
           }
           for (const [, list] of boardWaiters.entries()) {
             for (const resolve of list) resolve(null);
@@ -2058,11 +2079,12 @@
       const w = getWorker();
       if (!w) return Promise.resolve(null);
       return new Promise((resolve) => {
-        versionWaiters.push(resolve);
+        const waiter = { versionKey, resolve };
+        versionWaiters.push(waiter);
         try {
           w.postMessage({ type: 'syncVersion', versionKey });
         } catch (_) {
-          const idx = versionWaiters.indexOf(resolve);
+          const idx = versionWaiters.indexOf(waiter);
           if (idx >= 0) versionWaiters.splice(idx, 1);
           resolve(null);
         }
@@ -2100,7 +2122,11 @@
       : [...BOARD_PRELOAD_ORDER];
     state.preloadQueue = ordered.filter((b) => !state.loadedBoards.has(b));
     updateCacheStatusPill();
-    if (state.preloadRunning || state.preloadQueue.length === 0) return;
+    if (state.preloadRunning) {
+      state.preloadNeedsRestart = true;
+      return;
+    }
+    if (state.preloadQueue.length === 0) return;
 
     if (state.preloadDelayTimer) {
       clearTimeout(state.preloadDelayTimer);
@@ -2134,6 +2160,11 @@
       state.activePreloadBoard = null;
       state.preloadRunning = false;
       updateCacheStatusPill();
+      if (state.preloadNeedsRestart) {
+        state.preloadNeedsRestart = false;
+        scheduleAllBoardsPreload(state.board);
+        return;
+      }
       const allMemDone = BOARD_PRELOAD_ORDER.every((b) => state.loadedBoards.has(b));
       let allDiskDone = allMemDone;
       if (allMemDone) {
@@ -2164,7 +2195,9 @@
     state.selectedCategories.clear();
     state.sectorSignals.clear();
     state.sectorDedup = false;
+    state.onlyTodayRec = false;
     state.searchQuery = '';
+    if (state._overlayCache) state._overlayCache.clear();
     if (els.searchInput) els.searchInput.value = '';
     renderCategoryFilters();
     syncSectorUI();
@@ -2177,6 +2210,10 @@
       await selectSymbol(getItemId(state.filteredItems[0]));
     } else {
       state.selectedSymbol = null;
+      state.currentBars = [];
+      if (state.candleSeries) state.candleSeries.setData([]);
+      if (state.indicatorManager) state.indicatorManager.setBars([]);
+      updatePrimitives(null);
     }
     saveUserPrefs();
     scheduleAllBoardsPreload(board);
@@ -2243,41 +2280,46 @@
   }
 
   async function loadExtraEtfsIndex() {
-    if (state.extraEtfsLoaded || state.extraEtfsLoading) return;
+    if (state.extraEtfsLoaded) return;
+    if (state.extraEtfsPromise) return state.extraEtfsPromise;
     state.extraEtfsLoading = true;
-    try {
-      const cached = await DiskCache.getMeta('etf_extra_index');
-      if (cached && cached.version === state.cacheVersion && Array.isArray(cached.items)) {
-        state.extraEtfs = cached.items;
-        state.extraEtfMap = new Map(cached.items.map((it) => [getItemId(it), it]));
+    state.extraEtfsPromise = (async () => {
+      try {
+        const cached = await DiskCache.getMeta('etf_extra_index');
+        if (cached && cached.version === state.cacheVersion && Array.isArray(cached.items)) {
+          state.extraEtfs = cached.items;
+          state.extraEtfMap = new Map(cached.items.map((it) => [getItemId(it), it]));
+          state.extraEtfsLoaded = true;
+          if (state.board === 'etf' && state.searchQuery.trim()) {
+            applyFilters();
+          }
+          return;
+        }
+
+        const ver = encodeURIComponent(state.cacheVersion || '');
+        const resp = await fetch(`./data/etf_extra_index.json?v=${ver}`, { cache: 'force-cache' });
+        if (!resp.ok) {
+          state.extraEtfsLoaded = true;
+          return;
+        }
+        const data = await resp.json();
+        const rawList = Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : []);
+        const normalized = rawList.map((it) => (it && it.in_pool === undefined ? { ...it, in_pool: false } : it));
+        state.extraEtfs = normalized;
+        state.extraEtfMap = new Map(normalized.map((it) => [getItemId(it), it]));
         state.extraEtfsLoaded = true;
+        await DiskCache.putMeta('etf_extra_index', { version: state.cacheVersion, items: normalized });
         if (state.board === 'etf' && state.searchQuery.trim()) {
           applyFilters();
         }
-        return;
-      }
-
-      const ver = encodeURIComponent(state.cacheVersion || '');
-      const resp = await fetch(`./data/etf_extra_index.json?v=${ver}`, { cache: 'force-cache' });
-      if (!resp.ok) {
+      } catch (_) {
         state.extraEtfsLoaded = true;
-        return;
+      } finally {
+        state.extraEtfsLoading = false;
+        state.extraEtfsPromise = null;
       }
-      const data = await resp.json();
-      const rawList = Array.isArray(data) ? data : (data && Array.isArray(data.items) ? data.items : []);
-      const normalized = rawList.map((it) => (it && it.in_pool === undefined ? { ...it, in_pool: false } : it));
-      state.extraEtfs = normalized;
-      state.extraEtfMap = new Map(normalized.map((it) => [getItemId(it), it]));
-      state.extraEtfsLoaded = true;
-      await DiskCache.putMeta('etf_extra_index', { version: state.cacheVersion, items: normalized });
-      if (state.board === 'etf' && state.searchQuery.trim()) {
-        applyFilters();
-      }
-    } catch (_) {
-      state.extraEtfsLoaded = true;
-    } finally {
-      state.extraEtfsLoading = false;
-    }
+    })();
+    return state.extraEtfsPromise;
   }
 
   function getReportVersion(data) {
@@ -2299,13 +2341,13 @@
     const slot = report.snapshot_slot || '';
     const tradingDate = report.trading_date || '';
     if (report.update_mode === 'intraday') {
-      badge.textContent = `盘中快照 · ${slot || tradingDate} · 延迟3-15m`;
-      badge.title = '盘中快照（行情通常延迟约 3–15 分钟，原因：数据源整点落稳约 1 分钟 + GitHub Actions 免费版定时队列调度与全市场计算发布耗时约 2–14 分钟；交易时段每 15 分钟自动检测是否过时并补齐）';
+      badge.textContent = `最新数据 · ${slot || tradingDate} · 延迟3-15m`;
+      badge.title = '最新数据（盘中1h准点快照；通常延迟约 3–15 分钟，原因：数据源整点落稳约 1 分钟 + GitHub Actions 免费版定时调度队列与全市场计算发布耗时约 2–14 分钟；交易时段每 15 分钟自动过时巡检补齐）';
       badge.classList.remove('hidden', 'is-postclose');
       badge.classList.add('is-intraday');
     } else {
-      badge.textContent = `收盘定稿 · ${tradingDate || '--'}`;
-      badge.title = '收盘定稿（15:30 触发，因使用 GitHub Actions 免费版全市场拉取计算与发布，通常于 15:40–15:50 间上线）';
+      badge.textContent = `最新数据 · ${tradingDate || '--'} 收盘`;
+      badge.title = '最新数据（15:30 盘后总检收盘定稿；因使用 GitHub Actions 免费版全市场拉取计算与发布，通常于 15:40–15:50 间上线）';
       badge.classList.remove('hidden', 'is-intraday');
       badge.classList.add('is-postclose');
     }
@@ -2318,7 +2360,7 @@
     const cacheVersion = getReportVersion(data);
     state.cacheVersion = cacheVersion;
     const workerRes = await CacheWorkerClient.syncVersion(cacheVersion);
-    if (!workerRes) {
+    if (!workerRes || !workerRes.ok) {
       await DiskCache.syncVersion(cacheVersion);
     }
     DiskCache.putMeta('latest_report', data);
@@ -2413,7 +2455,9 @@
 
       await applyReportData(data, Boolean(bustCache || renderedFromCache));
     } catch (err) {
-      if (!renderedFromCache) {
+      if (bustCache && state.report) {
+        showToast(`刷新失败: ${err.message}`, 3500);
+      } else if (!renderedFromCache) {
         els.etfList.innerHTML = `<div class="empty-hint">加载失败: ${err.message}</div>`;
       }
     }
@@ -2757,6 +2801,7 @@
 
       const merged = newOlderBars.concat(tfData.bars || []);
       tfData.bars = merged;
+      if (state._overlayCache) state._overlayCache.clear();
       tfData._candles = merged.map((b) => ({
         time: b.time,
         open: Number(b.open),
@@ -3071,6 +3116,7 @@
     const hourlyBars = (tfs['1h'] && tfs['1h']._unpacked && tfs['1h'].bars) || [];
 
     return {
+      symbolKey: `${state.selectedSymbol || getItemId(detail)}|${state.cacheVersion || ''}|${(curData.bars || []).length}`,
       currentTf,
       bars: curData.bars || [],
       monthlyBars,
@@ -3529,9 +3575,15 @@
         if (!cb) return;
         if (cb.checked) state.scoreTfs.add(cb.value);
         else state.scoreTfs.delete(cb.value);
+        let clearedPin = false;
+        if (state.catalogPinnedItem && !state.scoreTfs.has(state.catalogPinnedItem.timeframe)) {
+          state.catalogPinnedItem = null;
+          clearedPin = true;
+        }
         saveUserPrefs();
         applyFilters();
         renderCatalogDrawer();
+        if (clearedPin) refreshPrimitivesOnly();
       });
     }
 
@@ -3599,20 +3651,33 @@
     }
 
     if (els.catalogList) {
+      const needsCatalogPayloadRefresh = (it) =>
+        Boolean(it && (it.timeframe !== state.timeframe || it.type === 'climax' || it.type === 'candle_pattern'));
+
       els.catalogList.addEventListener('mouseover', (e) => {
         const row = e.target.closest('.catalog-item');
         if (!row) return;
         const idx = Number(row.dataset.catIdx);
         const item = Number.isFinite(idx) ? state._catalogItems[idx] : null;
         if (!item || isSameCatalogItem(item, state.catalogHoverItem)) return;
+        const prevHover = state.catalogHoverItem;
         state.catalogHoverItem = item;
-        updatePrimitivesFocusOnly();
+        if (needsCatalogPayloadRefresh(item) || needsCatalogPayloadRefresh(prevHover)) {
+          refreshPrimitivesOnly();
+        } else {
+          updatePrimitivesFocusOnly();
+        }
       });
 
       els.catalogList.addEventListener('mouseleave', () => {
-        if (!state.catalogHoverItem) return;
+        const prevHover = state.catalogHoverItem;
+        if (!prevHover) return;
         state.catalogHoverItem = null;
-        updatePrimitivesFocusOnly();
+        if (needsCatalogPayloadRefresh(prevHover)) {
+          refreshPrimitivesOnly();
+        } else {
+          updatePrimitivesFocusOnly();
+        }
       });
 
       els.catalogList.addEventListener('click', (e) => {
@@ -3878,7 +3943,7 @@
   }
 
   if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js', { updateViaCache: 'none' }).catch(() => {});
   }
 
   restoreUserPrefs();

@@ -304,7 +304,8 @@
       const selectedLeg = this._opts.selectedLeg || null;
 
       if (selectedLeg && Number.isFinite(selectedLeg.startTs) && Number.isFinite(selectedLeg.endTs)) {
-        if (this._cachedLegId === selectedLeg.id && this._cachedLegBins) {
+        const legScopeKey = `${(payload && payload.symbolKey) || ''}|${selectedLeg.id}`;
+        if (this._cachedLegId === legScopeKey && this._cachedLegBins) {
           this._binsRaw = this._cachedLegBins;
           this._pocLevel = this._cachedLegPocLevel;
         } else {
@@ -339,7 +340,7 @@
           } else {
             this._pocLevel = null;
           }
-          this._cachedLegId = selectedLeg.id;
+          this._cachedLegId = legScopeKey;
           this._cachedLegBins = this._binsRaw;
           this._cachedLegPocLevel = this._pocLevel;
         }
@@ -386,6 +387,13 @@
 
     setOptions(options) {
       if (options) {
+        const prevLegId = this._opts.selectedLeg ? this._opts.selectedLeg.id : null;
+        const nextLegId = options.selectedLeg ? options.selectedLeg.id : null;
+        if (Object.prototype.hasOwnProperty.call(options, 'selectedLeg') && prevLegId !== nextLegId) {
+          this._cachedLegId = null;
+          this._cachedLegBins = null;
+          this._cachedLegPocLevel = null;
+        }
         this._opts = Object.assign({}, this._opts, options);
       }
       if (this._requestUpdate) this._requestUpdate();

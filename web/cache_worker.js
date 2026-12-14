@@ -9,6 +9,8 @@ const DB_NAME = 'pa_alert_cache_v1';
 const DB_VERSION = 2;
 const CHUNK_SIZE = 25;
 let dbPromise = null;
+let activeVersion = '';
+let opChain = Promise.resolve();
 
 function openDB() {
   if (dbPromise) return dbPromise;
@@ -71,15 +73,15 @@ function putMeta(db, key, val) {
 
 async function handleSyncVersion(versionKey) {
   if (!versionKey) {
-    return { type: 'versionSynced', versionKey: versionKey || '', cleared: false };
+    return { type: 'versionSynced', versionKey: versionKey || '', ok: false, cleared: false };
   }
   const db = await openDB();
   if (!db) {
-    return { type: 'versionSynced', versionKey, cleared: false };
+    return { type: 'versionSynced', versionKey, ok: false, cleared: false };
   }
   const curVersion = (await getMeta(db, 'version')) || '';
   if (curVersion === versionKey) {
-    return { type: 'versionSynced', versionKey, cleared: false };
+    return { type: 'versionSynced', versionKey, ok: true, cleared: false };
   }
 
   // 仅清理 symbols 以及 meta 中 board_loaded_* 键，绝不清理 history1d 与 latest_report
@@ -111,7 +113,7 @@ async function handleSyncVersion(versionKey) {
     }
   });
 
-  return { type: 'versionSynced', versionKey, cleared };
+  return { type: 'versionSynced', versionKey, ok: cleared, cleared };
 }
 
 function extractEntries(bundle) {
@@ -139,13 +141,19 @@ function extractEntries(bundle) {
   return entries;
 }
 
-async function handlePreloadBoard(board, url) {
+async function handlePreloadBoard(board, url, expectedVersion) {
   if (!board || !url) {
     return { type: 'boardDone', board, count: 0 };
+  }
+  if (expectedVersion !== activeVersion) {
+    return { type: 'boardDone', board, count: 0, aborted: true };
   }
   const db = await openDB();
   if (!db) {
     return { type: 'boardDone', board, count: 0 };
+  }
+  if (expectedVersion !== activeVersion) {
+    return { type: 'boardDone', board, count: 0, aborted: true };
   }
 
   const loaded = await getMeta(db, `board_loaded_${board}`);
@@ -154,14 +162,23 @@ async function handlePreloadBoard(board, url) {
   }
 
   const resp = await fetch(url, { cache: 'force-cache' });
+  if (expectedVersion !== activeVersion) {
+    return { type: 'boardDone', board, count: 0, aborted: true };
+  }
   if (!resp.ok) {
     return { type: 'boardDone', board, count: 0, error: `HTTP ${resp.status}` };
   }
 
   const bundle = await resp.json();
+  if (expectedVersion !== activeVersion) {
+    return { type: 'boardDone', board, count: 0, aborted: true };
+  }
   const entries = extractEntries(bundle);
 
   for (let i = 0; i < entries.length; i += CHUNK_SIZE) {
+    if (expectedVersion !== activeVersion) {
+      return { type: 'boardDone', board, count: i, aborted: true };
+    }
     const chunk = entries.slice(i, i + CHUNK_SIZE);
     const ok = await new Promise((resolve) => {
       try {
@@ -180,37 +197,54 @@ async function handlePreloadBoard(board, url) {
       return { type: 'boardDone', board, count: i, error: 'idb_write_failed' };
     }
     if (i + CHUNK_SIZE < entries.length) {
+      if (expectedVersion !== activeVersion) {
+        return { type: 'boardDone', board, count: i + chunk.length, aborted: true };
+      }
       await new Promise((r) => setTimeout(r, 10));
+      if (expectedVersion !== activeVersion) {
+        return { type: 'boardDone', board, count: i + chunk.length, aborted: true };
+      }
     }
   }
 
+  if (expectedVersion !== activeVersion) {
+    return { type: 'boardDone', board, count: entries.length, aborted: true };
+  }
   if (entries.length > 0) {
     await putMeta(db, `board_loaded_${board}`, true);
   }
   return { type: 'boardDone', board, count: entries.length };
 }
 
-self.onmessage = async (event) => {
+self.onmessage = (event) => {
   const msg = event && event.data;
   if (!msg || typeof msg !== 'object') return;
-  try {
-    if (msg.type === 'syncVersion') {
-      const res = await handleSyncVersion(msg.versionKey);
-      self.postMessage(res);
-    } else if (msg.type === 'preloadBoard') {
-      const res = await handlePreloadBoard(msg.board, msg.url);
-      self.postMessage(res);
-    }
-  } catch (err) {
-    if (msg.type === 'syncVersion') {
-      self.postMessage({ type: 'versionSynced', versionKey: msg.versionKey || '', cleared: false });
-    } else if (msg.type === 'preloadBoard') {
-      self.postMessage({
-        type: 'boardDone',
-        board: msg.board,
-        count: 0,
-        error: err && err.message ? err.message : 'worker_error',
-      });
-    }
+
+  if (msg.type === 'syncVersion') {
+    activeVersion = msg.versionKey ? String(msg.versionKey) : '';
   }
+  const expectedVersion = activeVersion;
+
+  opChain = opChain.then(async () => {
+    try {
+      if (msg.type === 'syncVersion') {
+        const res = await handleSyncVersion(msg.versionKey);
+        self.postMessage(res);
+      } else if (msg.type === 'preloadBoard') {
+        const res = await handlePreloadBoard(msg.board, msg.url, expectedVersion);
+        self.postMessage(res);
+      }
+    } catch (err) {
+      if (msg.type === 'syncVersion') {
+        self.postMessage({ type: 'versionSynced', versionKey: msg.versionKey || '', ok: false, cleared: false });
+      } else if (msg.type === 'preloadBoard') {
+        self.postMessage({
+          type: 'boardDone',
+          board: msg.board,
+          count: 0,
+          error: err && err.message ? err.message : 'worker_error',
+        });
+      }
+    }
+  });
 };

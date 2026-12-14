@@ -85,8 +85,14 @@ def load_board_lookup() -> Dict[str, str]:
     if not lookup and LATEST_REPORT_PATH.exists():
         try:
             report = json.loads(LATEST_REPORT_PATH.read_text(encoding="utf-8"))
-            for brd, key in (("etf", "items"), ("sector", "sector_items"), ("index", "index_items")):
-                for row in report.get(key) or []:
+            boards = report.get("boards") if isinstance(report.get("boards"), dict) else {}
+            board_sources = (
+                ("etf", boards.get("etf") or report.get("items") or []),
+                ("sector", boards.get("sector") or report.get("sector_items") or []),
+                ("index", boards.get("index") or report.get("index_items") or []),
+            )
+            for brd, rows in board_sources:
+                for row in rows:
                     if isinstance(row, dict):
                         sid = str(row.get("id") or row.get("symbol") or row.get("code") or "").strip()
                         if sid:

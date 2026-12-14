@@ -1,10 +1,11 @@
 /**
  * sw.js
  * 静态外壳离线 Service Worker：
- * - 仅对静态外壳资源做 Cache-First + 后台 SWR 更新
+ * - 对 vendor 静态库做 Cache-First + 后台 SWR 更新
+ * - 对其余静态外壳资源做 Network-First（no-cache），断网/异常时回退缓存
  * - ./llms.txt、./data/* 及非静态资源请求全部直通放行
  */
-const CACHE_NAME = 'pa-alert-shell-v9';
+const CACHE_NAME = 'pa-alert-shell-v10';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -48,7 +49,17 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE_NAME)
-      .then((cache) => cache.addAll(PRECACHE_URLS))
+      .then((cache) =>
+        Promise.all(
+          PRECACHE_URLS.map((u) =>
+            fetch(new Request(u, { cache: 'no-cache' })).then((resp) => {
+              if (resp && resp.ok) {
+                return cache.put(u, resp);
+              }
+            })
+          )
+        )
+      )
       .then(() => self.skipWaiting())
       .catch(() => {})
   );
@@ -84,24 +95,48 @@ self.addEventListener('fetch', (event) => {
   // ./llms.txt、./data/* 及非静态资源全部直通放行
   if (!isStaticShellAsset(url)) return;
 
+  const isVendorLib = url.pathname === getScopePath() + 'vendor/lightweight-charts.standalone.production.js';
+
+  if (isVendorLib) {
+    event.respondWith(
+      caches.open(CACHE_NAME).then((cache) =>
+        cache.match(req, { ignoreSearch: true }).then((cached) => {
+          const networkPromise = fetch(req)
+            .then((resp) => {
+              if (resp && resp.ok && resp.type === 'basic') {
+                cache.put(req, resp.clone()).catch(() => {});
+              }
+              return resp;
+            })
+            .catch(() => null);
+
+          if (cached) {
+            event.waitUntil(networkPromise);
+            return cached;
+          }
+          return networkPromise.then((resp) => resp || Response.error());
+        })
+      )
+    );
+    return;
+  }
+
+  // 其余核心壳文件采用 Network-First（带 no-cache），彻底避免发布后粘旧缓存
   event.respondWith(
     caches.open(CACHE_NAME).then((cache) =>
-      cache.match(req, { ignoreSearch: true }).then((cached) => {
-        const networkPromise = fetch(req)
-          .then((resp) => {
-            if (resp && resp.ok && resp.type === 'basic') {
+      fetch(new Request(url.href, { cache: 'no-cache' }))
+        .then((resp) => {
+          if (resp && resp.ok) {
+            if (resp.type === 'basic') {
               cache.put(req, resp.clone()).catch(() => {});
             }
             return resp;
-          })
-          .catch(() => null);
-
-        if (cached) {
-          event.waitUntil(networkPromise);
-          return cached;
-        }
-        return networkPromise.then((resp) => resp || Response.error());
-      })
+          }
+          return cache.match(req, { ignoreSearch: true }).then((cached) => cached || resp);
+        })
+        .catch(() =>
+          cache.match(req, { ignoreSearch: true }).then((cached) => cached || Response.error())
+        )
     )
   );
 });

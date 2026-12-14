@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 import urllib.error
 import urllib.request
 from datetime import datetime
@@ -15,7 +16,7 @@ TZ_SHANGHAI = ZoneInfo("Asia/Shanghai")
 DEFAULT_REPORT_URL = "https://shijiaoziya.github.io/etf-price-action-alert/data/latest_report.json"
 MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 VALID_SLOTS = ("10:30", "11:30", "14:00", "15:00")
-DEFAULT_PROBE_SYMBOLS = ("sh510300", "sh510050")
+DEFAULT_PROBE_SYMBOLS = ("sh588000", "sh510300", "sh510050")
 
 
 def parse_latest_closed_1h_bar(m60_rows: list[list[Any]], now_cst: datetime) -> str | None:
@@ -77,6 +78,7 @@ def _infer_published_1h_bar_time(published_report: dict[str, Any] | None) -> str
 def evaluate_staleness(
     market_bar_time: str | None,
     published_report: dict[str, Any] | None,
+    now_cst: datetime | None = None,
 ) -> dict[str, Any]:
     """Decide whether an intraday rebuild is needed by comparing market 1h bar vs published report."""
     published_1h = _infer_published_1h_bar_time(published_report)
@@ -90,6 +92,17 @@ def evaluate_staleness(
         }
 
     slot = infer_slot_from_bar_time(market_bar_time)
+    if published_report is None and now_cst is not None:
+        ref_cst = now_cst.replace(tzinfo=TZ_SHANGHAI) if now_cst.tzinfo is None else now_cst.astimezone(TZ_SHANGHAI)
+        if market_bar_time[:10] < ref_cst.strftime("%Y-%m-%d"):
+            return {
+                "should_run": False,
+                "reason": "remote_unavailable_no_today_bar",
+                "snapshot_slot": slot,
+                "market_latest_1h": market_bar_time,
+                "published_latest_1h": None,
+            }
+
     if published_1h is None or market_bar_time > published_1h:
         return {
             "should_run": True,
@@ -108,8 +121,11 @@ def evaluate_staleness(
     }
 
 
-def _fetch_json(url: str, timeout: float = 5.0) -> Any:
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+def _fetch_json(url: str, timeout: float = 5.0, no_cache: bool = False) -> Any:
+    headers = {"User-Agent": "Mozilla/5.0"}
+    if no_cache:
+        headers["Cache-Control"] = "no-cache"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         raw = resp.read().decode("utf-8")
     return json.loads(raw)
@@ -139,7 +155,9 @@ def load_published_report(
     """Load published latest_report.json from remote URL, falling back to local file if needed."""
     if report_url:
         try:
-            data = _fetch_json(report_url, timeout=timeout)
+            sep = "&" if "?" in report_url else "?"
+            busted_url = f"{report_url}{sep}t={int(time.time())}"
+            data = _fetch_json(busted_url, timeout=timeout, no_cache=True)
             if isinstance(data, dict):
                 return data
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
@@ -173,12 +191,12 @@ def check_intraday_stale(
             rows = fetch_tencent_m60(query_symbol=sym, count=12, timeout=timeout)
         except (urllib.error.URLError, TimeoutError, ValueError, OSError):
             continue
-        market_bar_time = parse_latest_closed_1h_bar(rows, ref_now)
-        if market_bar_time is not None:
-            break
+        candidate = parse_latest_closed_1h_bar(rows, ref_now)
+        if candidate is not None and (market_bar_time is None or candidate > market_bar_time):
+            market_bar_time = candidate
 
     published_report = load_published_report(report_url=report_url, local_report=local_report, timeout=timeout)
-    return evaluate_staleness(market_bar_time, published_report)
+    return evaluate_staleness(market_bar_time, published_report, now_cst=ref_now)
 
 
 def write_github_output(github_output: Path, result: dict[str, Any]) -> None:

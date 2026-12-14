@@ -846,11 +846,11 @@ def _detect_snapshot_slot(
     tz_bj = timezone(timedelta(hours=8))
     bj_now = now.astimezone(tz_bj) if now is not None else datetime.now(tz_bj)
     hm = (bj_now.hour, bj_now.minute)
-    if hm < (11, 0):
+    if hm < (11, 30):
         return "10:30"
-    if hm < (13, 0):
+    if hm < (14, 0):
         return "11:30"
-    if hm < (14, 35):
+    if hm < (15, 0):
         return "14:00"
     return "15:00"
 
@@ -1319,15 +1319,27 @@ def run_pipeline(
     }
     if not skip_fetch:
         logger.info("Fetching latest OHLCV data for %d symbols across %s (intraday=%s)...", total_targets, selected_boards, intraday)
+        slot_arg = resolved_slot if intraday else None
         if universe_path is not None:
-            fetch_results = fetch_all(universe_path=Path(universe_path), symbols=symbols, intraday=intraday)
+            fetch_results = fetch_all(
+                universe_path=Path(universe_path),
+                symbols=symbols,
+                intraday=intraday,
+                snapshot_slot=slot_arg,
+            )
         elif sym_set:
             fetch_results = []
             for b in selected_boards:
                 if board_items_meta[b]:
-                    fetch_results.extend(fetch_board(b, symbols=symbols, intraday=intraday))
+                    fetch_results.extend(
+                        fetch_board(b, symbols=symbols, intraday=intraday, snapshot_slot=slot_arg)
+                    )
         else:
-            all_board_res = fetch_all_boards(selected_boards, intraday=intraday)
+            all_board_res = fetch_all_boards(
+                selected_boards,
+                intraday=intraday,
+                snapshot_slot=slot_arg,
+            )
             fetch_results = [r for res_list in all_board_res.values() for r in res_list]
 
         ok_cnt = sum(1 for r in fetch_results if r.get("ok"))
@@ -1377,7 +1389,7 @@ def run_pipeline(
             ranked_by_board["sector"],
             flow_payload,
             history_path=DEFAULT_THS_FLOW_HISTORY_PATH,
-            persist_history=not intraday,
+            persist_history=not intraday and not skip_fetch and not symbols,
         )
 
     for b in selected_boards:
@@ -1400,8 +1412,23 @@ def run_pipeline(
         boards_report[b] = board_entries
         bundles_by_board[b] = bundle_items
 
-    trading_date = max(all_trading_dates) if all_trading_dates else None
-    data_version = f"{trading_date}|{update_mode}|{resolved_slot}"
+    core_trading_dates = [
+        str(r["latest_date"])
+        for b_name in ("etf", "sector")
+        for r in ranked_by_board.get(b_name, [])
+        if r.get("latest_date")
+    ]
+    trading_date = (
+        max(core_trading_dates)
+        if core_trading_dates
+        else (max(all_trading_dates) if all_trading_dates else None)
+    )
+    latest_1h_bar_time = _compute_latest_1h_bar_time(ranked_by_board.get("etf", []))
+    if intraday and (snapshot_slot is None or not str(snapshot_slot).strip()) and latest_1h_bar_time:
+        bar_hhmm = latest_1h_bar_time[-5:]
+        if bar_hhmm in ("10:30", "11:30", "14:00", "15:00"):
+            resolved_slot = bar_hhmm
+    data_version = f"{trading_date}|{'intraday' if intraday else 'post_close'}|{resolved_slot}|{generated_at[-8:].replace(':', '')}"
 
     for b in selected_boards:
         bundle_items = bundles_by_board.get(b, {})
@@ -1412,6 +1439,7 @@ def run_pipeline(
             "generated_at": generated_at,
             "update_mode": update_mode,
             "snapshot_slot": resolved_slot,
+            "latest_1h_bar_time": latest_1h_bar_time,
             "data_version": data_version,
             "count": len(bundle_items),
             "symbols": bundle_items,
@@ -1428,7 +1456,6 @@ def run_pipeline(
                 old_hist.unlink(missing_ok=True)
 
     etf_items = boards_report.get("etf", [])
-    latest_1h_bar_time = _compute_latest_1h_bar_time(ranked_by_board.get("etf", []))
     board_counts = {b: len(boards_report[b]) for b in selected_boards}
     total_exported = sum(board_counts.values())
 

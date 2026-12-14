@@ -567,17 +567,17 @@ def _build_schema_dict() -> dict[str, Any]:
             "index": "raw objective market data only for human traders; AI must NOT analyze broad market/index, assign defensive/neutral/offensive labels, or give position-sizing advice",
         },
         "snapshot_metadata": {
-            "cadence": "4 intraday 1h snapshots (10:31/11:31/14:01/15:01 BJT initial trigger + 15-min stale self-check via intraday_1h.yml & scripts/check_intraday_stale.py checking latest_1h_bar_time; synthesizes 1d/1w/1M without touching ths_fund_flow_history.json) + 1 post-close full run (15:30 BJT via daily_1530.yml, verified by scripts/check_postclose_ready.py)",
+            "cadence": "4 intraday 1h snapshots (10:31/11:31/14:01/15:01 BJT initial trigger + 9 intraday stale self-check slots at 10:31, 10:45, 11:31, 11:45, 14:01, 14:15, 14:30, 15:01, 15:15 BJT via 2-job intraday_1h.yml & scripts/check_intraday_stale.py checking latest_1h_bar_time; synthesizes 1d/1w/1M without touching ths_fund_flow_history.json) + 1 post-close full run (15:30 BJT via daily_1530.yml, verified by scripts/check_postclose_ready.py)",
             "delay_expectation": {
-                "intraday": "3-15 minutes typical (slightly longer during peak queue): GitHub Actions free tier (~1 min data-source bar settle + free Runner cron queue jitter + ~2-3 min compute/Pages deploy for 241 symbols), guarded by 15-min stale self-check",
+                "intraday": "3-15 minutes typical (slightly longer during peak queue): GitHub Actions free tier (~1 min data-source bar settle + free Runner cron queue jitter + ~2-3 min compute/Pages deploy for 241 symbols), guarded by 9 intraday stale self-check triggers",
                 "post_close": "10-15 minutes typical (live around 15:40-15:50 BJT): GitHub Actions free tier full-market compute including 4-shard extra ETFs",
             },
-            "locations": ["data/latest_report.json", "data/bundle_{board}.json"],
+            "locations": ["data/latest_report.json", "data/bundle_{board}.json", "data/agent/universe_map.json"],
             "fields": {
                 "update_mode": "intraday | post_close",
                 "snapshot_slot": "10:30 | 11:30 | 14:00 | 15:00 | close",
-                "latest_1h_bar_time": "latest 1h bar timestamp used by scripts/check_intraday_stale.py for 15-min intraday staleness detection",
-                "data_version": "monotonic/timestamp version string used by frontend #snapshotStatusBadge, web/cache_worker.js, and web/sw.js cache invalidation",
+                "latest_1h_bar_time": "latest 1h bar timestamp used by scripts/check_intraday_stale.py for intraday staleness detection",
+                "data_version": "monotonic/timestamp version string used by frontend #snapshotStatusBadge (最新数据徽标), web/cache_worker.js, and web/sw.js cache invalidation",
             },
         },
         "endpoints": {
@@ -726,9 +726,9 @@ def _build_pa_guide_md() -> str:
 ## 4. 分析范围与客观原则（AI 红线）
 - **分析范围**：AI 仅客观分析 **ETF (`etf`)** 与 **同花顺细分行业板块 (`sector`)**；全部 31 只 **大盘/主要指数 (`index`)** 仅作客观原始数据供人类交易员研判，**AI 严禁分析大盘**。
 - **禁止主观标签与仓位建议**：所有标的均基于客观结构、关键度、量价与资金流数据筛选，**AI 严禁贴“防御/中性/进攻”等主观风格标签，严禁给出任何仓位配置或买卖建议**。
-- **盘中与盘后快照校验**：系统每日执行 `4+1` 次自动更新（盘中 `10:31` / `11:31` / `14:01` / `15:01` 首发共 4 次 `intraday` 1h 快照，配合交易时段每 15 分钟通过 `scripts/check_intraday_stale.py` 检查 `latest_1h_bar_time` 过时自检补齐防漏更；与 `15:30` `post_close` 全量归档）。`latest_report.json` 与 `bundle_{b}.json` 均带有 `update_mode`、`snapshot_slot`、`latest_1h_bar_time` 与 `data_version`；盘后复盘前可通过 `scripts/check_postclose_ready.py` 校验 `update_mode == "post_close"`。
+- **盘中与盘后快照校验**：系统每日执行 `4+1` 次自动更新（盘中 `10:31` / `11:31` / `14:01` / `15:01` 首发共 4 次 `intraday` 1h 快照，配合 9 个盘中过时自检时点 `10:31, 10:45, 11:31, 11:45, 14:01, 14:15, 14:30, 15:01, 15:15` 通过 `scripts/check_intraday_stale.py` 检查 `latest_1h_bar_time` 过时自检补齐防漏更；与 `15:30` `post_close` 全量归档）。`latest_report.json`、`bundle_{b}.json` 与 `universe_map.json` 均带有 `update_mode`、`snapshot_slot`、`latest_1h_bar_time` 与 `data_version`；盘后复盘前可通过 `scripts/check_postclose_ready.py` 校验 `update_mode == "post_close"`。
 - **行情延迟范围与原因（GitHub Actions 免费版）**：
-  - **盘中 1h 快照**：通常延迟约 **3–15 分钟**（高峰队列可能略长），原因：使用 **GitHub Actions 免费版**，包含数据源整点落稳（约 1 分钟）+ GitHub 免费 Runner 定时调度队列抖动 + 241 只标的拉取/计算与 Pages 发布耗时（约 2–3 分钟）；交易时段通过每 15 分钟过时自检自动兜底防漏更。
+  - **盘中 1h 快照**：通常延迟约 **3–15 分钟**（高峰队列可能略长），原因：使用 **GitHub Actions 免费版**，包含数据源整点落稳（约 1 分钟）+ GitHub 免费 Runner 定时调度队列抖动 + 241 只标的拉取/计算与 Pages 发布耗时（约 2–3 分钟）；通过 9 个盘中过时自检时点自动兜底防漏更，前端「最新数据」徽标（`#snapshotStatusBadge`）实时展示快照状态。
   - **15:30 盘后总检（含全市场库外 ETF 4 分片）**：通常延迟约 **10–15 分钟**（约 `15:40–15:50` 上线）。
 """
 
@@ -749,7 +749,7 @@ def _build_llms_txt() -> str:
 - [Single Symbol Chart MD](data/agent/charts/{id}.md): 241 份单标的 Markdown 全景图，包含概览、上下价位阶梯 (R3~R1 / S1~S3)、4 周期 ZigZag 结构链、VP、最近 `20日/12周/8月/16小时` OHLCV+量比+影线表。
 
 ## Layer 3: 全量无损原始数据与资金流
-- [Latest Report](data/latest_report.json): 每日 `4+1` 次更新（盘中 `:01` 首发 + 15 分钟过时自检共 4 次 1h 快照，延迟约 3–15 分钟 + `15:30` 盘后全量，延迟约 10–15 分钟于 `15:40–15:50` 上线）全量榜单摘要，含 `update_mode`（`intraday`/`post_close`）、`snapshot_slot`（`10:30`/`11:30`/`14:00`/`15:00`/`close`）、`latest_1h_bar_time` 与 `data_version`（`bundle_{b}.json` 同步携带）。
+- [Latest Report](data/latest_report.json): 每日 `4+1` 次更新（盘中 `10:31, 10:45, 11:31, 11:45, 14:01, 14:15, 14:30, 15:01, 15:15` 共 9 个过时自检时点驱动 4 次 1h 快照，延迟约 3–15 分钟 + `15:30` 盘后全量，延迟约 10–15 分钟于 `15:40–15:50` 上线）全量榜单摘要，含 `update_mode`（`intraday`/`post_close`）、`snapshot_slot`（`10:30`/`11:30`/`14:00`/`15:00`/`close`）、`latest_1h_bar_time` 与 `data_version`（`bundle_{b}.json` 与 `universe_map.json` 同步携带）。
 - [Symbol Detail JSON](data/symbols/{id}.json): 单标的全量 `1M/1w/1d(近400根)/1h` K线、完整 `key_levels`、`patterns`、`zigzag`、`shared_vp`。
 - [Older 1d History](data/history_1d/{id}.json): 超过 400 根的更早期日线紧凑元组 `[time, open, high, low, close, volume]`。
 - [THS Fund Flow History](data/ths_fund_flow_history.json): 同花顺 90 行业近 30 日资金流与双归一化背离历史（仅 `15:30` 盘后写入，盘中 1h 快照绝不污染）。
@@ -757,7 +757,7 @@ def _build_llms_txt() -> str:
 
 ## Web 干净直达 URL 参数与零阻塞架构
 - `?board={etf|sector|index}&symbol={id}&tf={1M|1w|1d|1h}&higher_tf=1&clean=1`
-- 前端通过 `web/cache_worker.js`（Web Worker 后台分片写入 IndexedDB）、`web/indicators/offline_indicators.js`（副图/Series 原地复用）、`#snapshotStatusBadge` 与 `data_version` 实现主线程零阻塞与版本一致。
+- 前端通过 `web/cache_worker.js`（Web Worker 后台分片写入 IndexedDB）、`web/indicators/offline_indicators.js`（副图/Series 原地复用）、`#snapshotStatusBadge`（「最新数据」徽标）与 `data_version` 实现主线程零阻塞与版本一致。
 
 ## CLI 工具
 - `E:\\Python\\python.exe scripts/check_intraday_stale.py` — 校验 `latest_report.json` 中 `latest_1h_bar_time` 是否过时（交易时段每 15 分钟自检防漏更）
@@ -948,6 +948,10 @@ def export_agent_layer(
     universe_payload = {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "trading_date": report.get("trading_date"),
+        "update_mode": report.get("update_mode"),
+        "snapshot_slot": report.get("snapshot_slot"),
+        "latest_1h_bar_time": report.get("latest_1h_bar_time"),
+        "data_version": report.get("data_version"),
         "universe_count": len(all_items),
         "board_counts": report.get("board_counts", {}),
         "items": all_items,

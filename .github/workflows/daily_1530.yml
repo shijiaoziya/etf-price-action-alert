@@ -11,10 +11,6 @@ permissions:
   pages: write
   id-token: write
 
-concurrency:
-  group: "pages"
-  cancel-in-progress: false
-
 jobs:
   core-boards:
     runs-on: ubuntu-latest
@@ -105,12 +101,14 @@ jobs:
           name: extra-shard-${{ matrix.shard }}
           path: |
             web/data/symbols_extra
-            web/data/history_1d
             web/data/extra_shards
           retention-days: 1
 
   merge-and-deploy:
     needs: [core-boards, extra-etfs]
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -154,14 +152,20 @@ jobs:
           path: |
             web/data/symbols_extra
             web/data/etf_extra_index.json
-            web/data/history_1d
           key: extra-etfs-published-${{ github.run_id }}
 
-      - name: Save full web/data cache for fast Pages deploys
+      - name: Save core web/data cache for fast Pages deploys
         uses: actions/cache/save@v4
         with:
-          path: web/data
-          key: web-data-published-${{ github.run_id }}
+          path: |
+            web/data/latest_report.json
+            web/data/watchlist.json
+            web/data/ths_fund_flow_history.json
+            web/data/bundle_*.json
+            web/data/symbols
+            web/data/history_1d
+            web/data/agent
+          key: web-data-core-${{ github.run_id }}
 
       - name: Commit updated THS fund flow history
         run: |

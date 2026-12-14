@@ -25,12 +25,33 @@ permissions:
   pages: write
   id-token: write
 
-concurrency:
-  group: "pages"
-  cancel-in-progress: false
-
 jobs:
+  check-staleness:
+    runs-on: ubuntu-latest
+    outputs:
+      should_run: ${{ steps.stale.outputs.should_run }}
+      snapshot_slot: ${{ steps.stale.outputs.snapshot_slot }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+
+      - name: Check intraday staleness
+        id: stale
+        run: |
+          python scripts/check_intraday_stale.py --github-output "$GITHUB_OUTPUT"
+
   intraday-update:
+    needs: check-staleness
+    if: needs.check-staleness.outputs.should_run == 'true' || inputs.force == true
+    concurrency:
+      group: "pages"
+      cancel-in-progress: false
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -45,13 +66,7 @@ jobs:
           python-version: '3.12'
           cache: 'pip'
 
-      - name: Check intraday staleness
-        id: stale
-        run: |
-          python scripts/check_intraday_stale.py --local-report web/data/latest_report.json --github-output "$GITHUB_OUTPUT"
-
       - name: Restore core data/cache
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         uses: actions/cache/restore@v4
         with:
           path: data/cache
@@ -60,27 +75,23 @@ jobs:
             multiboard-cache-
 
       - name: Restore published extra ETFs cache
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         uses: actions/cache/restore@v4
         with:
           path: |
             web/data/symbols_extra
             web/data/etf_extra_index.json
-            web/data/history_1d
           key: extra-etfs-published-
           restore-keys: |
             extra-etfs-published-
 
       - name: Install dependencies
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         run: |
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
       - name: Run intraday 3-board Price Action snapshot
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         env:
-          SNAPSHOT_SLOT: ${{ inputs.snapshot_slot || steps.stale.outputs.snapshot_slot }}
+          SNAPSHOT_SLOT: ${{ inputs.snapshot_slot || needs.check-staleness.outputs.snapshot_slot }}
         run: |
           if [ -n "$SNAPSHOT_SLOT" ]; then
             python -m src.pipeline.run_daily --intraday --snapshot-slot "$SNAPSHOT_SLOT"
@@ -89,7 +100,6 @@ jobs:
           fi
 
       - name: Verify web/ size is under 900 MB
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         run: |
           SIZE_MB=$(du -sm web | awk '{print $1}')
           echo "web/ total size: ${SIZE_MB} MB"
@@ -99,29 +109,31 @@ jobs:
           fi
 
       - name: Verify required web/data files exist
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         run: |
           test -s web/data/latest_report.json
           test -s web/data/watchlist.json
 
-      - name: Save full web/data cache for fast Pages deploys
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
+      - name: Save core web/data cache for fast Pages deploys
         uses: actions/cache/save@v4
         with:
-          path: web/data
-          key: web-data-published-${{ github.run_id }}
+          path: |
+            web/data/latest_report.json
+            web/data/watchlist.json
+            web/data/ths_fund_flow_history.json
+            web/data/bundle_*.json
+            web/data/symbols
+            web/data/history_1d
+            web/data/agent
+          key: web-data-core-${{ github.run_id }}
 
       - name: Configure GitHub Pages
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         uses: actions/configure-pages@v5
 
       - name: Upload Pages artifact
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         uses: actions/upload-pages-artifact@v3
         with:
           path: 'web'
 
       - name: Deploy to GitHub Pages
-        if: steps.stale.outputs.should_run == 'true' || inputs.force == true
         id: deployment
         uses: actions/deploy-pages@v4

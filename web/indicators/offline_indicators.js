@@ -59,11 +59,17 @@
     let cumV = 0;
     for (let i = 0; i < bars.length; i++) {
       const b = bars[i];
-      const tp = (b.high + b.low + b.close) / 3;
-      const v = Math.max(0, Number(b.volume || 0));
+      const h = Number(b.high);
+      const l = Number(b.low);
+      const c = Number(b.close);
+      const tp = (h + l + c) / 3;
+      const vRaw = Number(b.volume || 0);
+      const v = Number.isFinite(vRaw) ? Math.max(0, vRaw) : 0;
+      if (!Number.isFinite(tp)) continue;
       cumPV += tp * v;
       cumV += v;
-      out[i] = cumV > 0 ? cumPV / cumV : b.close;
+      const val = cumV > 0 ? cumPV / cumV : c;
+      out[i] = Number.isFinite(val) ? val : null;
     }
     return out;
   }
@@ -72,12 +78,14 @@
     const out = new Array(bars.length).fill(null);
     if (bars.length === 0) return out;
     const tr = new Float64Array(bars.length);
-    tr[0] = bars[0].high - bars[0].low;
+    const tr0 = Number(bars[0].high) - Number(bars[0].low);
+    tr[0] = Number.isFinite(tr0) ? tr0 : 0;
     for (let i = 1; i < bars.length; i++) {
-      const h = bars[i].high;
-      const l = bars[i].low;
-      const pc = bars[i - 1].close;
-      tr[i] = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+      const h = Number(bars[i].high);
+      const l = Number(bars[i].low);
+      const pc = Number(bars[i - 1].close);
+      const val = Math.max(h - l, Math.abs(h - pc), Math.abs(l - pc));
+      tr[i] = Number.isFinite(val) ? val : 0;
     }
     if (bars.length < period) return out;
     let sum = 0;
@@ -100,8 +108,12 @@
     let trend = 1;
 
     for (let i = 0; i < bars.length; i++) {
-      if (atr[i] === null) continue;
-      const hl2 = (bars[i].high + bars[i].low) / 2;
+      if (atr[i] === null || !Number.isFinite(atr[i])) continue;
+      const h = Number(bars[i].high);
+      const l = Number(bars[i].low);
+      const c = Number(bars[i].close);
+      if (!Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) continue;
+      const hl2 = (h + l) / 2;
       const basicUpper = hl2 + mult * atr[i];
       const basicLower = hl2 - mult * atr[i];
 
@@ -109,18 +121,19 @@
         finalUpper = basicUpper;
         finalLower = basicLower;
       } else {
-        const pc = bars[i - 1].close;
+        const pc = Number(bars[i - 1].close);
         finalUpper = basicUpper < finalUpper || pc > finalUpper ? basicUpper : finalUpper;
         finalLower = basicLower > finalLower || pc < finalLower ? basicLower : finalLower;
       }
 
-      if (trend === 1 && bars[i].close < finalLower) {
+      if (trend === 1 && c < finalLower) {
         trend = -1;
-      } else if (trend === -1 && bars[i].close > finalUpper) {
+      } else if (trend === -1 && c > finalUpper) {
         trend = 1;
       }
       dir[i] = trend;
-      out[i] = trend === 1 ? finalLower : finalUpper;
+      const stVal = trend === 1 ? finalLower : finalUpper;
+      out[i] = Number.isFinite(stVal) ? stVal : null;
     }
     return { values: out, dir };
   }
@@ -183,10 +196,15 @@
       let lowN = Infinity;
       let highN = -Infinity;
       for (let j = start; j <= i; j++) {
-        if (bars[j].low < lowN) lowN = bars[j].low;
-        if (bars[j].high > highN) highN = bars[j].high;
+        const lo = Number(bars[j].low);
+        const hi = Number(bars[j].high);
+        if (Number.isFinite(lo) && lo < lowN) lowN = lo;
+        if (Number.isFinite(hi) && hi > highN) highN = hi;
       }
-      const rsv = highN > lowN ? ((bars[i].close - lowN) / (highN - lowN)) * 100 : 50;
+      const c = Number(bars[i].close);
+      const rsv = Number.isFinite(c) && Number.isFinite(lowN) && Number.isFinite(highN) && highN > lowN
+        ? ((c - lowN) / (highN - lowN)) * 100
+        : 50;
       k = ((kSmooth - 1) * k + rsv) / kSmooth;
       d = ((dSmooth - 1) * d + k) / dSmooth;
       const j = 3 * k - 2 * d;
@@ -306,7 +324,7 @@
           const st = calcSuperTrend(bars, 10, 3);
           const stData = [];
           for (let i = 0; i < bars.length; i++) {
-            if (st.values[i] !== null) {
+            if (st.values[i] !== null && Number.isFinite(st.values[i])) {
               stData.push({
                 time: bars[i].time,
                 value: st.values[i],
@@ -337,7 +355,7 @@
           const m = calcMACD(closes, 12, 26, 9);
           const histData = [];
           for (let i = 0; i < bars.length; i++) {
-            if (m.hist[i] !== null) {
+            if (m.hist[i] !== null && Number.isFinite(m.hist[i])) {
               histData.push({
                 time: bars[i].time,
                 value: m.hist[i],
@@ -475,7 +493,7 @@
         }, 0);
         const stData = [];
         for (let i = 0; i < bars.length; i++) {
-          if (st.values[i] !== null) {
+          if (st.values[i] !== null && Number.isFinite(st.values[i])) {
             stData.push({
               time: bars[i].time,
               value: st.values[i],
@@ -530,7 +548,7 @@
         }, paneIdx);
         const histData = [];
         for (let i = 0; i < bars.length; i++) {
-          if (m.hist[i] !== null) {
+          if (m.hist[i] !== null && Number.isFinite(m.hist[i])) {
             histData.push({
               time: bars[i].time,
               value: m.hist[i],
