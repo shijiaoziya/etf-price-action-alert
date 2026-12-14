@@ -241,6 +241,51 @@ def _fetch_tencent_slice(
     return df_hfq, df_bfq
 
 
+def _backfill_missing_hfq_from_bfq(
+    clean_hfq: pd.DataFrame,
+    clean_bfq: pd.DataFrame,
+    adj_series: pd.Series,
+    cache_id: str,
+) -> tuple[pd.DataFrame, pd.Series]:
+    """Backfill trailing missing hfq daily bars from bfq bars using the latest adj_factor."""
+    if clean_hfq.empty or clean_bfq.empty:
+        return clean_hfq, adj_series
+
+    hfq_max_ts = clean_hfq["timestamp"].max()
+    tail_bfq = clean_bfq.loc[clean_bfq["timestamp"] > hfq_max_ts].tail(5).copy()
+    if tail_bfq.empty:
+        return clean_hfq, adj_series
+
+    valid_adj = adj_series.dropna() if adj_series is not None and not adj_series.empty else pd.Series(dtype="float64")
+    latest_adj = float(valid_adj.iloc[-1]) if not valid_adj.empty else 1.0
+
+    for col in ("open", "high", "low", "close"):
+        tail_bfq[col] = tail_bfq[col].astype("float64") * latest_adj
+
+    merged_hfq = clean_ohlcv(
+        pd.concat([clean_hfq, tail_bfq], ignore_index=True),
+        cache_id,
+        timeframe="1d",
+    )
+    extra_adj = pd.Series(
+        latest_adj,
+        index=pd.DatetimeIndex(tail_bfq["timestamp"]),
+        dtype="float64",
+    )
+    base_adj = adj_series if adj_series is not None else pd.Series(dtype="float64")
+    merged_adj = pd.concat([base_adj, extra_adj])
+    merged_adj = merged_adj[~merged_adj.index.duplicated(keep="last")].sort_index()
+
+    logger.info(
+        "Backfilled %d lagging hfqday bar(s) for %s from bfq using latest_adj=%.6f (latest=%s)",
+        len(tail_bfq),
+        cache_id,
+        latest_adj,
+        tail_bfq["timestamp"].max().strftime("%Y-%m-%d"),
+    )
+    return merged_hfq, merged_adj
+
+
 def _compute_adj_series(clean_hfq: pd.DataFrame, clean_bfq: pd.DataFrame) -> pd.Series:
     """Compute daily adj_factor = hfq_close / bfq_close indexed by normalized date."""
     if not clean_hfq.empty and not clean_bfq.empty:
@@ -330,12 +375,18 @@ def _fetch_tencent_daily_and_adj(
                     rel_diff = np.abs(ov["new_close"] - ov["old_close"]) / np.maximum(ov["old_close"], 1e-12)
                     max_rel_diff = float(rel_diff.max())
                     if max_rel_diff < 1e-3:
+                        adj_series = _compute_adj_series(clean_new_hfq, clean_new_bfq)
+                        clean_new_hfq, adj_series = _backfill_missing_hfq_from_bfq(
+                            clean_new_hfq,
+                            clean_new_bfq,
+                            adj_series,
+                            cache_id,
+                        )
                         merged_1d = clean_ohlcv(
                             pd.concat([existing_1d, clean_new_hfq], ignore_index=True),
                             cache_id,
                             timeframe="1d",
                         )
-                        adj_series = _compute_adj_series(clean_new_hfq, clean_new_bfq)
 
                         earliest_cached = merged_1d["timestamp"].min()
                         if earliest_cached >= pd.Timestamp("2019-01-01") and not _is_backfill_done(cache_id, cache_dir):
@@ -379,6 +430,12 @@ def _fetch_tencent_daily_and_adj(
     clean_hfq = clean_ohlcv(raw_hfq, cache_id, timeframe="1d")
     clean_bfq = clean_ohlcv(raw_bfq, cache_id, timeframe="1d")
     adj_series = _compute_adj_series(clean_hfq, clean_bfq)
+    clean_hfq, adj_series = _backfill_missing_hfq_from_bfq(
+        clean_hfq,
+        clean_bfq,
+        adj_series,
+        cache_id,
+    )
     if cache_dir is not None and not clean_hfq.empty:
         _mark_backfill_done(cache_id, cache_dir)
     return clean_hfq, adj_series
@@ -902,9 +959,28 @@ def fetch_ths_industry_daily(
     if last_payload.get("data"):
         records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
 
+    existing_max_ts = max((pd.Timestamp(r["timestamp"]) for r in records), default=None)
+    try:
+        today_payload = _request_ths_jsonp(
+            THS_KLINE_TODAY_URL.format(ths_code=ths_code),
+            timeout=timeout,
+            retries=1,
+        )
+        today_records = _parse_ths_today_payload(today_payload, ths_code, cache_id)
+        for rec in today_records:
+            rec_ts = pd.Timestamp(rec["timestamp"])
+            if existing_max_ts is None or rec_ts > existing_max_ts:
+                rec.setdefault("amount", 0.0)
+                records.append(rec)
+    except Exception as exc:
+        logger.debug("THS today.js fallback skipped for %s (%s): %s", cache_id, ths_code, exc)
+
     cols_with_amt = CANONICAL_COLUMNS + ["amount"]
     if not records:
         return pd.DataFrame(columns=cols_with_amt)
+
+    for rec in records:
+        rec.setdefault("amount", 0.0)
 
     raw_df = pd.DataFrame(records)
     raw_df["amount"] = pd.to_numeric(raw_df["amount"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0).astype("float64")
@@ -963,6 +1039,7 @@ def _parse_ths_today_payload(payload: dict[str, Any], ths_code: str, cache_id: s
             "low": l_val,
             "close": c,
             "volume": v,
+            "amount": candidate.get("19") or 0.0,
         }
     ]
 
@@ -1313,6 +1390,15 @@ def process_one_item(
 
             if intraday and not df_1h.empty:
                 df_1d = upsert_intraday_daily_snapshot(df_1d, df_1h, cache_id)
+            elif not df_1h.empty and not df_1d.empty:
+                if df_1h["timestamp"].max().normalize() > df_1d["timestamp"].max().normalize():
+                    logger.info(
+                        "Post-close 1h fallback for %s: 1h date %s > 1d date %s",
+                        cache_id,
+                        df_1h["timestamp"].max().strftime("%Y-%m-%d"),
+                        df_1d["timestamp"].max().strftime("%Y-%m-%d"),
+                    )
+                    df_1d = upsert_intraday_daily_snapshot(df_1d, df_1h, cache_id)
 
             save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
             df_1M = resample_monthly(df_1d)
@@ -1371,6 +1457,15 @@ def process_one_item(
 
             if intraday and not df_1h.empty:
                 df_1d = upsert_intraday_daily_snapshot(df_1d, df_1h, cache_id)
+            elif not df_1h.empty and not df_1d.empty:
+                if df_1h["timestamp"].max().normalize() > df_1d["timestamp"].max().normalize():
+                    logger.info(
+                        "Post-close 1h fallback for %s: 1h date %s > 1d date %s",
+                        cache_id,
+                        df_1h["timestamp"].max().strftime("%Y-%m-%d"),
+                        df_1d["timestamp"].max().strftime("%Y-%m-%d"),
+                    )
+                    df_1d = upsert_intraday_daily_snapshot(df_1d, df_1h, cache_id)
 
             save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
             df_1M = resample_monthly(df_1d)
@@ -1480,12 +1575,30 @@ def fetch_board(
             it for it in items
             if it.get("id") in sym_set or it.get("symbol") in sym_set or it.get("code") in sym_set
         ]
-    return _fetch_items_concurrently(
+    results = _fetch_items_concurrently(
         items,
         full_history=full_history,
         intraday=intraday,
         snapshot_slot=snapshot_slot,
     )
+    if board in {"etf", "sector"}:
+        dates = [str(r["1d_end"]) for r in results if r.get("ok") and r.get("1d_end")]
+        if dates:
+            max_1d_end = max(dates)
+            lagging = [
+                f"{r['id']}({r['1d_end']})"
+                for r in results
+                if r.get("ok") and r.get("1d_end") and str(r["1d_end"]) < max_1d_end
+            ]
+            if lagging:
+                logger.warning(
+                    "Board '%s' has %d lagging symbol(s) behind max 1d_end=%s: %s",
+                    board,
+                    len(lagging),
+                    max_1d_end,
+                    ", ".join(lagging[:15]),
+                )
+    return results
 
 
 def fetch_all_boards(
@@ -1528,12 +1641,30 @@ def fetch_all(
     if symbols:
         sym_set = set(symbols)
         items = [e for e in items if e["symbol"] in sym_set or e["id"] in sym_set]
-    return _fetch_items_concurrently(
+    results = _fetch_items_concurrently(
         items,
         full_history=full_history,
         intraday=intraday,
         snapshot_slot=snapshot_slot,
     )
+    if board in {"etf", "sector"}:
+        dates = [str(r["1d_end"]) for r in results if r.get("ok") and r.get("1d_end")]
+        if dates:
+            max_1d_end = max(dates)
+            lagging = [
+                f"{r['id']}({r['1d_end']})"
+                for r in results
+                if r.get("ok") and r.get("1d_end") and str(r["1d_end"]) < max_1d_end
+            ]
+            if lagging:
+                logger.warning(
+                    "Board '%s' has %d lagging symbol(s) behind max 1d_end=%s: %s",
+                    board,
+                    len(lagging),
+                    max_1d_end,
+                    ", ".join(lagging[:15]),
+                )
+    return results
 
 
 def fetch_extra_etfs(

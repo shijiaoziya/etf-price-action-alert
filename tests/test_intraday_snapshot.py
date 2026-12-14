@@ -700,3 +700,113 @@ def test_align_higher_tf_to_1d_weekly_anchors_to_monday() -> None:
     _align_higher_tf_to_1d(res_1w, df_1d, "1w")
     assert res_1w["zigzag"][0]["exact_1d_time"] == "2026-12-14"
 
+
+def test_tencent_hfq_lagging_backfilled_from_bfq_adj(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    existing_1d = _make_1d_df(
+        [
+            ("2026-12-10", 5.90, 6.00, 5.88, 5.96, 4000.0),
+            ("2026-12-11", 5.96, 6.05, 5.92, 6.00, 5000.0),
+        ],
+        symbol="159941",
+    )
+    new_hfq = _make_1d_df(
+        [
+            ("2026-12-10", 5.90, 6.00, 5.88, 5.96, 4000.0),
+            ("2026-12-11", 5.96, 6.05, 5.92, 6.00, 5000.0),
+        ],
+        symbol="159941",
+    )
+    new_bfq = _make_1d_df(
+        [
+            ("2026-12-10", 1.475, 1.500, 1.470, 1.490, 4000.0),
+            ("2026-12-11", 1.490, 1.5125, 1.480, 1.500, 5000.0),
+            ("2026-12-14", 1.505, 1.550, 1.500, 1.542, 6200.0),
+        ],
+        symbol="159941",
+    )
+
+    monkeypatch.setattr(fetcher, "load_ohlcv", lambda *args, **kwargs: existing_1d)
+    monkeypatch.setattr(fetcher, "_fetch_tencent_slice", lambda *args, **kwargs: (new_hfq, new_bfq))
+    monkeypatch.setattr(fetcher, "_is_backfill_done", lambda *args, **kwargs: True)
+
+    merged_1d, adj_series = fetcher._fetch_tencent_daily_and_adj("sz159941", "159941", cache_dir=tmp_path)
+    assert merged_1d["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
+    assert merged_1d["close"].iloc[-1] == pytest.approx(6.168, rel=1e-4)
+    assert pd.Timestamp("2026-12-14") in adj_series.index
+    assert adj_series.loc[pd.Timestamp("2026-12-14")] == pytest.approx(4.0, rel=1e-4)
+
+
+def test_postclose_1h_fallback_when_1d_lags(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    item = {"id": "159941", "symbol": "159941", "board": "etf", "source": "tencent", "query_symbol": "sz159941"}
+    adj = pd.Series([4.0], index=pd.DatetimeIndex(["2026-12-11"]), dtype="float64")
+    df_1h = _make_1h_df(
+        [
+            ("2026-12-14 10:30:00", 6.02, 6.10, 6.00, 6.08, 1000.0),
+            ("2026-12-14 15:00:00", 6.08, 6.20, 6.07, 6.168, 2000.0),
+        ],
+        symbol="159941",
+    )
+
+    # Case 1: 1d lags at 12-11 while 1h has 12-14 -> fallback must backfill 12-14
+    df_1d_lag = _make_1d_df([("2026-12-11", 5.96, 6.05, 5.92, 6.00, 5000.0)], symbol="159941")
+    monkeypatch.setattr(fetcher, "_fetch_tencent_daily_and_adj", lambda *args, **kwargs: (df_1d_lag, adj))
+    monkeypatch.setattr(fetcher, "_fetch_tencent_hourly_incremental", lambda *args, **kwargs: df_1h)
+    res_lag = fetcher.process_one_item(item, cache_dir=tmp_path, intraday=False)
+    assert res_lag["ok"] is True
+    assert res_lag["1d_end"] == "2026-12-14"
+    saved_1d_lag = fetcher.load_ohlcv("159941", "1d", cache_dir=tmp_path)
+    assert saved_1d_lag is not None
+    assert saved_1d_lag["close"].iloc[-1] == pytest.approx(6.168)
+
+    # Case 2: 1d already has official 12-14 -> must NOT be overwritten by 1h
+    df_1d_fresh = _make_1d_df(
+        [
+            ("2026-12-11", 5.96, 6.05, 5.92, 6.00, 5000.0),
+            ("2026-12-14", 6.02, 6.25, 6.00, 6.22, 9999.0),
+        ],
+        symbol="159941",
+    )
+    monkeypatch.setattr(fetcher, "_fetch_tencent_daily_and_adj", lambda *args, **kwargs: (df_1d_fresh, adj))
+    res_fresh = fetcher.process_one_item(item, cache_dir=tmp_path, intraday=False)
+    assert res_fresh["ok"] is True
+    assert res_fresh["1d_end"] == "2026-12-14"
+    saved_1d_fresh = fetcher.load_ohlcv("159941", "1d", cache_dir=tmp_path)
+    assert saved_1d_fresh is not None
+    assert saved_1d_fresh["close"].iloc[-1] == pytest.approx(6.22)
+
+
+def test_ths_industry_daily_merges_today_js_when_last_js_lags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Case 1: last.js lags at 12-11, today.js has 12-14 -> merge today.js
+    def fake_jsonp_lag(url: str, timeout: int = 15, retries: int = 3) -> dict:
+        if "today.js" in url:
+            return {"bk_881121": {"1": "20261214", "7": "1012", "8": "1035", "9": "1008", "11": "1032", "13": "75000"}}
+        return {"data": "20261211,1000,1020,990,1010,100000,500"}
+
+    monkeypatch.setattr(fetcher, "_request_ths_jsonp", fake_jsonp_lag)
+    df_lag = fetcher.fetch_ths_industry_daily("881121", "sec_ths881121")
+    assert len(df_lag) == 2
+    assert df_lag["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
+    assert df_lag["close"].iloc[-1] == pytest.approx(1032.0)
+
+    # Case 2: last.js already contains 12-14 with amount=123456 -> must NOT be overwritten by today.js
+    def fake_jsonp_fresh(url: str, timeout: int = 15, retries: int = 3) -> dict:
+        if "today.js" in url:
+            return {"bk_881121": {"1": "20261214", "7": "1012", "8": "1035", "9": "1008", "11": "9999", "13": "75000"}}
+        return {"data": "20261211,1000,1020,990,1010,100000,500;20261214,1012,1030,1008,1025,60000,123456"}
+
+    monkeypatch.setattr(fetcher, "_request_ths_jsonp", fake_jsonp_fresh)
+    df_fresh = fetcher.fetch_ths_industry_daily("881121", "sec_ths881121")
+    assert len(df_fresh) == 2
+    assert df_fresh["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
+    assert df_fresh["close"].iloc[-1] == pytest.approx(1025.0)
+    assert df_fresh["amount"].iloc[-1] == pytest.approx(123456.0)
+
+
