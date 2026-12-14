@@ -261,6 +261,77 @@ def test_attach_sector_fund_flow_persist_history_false_zero_file_change(tmp_path
     assert sector_ranked[0]["fund_flow"]["inflow_rank"] == 1
 
 
+def test_sector_flow_history_guard_blocks_cross_day_overwrite(tmp_path: Path) -> None:
+    history_path = tmp_path / "ths_fund_flow_history.json"
+    initial_payload = {
+        "updated_at": "2026-12-11 15:00:00",
+        "days": [
+            {
+                "date": "2026-12-11",
+                "items": [
+                    {
+                        "code": "881279",
+                        "name": "光伏设备",
+                        "net_1d": -6.08,
+                        "inflow_rank": 69,
+                        "outflow_rank": 22,
+                        "change_pct": -0.09,
+                        "norm_flow": -0.067331,
+                        "norm_inflow_rank": 71,
+                        "norm_outflow_rank": 20,
+                        "sigma_60d": 2.6362,
+                        "norm_ret_1d": -0.0341,
+                        "norm_chg_rank": 58,
+                    }
+                ],
+            }
+        ],
+    }
+    history_path.write_text(json.dumps(initial_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    before_bytes = history_path.read_bytes()
+
+    sector_ranked = [
+        {
+            "id": "sec_ths881279",
+            "code": "881279",
+            "name": "光伏设备",
+            "latest_date": "2026-12-11",
+            "change_pct": 0.73,
+            "timeframes": {},
+        }
+    ]
+    fund_flow_payload = {
+        "updated_at": "2026-12-14 15:00:00",
+        "by_code": {
+            "881279": {
+                "net_1d": 9.8,
+                "inflow_1d": 25.0,
+                "outflow_1d": 15.2,
+                "lead_stock": "隆基绿能",
+                "lead_pct": 2.1,
+            }
+        },
+        "by_name": {},
+    }
+
+    updated_at, hist_days = run_daily._attach_sector_fund_flow_and_signals(
+        sector_ranked,
+        fund_flow_payload,
+        history_path=history_path,
+        persist_history=True,
+        reference_trading_date="2026-12-14",
+    )
+    after_bytes = history_path.read_bytes()
+
+    assert before_bytes == after_bytes
+    assert updated_at == "2026-12-14 15:00:00"
+    assert hist_days == 1
+    saved = json.loads(history_path.read_text(encoding="utf-8"))
+    assert len(saved["days"]) == 1
+    assert saved["days"][0]["date"] == "2026-12-11"
+    assert saved["days"][0]["items"][0]["net_1d"] == pytest.approx(-6.08)
+
+
 def test_check_postclose_ready_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     report_path = tmp_path / "latest_report.json"
 

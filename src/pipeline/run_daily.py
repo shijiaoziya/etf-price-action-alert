@@ -860,6 +860,7 @@ def _attach_sector_fund_flow_and_signals(
     fund_flow_payload: dict[str, Any],
     history_path: Path = DEFAULT_THS_FLOW_HISTORY_PATH,
     persist_history: bool = True,
+    reference_trading_date: str | None = None,
 ) -> tuple[str | None, int]:
     """Rank THS fund flow, persist 30-day snapshot, compute signals, and attach to sector items."""
     by_code_raw = fund_flow_payload.get("by_code") or {}
@@ -934,7 +935,13 @@ def _attach_sector_fund_flow_and_signals(
         d for d in history_obj.get("days", []) if isinstance(d, dict) and d.get("date")
     ]
 
-    if snapshot_date and inflow_sorted:
+    if reference_trading_date and snapshot_date and snapshot_date < reference_trading_date:
+        logger.warning(
+            "Skipping THS fund flow history update: snapshot_date=%s < reference_trading_date=%s (cross-day guard)",
+            snapshot_date,
+            reference_trading_date,
+        )
+    elif snapshot_date and inflow_sorted:
         day_entry = {
             "date": snapshot_date,
             "items": [
@@ -1384,12 +1391,19 @@ def run_pipeline(
     fund_flow_updated_at: str | None = None
     fund_flow_history_days = 0
     if "sector" in ranked_by_board:
+        etf_dates = [
+            str(r["latest_date"])
+            for r in ranked_by_board.get("etf", [])
+            if r.get("latest_date")
+        ]
+        reference_trading_date = max(etf_dates) if etf_dates else None
         flow_payload = _load_or_fetch_ths_fund_flow(cache_dir=cache_dir, skip_fetch=skip_fetch)
         fund_flow_updated_at, fund_flow_history_days = _attach_sector_fund_flow_and_signals(
             ranked_by_board["sector"],
             flow_payload,
             history_path=DEFAULT_THS_FLOW_HISTORY_PATH,
             persist_history=not intraday and not skip_fetch and not symbols,
+            reference_trading_date=reference_trading_date,
         )
 
     for b in selected_boards:

@@ -597,6 +597,81 @@
     };
   })();
 
+  const FAVORITE_TOOLTIP = '收藏列表仅保存在您当前设备的浏览器本地缓存（localStorage），不上传服务器，他人完全不可见；缓存有效期 30 天（每次访问自动续期，连续 30 天未访问或清理浏览器缓存后自动清空）。';
+
+  const StarredStore = (() => {
+    const STARRED_KEY = 'pa_alert_starred_v1';
+    const TTL_MS = 30 * 24 * 3600 * 1000;
+
+    function emptyStore() {
+      return { updatedAt: Date.now(), boards: { etf: [], sector: [], index: [] } };
+    }
+
+    function normalizeBoards(boards) {
+      const src = boards && typeof boards === 'object' ? boards : {};
+      const out = {};
+      for (const b of ['etf', 'sector', 'index']) {
+        const arr = Array.isArray(src[b]) ? src[b] : [];
+        const seen = new Set();
+        const clean = [];
+        for (const raw of arr) {
+          const id = String(raw || '').trim();
+          if (id && !seen.has(id)) {
+            seen.add(id);
+            clean.push(id);
+          }
+        }
+        out[b] = clean;
+      }
+      return out;
+    }
+
+    function load() {
+      let raw = null;
+      try {
+        raw = window.localStorage.getItem(STARRED_KEY);
+      } catch (_) {
+        return emptyStore();
+      }
+      if (!raw) return emptyStore();
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') {
+          try { window.localStorage.removeItem(STARRED_KEY); } catch (_) {}
+          return emptyStore();
+        }
+        if (!Number.isFinite(parsed.updatedAt) || Date.now() - parsed.updatedAt > TTL_MS) {
+          try { window.localStorage.removeItem(STARRED_KEY); } catch (_) {}
+          return emptyStore();
+        }
+        const normalized = {
+          updatedAt: Date.now(),
+          boards: normalizeBoards(parsed.boards),
+        };
+        try {
+          window.localStorage.setItem(STARRED_KEY, JSON.stringify(normalized));
+        } catch (_) {}
+        return normalized;
+      } catch (_) {
+        try { window.localStorage.removeItem(STARRED_KEY); } catch (_) {}
+        return emptyStore();
+      }
+    }
+
+    function save(store) {
+      if (!store || typeof store !== 'object') return;
+      const payload = {
+        updatedAt: Date.now(),
+        boards: normalizeBoards(store.boards),
+      };
+      try {
+        window.localStorage.setItem(STARRED_KEY, JSON.stringify(payload));
+      } catch (_) {}
+    }
+
+    return { load, save };
+  })();
+
   const state = {
     report: null,
     board: 'etf',
@@ -636,7 +711,7 @@
     sectorDedup: false,
     sectorSignals: new Set(),
     onlyTodayRec: false,
-    watchlist: null,
+    starred: StarredStore.load(),
     fundFlowPeriod: '1d',
     catalogOpen: false,
     catalogHoverItem: null,
@@ -677,6 +752,7 @@
   const els = {
     workspace: document.getElementById('workspace'),
     sidebarToggleBtn: document.getElementById('sidebarToggleBtn'),
+    hdrStarBtn: document.getElementById('hdrStarBtn'),
     hdrName: document.getElementById('hdrName'),
     hdrCode: document.getElementById('hdrCode'),
     hdrPrice: document.getElementById('hdrPrice'),
@@ -771,6 +847,12 @@
   }
 
   function syncAllUIFromState() {
+    if (els.hdrStarBtn) {
+      els.hdrStarBtn.addEventListener('click', () => {
+        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
+      });
+    }
+
     if (els.boardTabs) {
       for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
         tab.classList.toggle('active', tab.dataset.board === state.board);
@@ -1817,73 +1899,58 @@
     }
   }
 
-  function getWatchlistState() {
-    const wl = state.watchlist;
-    const { date: beijingDate, hhmm: beijingHHMM } = getBeijingNowParts();
-    const hasActive = Boolean(wl && Array.isArray(wl.active) && wl.active.length > 0);
-    const reportDate = state.report && state.report.trading_date ? String(state.report.trading_date) : '';
-    const hasUpdateMode = Boolean(state.report && state.report.update_mode);
-    const isIntradayReport = Boolean(state.report && state.report.update_mode === 'intraday');
-    const isPostCloseReport = Boolean(state.report && state.report.update_mode === 'post_close');
-    const validUntilDate = wl ? (wl.valid_for_date || wl.expires_after_close_of || wl.updated_date || '') : '';
-    const staleByReport = Boolean(
-      reportDate &&
-      wl &&
-      (isPostCloseReport || (hasUpdateMode && !isIntradayReport)
-        ? (wl.updated_date && reportDate > wl.updated_date && !(wl.valid_for_date && wl.valid_for_date >= reportDate))
-        : (validUntilDate && reportDate > validUntilDate))
-    );
-    const expireDate = wl ? (wl.expires_after_close_of || wl.valid_for_date || '') : '';
-    const expiredByClose = Boolean(
-      expireDate &&
-      (beijingDate > expireDate ||
-        (beijingDate === expireDate && beijingHHMM >= '15:00'))
-    );
-    const isExpired = !hasActive || staleByReport || expiredByClose;
-    const activeMap = new Map();
-    if (!isExpired) {
-      for (const entry of wl.active) {
-        if (!entry || typeof entry !== 'object') continue;
-        for (const raw of [entry.id, entry.symbol, entry.code]) {
-          const key = String(raw || '').trim();
-          if (!key) continue;
-          activeMap.set(key, entry);
-          const bare = key.replace(/^etf_/i, '');
-          if (bare && bare !== key) activeMap.set(bare, entry);
-        }
-      }
-    }
-    let gapMessage = '';
-    if (isExpired) {
-      if (!hasActive && !staleByReport && !expiredByClose) {
-        gapMessage = '当前暂无有效盯盘标的；等待 AI 助理盘后看盘复盘后自动更新。';
-      } else if (wl && wl.updated_date) {
-        gapMessage = `当日收盘已结束，上一期盯盘（基于 ${wl.updated_date} 收盘）已自动清空；等待 AI 助理盘后看盘复盘后更新下一交易日盯盘清单。`;
-      } else {
-        gapMessage = '当前暂无有效盯盘标的；等待 AI 助理盘后看盘复盘后自动更新。';
-      }
-    }
-    return {
-      isExpired,
-      activeMap,
-      gapMessage,
-      updatedDate: wl && wl.updated_date ? wl.updated_date : null,
-    };
+  function isStarred(board, itemId) {
+    if (!board || !itemId || !state.starred || !state.starred.boards) return false;
+    const list = state.starred.boards[board];
+    return Array.isArray(list) && list.includes(itemId);
   }
 
-  function getBoardRecCount(wlState) {
-    if (!wlState || wlState.isExpired || wlState.activeMap.size === 0) return 0;
-    let count = 0;
-    for (const it of state.items) {
-      const matched = [getItemId(it), it && it.symbol, it && it.code].some((raw) => {
-        const key = String(raw || '').trim();
-        if (!key) return false;
-        const bare = key.replace(/^etf_/i, '');
-        return wlState.activeMap.has(key) || (bare && wlState.activeMap.has(bare));
-      });
-      if (matched) count++;
+  function getBoardStarCount(board) {
+    if (!board || !state.starred || !state.starred.boards) return 0;
+    const list = state.starred.boards[board];
+    return Array.isArray(list) ? list.length : 0;
+  }
+
+  function syncHeaderStarBtn() {
+    if (!els.hdrStarBtn) return;
+    const sym = state.selectedSymbol;
+    const starred = Boolean(sym && isStarred(state.board, sym));
+    els.hdrStarBtn.textContent = starred ? '★' : '☆';
+    els.hdrStarBtn.classList.toggle('starred', starred);
+    els.hdrStarBtn.disabled = !sym;
+    els.hdrStarBtn.setAttribute('aria-pressed', starred ? 'true' : 'false');
+    els.hdrStarBtn.title = `点击${starred ? '取消' : '加入'}收藏 · ${FAVORITE_TOOLTIP}`;
+  }
+
+  function toggleStar(board, itemId) {
+    if (!board || !itemId) return;
+    if (!state.starred || !state.starred.boards) {
+      state.starred = StarredStore.load();
     }
-    return count;
+    const list = Array.isArray(state.starred.boards[board]) ? state.starred.boards[board] : [];
+    const idx = list.indexOf(itemId);
+    if (idx >= 0) {
+      list.splice(idx, 1);
+    } else {
+      list.unshift(itemId);
+    }
+    state.starred.boards[board] = list;
+    StarredStore.save(state.starred);
+    syncHeaderStarBtn();
+    renderCategoryFilters();
+    if (state.report) applyFilters();
+  }
+
+  function clearBoardStars(board) {
+    if (!board) return;
+    if (!state.starred || !state.starred.boards) {
+      state.starred = StarredStore.load();
+    }
+    state.starred.boards[board] = [];
+    StarredStore.save(state.starred);
+    syncHeaderStarBtn();
+    renderCategoryFilters();
+    if (state.report) applyFilters();
   }
 
   function syncCategoryFilterPills() {
@@ -1913,10 +1980,9 @@
       return `<button class="pill${active ? ' active' : ''}" data-cat="${c.cat}">${c.label}</button>`;
     });
 
-    const wlState = getWatchlistState();
-    const recCount = getBoardRecCount(wlState);
+    const favCount = getBoardStarCount(state.board);
     parts.push(
-      `<button class="pill rec-pill${state.onlyTodayRec ? ' active' : ''}" id="todayRecBtn" data-filter-role="today_rec" type="button" title="${escapeHtml(wlState.gapMessage || '筛选今日 AI 复盘盯盘标的')}">今日盯盘 (${recCount})</button>`
+      `<button class="pill rec-pill${state.onlyTodayRec ? ' active' : ''}" id="todayRecBtn" data-filter-role="today_rec" type="button" title="${escapeHtml(FAVORITE_TOOLTIP)}">收藏 (${favCount})</button>`
     );
 
     if (state.board === 'sector') {
@@ -2229,6 +2295,12 @@
   async function switchBoard(board) {
     if (!board || board === state.board) return;
     state.board = board;
+    if (els.hdrStarBtn) {
+      els.hdrStarBtn.addEventListener('click', () => {
+        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
+      });
+    }
+
     if (els.boardTabs) {
       for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
         tab.classList.toggle('active', tab.dataset.board === board);
@@ -2252,6 +2324,7 @@
       await selectSymbol(getItemId(state.filteredItems[0]));
     } else {
       state.selectedSymbol = null;
+      syncHeaderStarBtn();
       state.currentBars = [];
       if (state.candleSeries) state.candleSeries.setData([]);
       if (state.indicatorManager) state.indicatorManager.setBars([]);
@@ -2415,7 +2488,13 @@
         if (candidateItems.some((it) => getItemId(it) === state.urlOverrideSymbol)) {
           state.board = candidateBoard;
           state.items = candidateItems;
-          if (els.boardTabs) {
+          if (els.hdrStarBtn) {
+      els.hdrStarBtn.addEventListener('click', () => {
+        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
+      });
+    }
+
+    if (els.boardTabs) {
             for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
               tab.classList.toggle('active', tab.dataset.board === state.board);
             }
@@ -2444,25 +2523,8 @@
     idleFn(() => loadExtraEtfsIndex());
   }
 
-  async function loadWatchlist() {
-    try {
-      const resp = await fetch(`./data/watchlist.json?t=${Date.now()}`, { cache: 'no-store' });
-      if (!resp.ok) {
-        state.watchlist = null;
-        return;
-      }
-      const wl = await resp.json();
-      state.watchlist = wl && typeof wl === 'object' ? wl : null;
-    } catch (_) {
-      state.watchlist = null;
-    }
-    renderCategoryFilters();
-    if (state.report) applyFilters();
-  }
-
   async function loadReport(bustCache) {
     let renderedFromCache = false;
-    const watchlistPromise = loadWatchlist();
     try {
       if (!bustCache) {
         const cachedReport = await DiskCache.getMeta('latest_report');
@@ -2477,7 +2539,6 @@
       const resp = await fetch(`./data/latest_report.json?t=${Date.now()}`, { cache: 'no-store' });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
       const data = await resp.json();
-      await watchlistPromise;
       const netVersion = getReportVersion(data);
 
       if (renderedFromCache && netVersion && netVersion === state.cacheVersion) {
@@ -2532,12 +2593,11 @@
       if (distBtn) distBtn.textContent = `流出背离 (${distCount})`;
     }
 
-    const wlState = getWatchlistState();
-    const recCount = getBoardRecCount(wlState);
+    const favCount = getBoardStarCount(state.board);
     const todayRecBtn = document.getElementById('todayRecBtn');
     if (todayRecBtn) {
-      todayRecBtn.textContent = `今日盯盘 (${recCount})`;
-      todayRecBtn.title = wlState.gapMessage || '筛选今日 AI 复盘盯盘标的';
+      todayRecBtn.textContent = `收藏 (${favCount})`;
+      todayRecBtn.title = FAVORITE_TOOLTIP;
     }
 
     let filtered = state.board === 'sector' && state.sectorSignals.size > 0
@@ -2545,16 +2605,21 @@
       : baseFiltered;
 
     if (state.onlyTodayRec) {
-      filtered = wlState.isExpired
-        ? []
-        : filtered.filter((it) => wlState.activeMap.has(getItemId(it)));
+      filtered = filtered.filter((it) => isStarred(state.board, getItemId(it)));
     }
 
-    if (state.board === 'etf' && q && state.extraEtfs.length > 0) {
+    if (state.board === 'etf' && state.onlyTodayRec && !state.extraEtfsLoaded && !state.extraEtfsLoading) {
+      loadExtraEtfsIndex().then(() => {
+        if (state.board === 'etf' && state.onlyTodayRec) applyFilters();
+      });
+    }
+
+    if (state.board === 'etf' && (q || state.onlyTodayRec) && state.extraEtfs.length > 0) {
       const seenIds = new Set(filtered.map((it) => getItemId(it)));
       for (const extra of state.extraEtfs) {
         const eid = getItemId(extra);
         if (!eid || seenIds.has(eid)) continue;
+        if (state.onlyTodayRec && !isStarred('etf', eid)) continue;
         if (matchBase(extra)) {
           filtered.push(extra);
           seenIds.add(eid);
@@ -2586,10 +2651,9 @@
   }
 
   function renderEtfList() {
-    const wlState = getWatchlistState();
     if (state.filteredItems.length === 0) {
-      if (state.onlyTodayRec && (wlState.isExpired || getBoardRecCount(wlState) === 0)) {
-        els.etfList.innerHTML = `<div class="rec-gap-hint">${escapeHtml(wlState.gapMessage || '当前暂无有效盯盘标的；等待 AI 助理盘后看盘复盘后自动更新。')}</div>`;
+      if (state.onlyTodayRec) {
+        els.etfList.innerHTML = `<div class="rec-gap-hint">${escapeHtml('当前板块暂无收藏标的；点击标的旁 ☆ 即可加入收藏（仅存本机浏览器，他人不可见，缓存 30 天，访问自动续期）。')}</div>`;
       } else {
         els.etfList.innerHTML = '<div class="empty-hint">无匹配标的</div>';
       }
@@ -2599,9 +2663,24 @@
     const showFactorBadge = state.sortBy === 'momentum' || state.sortBy === 'reversal' || state.sortBy === 'score';
     const badgePrefix = state.sortBy === 'momentum' ? '动' : state.sortBy === 'reversal' ? '反' : '';
     const frag = document.createDocumentFragment();
+    if (state.onlyTodayRec) {
+      const cacheBar = document.createElement('div');
+      cacheBar.className = 'fav-cache-bar';
+      cacheBar.title = FAVORITE_TOOLTIP;
+      cacheBar.innerHTML = '<span>仅存本机 · 缓存30天（他人不可见）</span><button type="button" class="fav-clear-btn" id="clearFavBoardBtn">清空</button>';
+      const clearBtn = cacheBar.querySelector('#clearFavBoardBtn');
+      if (clearBtn) {
+        clearBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          clearBoardStars(state.board);
+        });
+      }
+      frag.appendChild(cacheBar);
+    }
     for (const item of state.filteredItems) {
       const itemId = getItemId(item);
       const displayCode = item.code || item.symbol || itemId;
+      const starred = isStarred(state.board, itemId);
       const div = document.createElement('div');
       div.className = `etf-item${itemId === state.selectedSymbol ? ' active' : ''}`;
       div.dataset.symbol = itemId;
@@ -2661,31 +2740,26 @@
         signalBadgeHtml = `<span class="signal-badge ${isAcc ? 'acc' : 'dist'}"${titleAttr}>${escapeHtml(label)}</span>`;
       }
       const extraBadgeHtml = item.in_pool === false ? '<span class="extra-badge">库外</span>' : '';
-      let recBadgeHtml = '';
-      if (!wlState.isExpired && wlState.activeMap.has(itemId)) {
-        const rec = wlState.activeMap.get(itemId);
-        const sideLabel = rec.side === 'right' ? '盯·右侧' : (rec.side === 'left' ? '盯·左侧' : '盯');
-        const recTitleParts = [];
-        if (rec.setup_type) recTitleParts.push(rec.setup_type);
-        if (rec.entry_zone) recTitleParts.push(`入场: ${rec.entry_zone}`);
-        if (rec.stop_loss) recTitleParts.push(`止损: ${rec.stop_loss}`);
-        if (rec.target_1 || rec.target_2) recTitleParts.push(`目标: ${[rec.target_1, rec.target_2].filter(Boolean).join(' / ')}`);
-        if (rec.est_rr !== undefined && rec.est_rr !== null) recTitleParts.push(`R:R ${rec.est_rr}`);
-        if (rec.thesis) recTitleParts.push(rec.thesis);
-        const recTitleAttr = recTitleParts.length > 0 ? ` title="${escapeHtml(recTitleParts.join(' | '))}"` : '';
-        recBadgeHtml = `<span class="rec-badge"${recTitleAttr}>${escapeHtml(sideLabel)}</span>`;
-      }
 
       div.innerHTML = `
         <div class="etf-row-top">
+          <button type="button" class="star-btn${starred ? ' starred' : ''}" title="${escapeHtml(FAVORITE_TOOLTIP)}" aria-label="${starred ? '取消收藏' : '加入收藏'}">${starred ? '★' : '☆'}</button>
           <span class="etf-name" title="${item.name}">${item.name}</span>
           <span class="etf-price ${chgCls}">${priceStr}</span>
         </div>
         <div class="etf-row-bot">
-          <span class="etf-code-wrap"><span class="etf-code">${displayCode}</span>${extraBadgeHtml}${recBadgeHtml}${signalBadgeHtml}${factorBadgeHtml}</span>
+          <span class="etf-code-wrap"><span class="etf-code">${displayCode}</span>${extraBadgeHtml}${signalBadgeHtml}${factorBadgeHtml}</span>
           ${hasChg ? `<span class="etf-chg ${chgCls}">${chgStr}</span>` : '<span class="etf-chg"></span>'}
         </div>
       `;
+
+      const starBtn = div.querySelector('.star-btn');
+      if (starBtn) {
+        starBtn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          toggleStar(state.board, itemId);
+        });
+      }
 
       div.addEventListener('click', () => {
         selectSymbol(itemId);
@@ -2883,6 +2957,7 @@
   function renderTopbarSymbol(detail) {
     els.hdrName.textContent = detail.name || '--';
     els.hdrCode.textContent = detail.code || detail.symbol || detail.id || '------';
+    syncHeaderStarBtn();
 
     const chg = detail.change_pct;
     const hasChg = chg !== undefined && chg !== null && Number.isFinite(Number(chg));
@@ -3461,7 +3536,13 @@
         const best = state.currentBestEtf;
         if (!best || !best.id) return;
         state.board = 'etf';
-        if (els.boardTabs) {
+        if (els.hdrStarBtn) {
+      els.hdrStarBtn.addEventListener('click', () => {
+        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
+      });
+    }
+
+    if (els.boardTabs) {
           for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
             tab.classList.toggle('active', tab.dataset.board === 'etf');
           }
@@ -3810,6 +3891,12 @@
         state.drawingManager.clearAll();
       }
     });
+
+    if (els.hdrStarBtn) {
+      els.hdrStarBtn.addEventListener('click', () => {
+        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
+      });
+    }
 
     if (els.boardTabs) {
       els.boardTabs.addEventListener('click', (e) => {

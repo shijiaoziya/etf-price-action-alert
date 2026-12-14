@@ -2605,124 +2605,87 @@ def run_audit() -> dict[str, Any]:
             ):
                 fail("AgentCleanMode", metrics["agent_clean_mode"])
 
-            # ---------- 13. Today Recommended Filter (active vs post-close gap) ----------
-            # 13a. Active watchlist period (intercept watchlist.json with future expiry)
-            ctx_rec_active = browser.new_context(viewport={"width": 1600, "height": 1000})
-            rec_page = ctx_rec_active.new_page()
-            rec_page.add_init_script(AUDIT_INIT_SCRIPT)
-            attach_error_listeners(rec_page)
-            active_payload = json.dumps(
-                {
-                    "updated_date": "2099-12-30",
-                    "valid_for_date": "2099-12-31",
-                    "expires_after_close_of": "2099-12-31",
-                    "active": [
-                        {
-                            "id": "588000",
-                            "code": "588000",
-                            "name": "科创50ETF华夏",
-                            "board": "etf",
-                            "side": "left",
-                            "entry_zone": "0.95-0.96",
-                            "stop_loss": "0.93",
-                            "target_1": "1.05",
-                            "est_rr": 2.5,
-                            "thesis": "test left",
-                        },
-                        {
-                            "id": "518880",
-                            "code": "518880",
-                            "name": "黄金ETF华安",
-                            "board": "etf",
-                            "side": "right",
-                            "entry_zone": "5.80",
-                            "stop_loss": "5.65",
-                            "target_1": "6.20",
-                            "est_rr": 2.67,
-                            "thesis": "test right",
-                        },
-                    ],
-                },
-                ensure_ascii=False,
-            )
-            rec_page.route(
-                "**/data/watchlist.json*",
-                lambda route: route.fulfill(
-                    status=200,
-                    content_type="application/json; charset=utf-8",
-                    body=active_payload,
-                ),
-            )
-            rec_page.goto(BASE_URL, wait_until="load", timeout=30000)
-            rec_page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
-            rec_page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
-            rec_page.wait_for_function(
-                "document.getElementById('todayRecBtn')?.textContent?.includes('(2)')",
-                timeout=8000,
-            )
-            two_raf(rec_page)
-            rec_page.locator("#todayRecBtn").click()
-            two_raf(rec_page)
-            rec_page.wait_for_timeout(200)
-            rec_active_res = rec_page.evaluate(
+            # ---------- 13. Personal Star Favorites (30-day localStorage) ----------
+            ctx_fav = browser.new_context(viewport={"width": 1600, "height": 1000})
+            fav_page = ctx_fav.new_page()
+            fav_page.add_init_script(AUDIT_INIT_SCRIPT)
+            attach_error_listeners(fav_page)
+            fav_page.goto(BASE_URL, wait_until="load", timeout=30000)
+            fav_page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            fav_page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(fav_page)
+
+            # 13a. Initial state: 收藏 (0) + tooltip mentions 30 / localStorage / 他人
+            fav_init = fav_page.evaluate(
                 """() => {
                     const cf = document.getElementById('categoryFilters');
                     const btn = document.getElementById('todayRecBtn');
-                    const rows = Array.from(document.querySelectorAll('#etfList .etf-item'));
-                    const syms = rows.map(r => r.dataset.symbol);
-                    const badges = rows.map(r => {
-                        const b = r.querySelector('.rec-badge');
-                        return b ? { text: b.textContent.trim(), visible: getComputedStyle(b).display !== 'none' && b.getBoundingClientRect().width > 0 } : null;
-                    });
+                    const hdrStar = document.getElementById('hdrStarBtn');
                     return {
                         inCategoryFilters: Boolean(cf && btn && cf.contains(btn)),
                         btnText: btn ? btn.textContent.trim() : '',
-                        btnActive: Boolean(btn && btn.classList.contains('active')),
-                        syms,
-                        badges,
+                        btnTitle: btn ? (btn.title || '') : '',
+                        hasHdrStar: Boolean(hdrStar),
                     };
                 }"""
             )
-            ctx_rec_active.close()
 
-            # 13b. Post-close gap period (expired watchlist)
-            ctx_rec_gap = browser.new_context(viewport={"width": 1600, "height": 1000})
-            gap_page = ctx_rec_gap.new_page()
-            gap_page.add_init_script(AUDIT_INIT_SCRIPT)
-            attach_error_listeners(gap_page)
-            expired_payload = json.dumps(
-                {
-                    "updated_date": "2026-12-01",
-                    "valid_for_date": "2026-12-02",
-                    "expires_after_close_of": "2026-12-02",
-                    "active": [
-                        {
-                            "id": "588000",
-                            "code": "588000",
-                            "name": "科创50ETF华夏",
-                            "board": "etf",
-                            "side": "left",
-                        }
-                    ],
-                },
-                ensure_ascii=False,
+            # 13b. Click first row's star button -> should become 收藏 (1) without switching chart
+            first_sym = fav_page.locator("#etfList .etf-item").first.get_attribute("data-symbol")
+            fav_page.locator("#etfList .etf-item .star-btn").first.click()
+            two_raf(fav_page)
+            fav_after_star = fav_page.evaluate(
+                """() => {
+                    const btn = document.getElementById('todayRecBtn');
+                    const firstStar = document.querySelector('#etfList .etf-item .star-btn');
+                    const raw = window.localStorage.getItem('pa_alert_starred_v1');
+                    return {
+                        btnText: btn ? btn.textContent.trim() : '',
+                        firstStarText: firstStar ? firstStar.textContent.trim() : '',
+                        firstStarred: Boolean(firstStar && firstStar.classList.contains('starred')),
+                        stored: raw ? JSON.parse(raw) : null,
+                    };
+                }"""
             )
-            gap_page.route(
-                "**/data/watchlist.json*",
-                lambda route: route.fulfill(
-                    status=200,
-                    content_type="application/json; charset=utf-8",
-                    body=expired_payload,
-                ),
+
+            # 13c. Click 收藏 (1) filter -> shows .fav-cache-bar and only starred item
+            fav_page.locator("#todayRecBtn").click()
+            two_raf(fav_page)
+            fav_filtered = fav_page.evaluate(
+                """() => {
+                    const btn = document.getElementById('todayRecBtn');
+                    const bar = document.querySelector('#etfList .fav-cache-bar');
+                    const rows = Array.from(document.querySelectorAll('#etfList .etf-item'));
+                    return {
+                        btnActive: Boolean(btn && btn.classList.contains('active')),
+                        barVisible: Boolean(bar && getComputedStyle(bar).display !== 'none' && bar.getBoundingClientRect().height > 0),
+                        barText: bar ? bar.textContent.trim() : '',
+                        syms: rows.map(r => r.dataset.symbol),
+                    };
+                }"""
             )
-            gap_page.goto(BASE_URL, wait_until="load", timeout=30000)
-            gap_page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
-            gap_page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
-            two_raf(gap_page)
-            gap_page.locator("#todayRecBtn").click()
-            two_raf(gap_page)
-            gap_page.wait_for_timeout(200)
-            rec_gap_res = gap_page.evaluate(
+
+            # 13d. Reload page -> localStorage persists 收藏 (1)
+            fav_page.reload(wait_until="load", timeout=30000)
+            fav_page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            fav_page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(fav_page)
+            fav_after_reload = fav_page.evaluate(
+                """() => {
+                    const btn = document.getElementById('todayRecBtn');
+                    const bar = document.querySelector('#etfList .fav-cache-bar');
+                    return {
+                        btnText: btn ? btn.textContent.trim() : '',
+                        btnActive: Boolean(btn && btn.classList.contains('active')),
+                        barVisible: Boolean(bar && getComputedStyle(bar).display !== 'none'),
+                    };
+                }"""
+            )
+
+            # 13e. Click 清空 -> restores 收藏 (0) and shows empty hint
+            fav_page.locator("#clearFavBoardBtn").click()
+            two_raf(fav_page)
+            fav_after_clear = fav_page.evaluate(
                 """() => {
                     const btn = document.getElementById('todayRecBtn');
                     const rows = document.querySelectorAll('#etfList .etf-item');
@@ -2731,29 +2694,37 @@ def run_audit() -> dict[str, Any]:
                         btnText: btn ? btn.textContent.trim() : '',
                         rowCount: rows.length,
                         hintVisible: Boolean(hint && getComputedStyle(hint).display !== 'none' && hint.getBoundingClientRect().height > 0),
-                        hintText: hint ? hint.textContent.trim() : '',
                     };
                 }"""
             )
-            ctx_rec_gap.close()
+            ctx_fav.close()
 
-            metrics["today_rec_filter"] = {
-                "active": rec_active_res,
-                "gap": rec_gap_res,
+            metrics["star_favorites"] = {
+                "init": fav_init,
+                "after_star": fav_after_star,
+                "filtered": fav_filtered,
+                "after_reload": fav_after_reload,
+                "after_clear": fav_after_clear,
             }
             if (
-                not rec_active_res["inCategoryFilters"]
-                or rec_active_res["btnText"] != "今日盯盘 (2)"
-                or not rec_active_res["btnActive"]
-                or set(rec_active_res["syms"]) != {"588000", "518880"}
-                or len(rec_active_res["badges"]) != 2
-                or any(not b or not b["visible"] for b in rec_active_res["badges"])
-                or rec_gap_res["btnText"] != "今日盯盘 (0)"
-                or rec_gap_res["rowCount"] != 0
-                or not rec_gap_res["hintVisible"]
-                or "2026-12-01" not in rec_gap_res["hintText"]
+                not fav_init["inCategoryFilters"]
+                or fav_init["btnText"] != "收藏 (0)"
+                or "30" not in fav_init["btnTitle"]
+                or "localStorage" not in fav_init["btnTitle"]
+                or "他人" not in fav_init["btnTitle"]
+                or not fav_init["hasHdrStar"]
+                or fav_after_star["btnText"] != "收藏 (1)"
+                or fav_after_star["firstStarText"] != "★"
+                or not fav_after_star["firstStarred"]
+                or not fav_filtered["btnActive"]
+                or not fav_filtered["barVisible"]
+                or fav_filtered["syms"] != [first_sym]
+                or fav_after_reload["btnText"] != "收藏 (1)"
+                or fav_after_clear["btnText"] != "收藏 (0)"
+                or fav_after_clear["rowCount"] != 0
+                or not fav_after_clear["hintVisible"]
             ):
-                fail("TodayRecFilter", metrics["today_rec_filter"])
+                fail("StarFavorites", metrics["star_favorites"])
 
             browser.close()
     finally:

@@ -640,20 +640,98 @@ html, body {
   color: #fef08a;
 }
 
-.rec-badge {
+.hdr-star-btn {
   display: inline-flex;
   align-items: center;
-  height: 15px;
-  padding: 0 4px;
-  margin-left: 4px;
-  border-radius: 3px;
-  font-size: 10px;
-  font-weight: 600;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 14px;
   line-height: 1;
-  background: rgba(234, 179, 8, 0.18);
-  border: 1px solid rgba(234, 179, 8, 0.45);
-  color: #fde047;
-  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s ease, background 0.14s ease, border-color 0.14s ease, transform 0.12s ease;
+}
+
+.hdr-star-btn:hover:not(:disabled) {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.35);
+}
+
+.hdr-star-btn.starred {
+  color: #f59e0b;
+}
+
+.hdr-star-btn:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.star-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin-right: 3px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s ease, background 0.14s ease, transform 0.12s ease;
+}
+
+.star-btn:hover {
+  color: #fbbf24;
+  background: rgba(245, 158, 11, 0.14);
+}
+
+.star-btn.starred {
+  color: #f59e0b;
+}
+
+.fav-cache-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: 4px 4px 6px;
+  padding: 5px 9px;
+  border-radius: 6px;
+  border: 1px dashed rgba(245, 158, 11, 0.35);
+  background: rgba(245, 158, 11, 0.08);
+  color: #fcd34d;
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.fav-clear-btn {
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  border-radius: 4px;
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+  font-size: 10.5px;
+  line-height: 1.2;
+  padding: 2px 7px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.14s ease, border-color 0.14s ease;
+}
+
+.fav-clear-btn:hover {
+  background: rgba(245, 158, 11, 0.28);
+  border-color: rgba(245, 158, 11, 0.7);
 }
 
 .rec-gap-hint {
