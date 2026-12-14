@@ -10,13 +10,17 @@
   },
   "active": [
     {
-      "id": "etf_159611",
+      "id": "159611",
       "code": "159611",
       "name": "电力ETF广发",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "channel_lower_limit",
       "side": "left",
-      "entry_zone": [1.014, 1.020],
+      "entry_zone": [
+        1.014,
+        1.02
+      ],
       "stop_loss": 1.006,
       "target_1": 1.038,
       "target_2": 1.057,
@@ -29,14 +33,18 @@
       "invalidation": "1H或日线收盘有效跌破1.006（通道下沿及前低1.011失守）。"
     },
     {
-      "id": "etf_513530",
+      "id": "513530",
       "code": "513530",
       "name": "港股通红利ETF华泰柏瑞",
-      "board": "cross_border",
+      "board": "etf",
+      "sub_board": "cross_border",
       "setup_type": "multi_touch_support",
       "side": "left",
-      "entry_zone": [1.655, 1.662],
-      "stop_loss": 1.640,
+      "entry_zone": [
+        1.655,
+        1.662
+      ],
+      "stop_loss": 1.64,
       "target_1": 1.691,
       "target_2": 1.746,
       "est_rr": 2.4,
@@ -48,13 +56,17 @@
       "invalidation": "有效跌破1.640（1H上升趋势线与POC密集区下方）。"
     },
     {
-      "id": "etf_512800",
+      "id": "512800",
       "code": "512800",
       "name": "银行ETF华宝",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "channel_lower_limit",
       "side": "left",
-      "entry_zone": [1.780, 1.796],
+      "entry_zone": [
+        1.78,
+        1.796
+      ],
       "stop_loss": 1.762,
       "target_1": 1.832,
       "target_2": 1.864,
@@ -67,18 +79,22 @@
       "invalidation": "日线或1H收盘跌破1.762（近期双底支撑1.776失守）。"
     },
     {
-      "id": "etf_563010",
+      "id": "563010",
       "code": "563010",
       "name": "电信ETF易方达",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "multi_touch_support",
       "side": "left",
-      "entry_zone": [1.842, 1.858],
-      "stop_loss": 1.820,
+      "entry_zone": [
+        1.842,
+        1.858
+      ],
+      "stop_loss": 1.82,
       "target_1": 1.923,
       "target_2": 1.988,
       "est_rr": 2.7,
-      "est_win_rate": 0.60,
+      "est_win_rate": 0.6,
       "status": "watching",
       "added_date": "2026-12-11",
       "last_reviewed_date": "2026-12-11",
@@ -86,18 +102,22 @@
       "invalidation": "收盘跌破1.820（11月以来水平支撑1.825失守）。"
     },
     {
-      "id": "etf_513400",
+      "id": "513400",
       "code": "513400",
       "name": "道琼斯ETF鹏华",
-      "board": "cross_border",
+      "board": "etf",
+      "sub_board": "cross_border",
       "setup_type": "multi_touch_support",
       "side": "left",
-      "entry_zone": [1.208, 1.218],
+      "entry_zone": [
+        1.208,
+        1.218
+      ],
       "stop_loss": 1.192,
       "target_1": 1.263,
       "target_2": 1.278,
       "est_rr": 2.4,
-      "est_win_rate": 0.60,
+      "est_win_rate": 0.6,
       "status": "watching",
       "added_date": "2026-12-11",
       "last_reviewed_date": "2026-12-11",
@@ -105,14 +125,18 @@
       "invalidation": "有效跌破1.192（前低1.200与缺口下沿失守）。"
     },
     {
-      "id": "etf_159941",
+      "id": "159941",
       "code": "159941",
       "name": "纳指ETF广发",
-      "board": "cross_border",
+      "board": "etf",
+      "sub_board": "cross_border",
       "setup_type": "spring_fakeout",
       "side": "left",
-      "entry_zone": [5.990, 6.045],
-      "stop_loss": 5.860,
+      "entry_zone": [
+        5.99,
+        6.045
+      ],
+      "stop_loss": 5.86,
       "target_1": 6.458,
       "target_2": 6.715,
       "est_rr": 2.8,
@@ -124,13 +148,17 @@
       "invalidation": "纳指100跌破周内前低或ETF有效跌破5.860。"
     },
     {
-      "id": "etf_159992",
+      "id": "159992",
       "code": "159992",
       "name": "创新药ETF银华",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "double_bottom_left_probe",
       "side": "left",
-      "entry_zone": [0.782, 0.790],
+      "entry_zone": [
+        0.782,
+        0.79
+      ],
       "stop_loss": 0.768,
       "target_1": 0.822,
       "target_2": 0.857,
@@ -143,13 +171,17 @@
       "invalidation": "收盘跌破0.768（1H近期整理平台下沿失守）。"
     },
     {
-      "id": "etf_159980",
+      "id": "159980",
       "code": "159980",
       "name": "有色ETF大成",
-      "board": "commodity",
+      "board": "etf",
+      "sub_board": "commodity",
       "setup_type": "double_bottom_left_probe",
       "side": "left",
-      "entry_zone": [1.812, 1.830],
+      "entry_zone": [
+        1.812,
+        1.83
+      ],
       "stop_loss": 1.785,
       "target_1": 1.927,
       "target_2": 1.985,
@@ -162,13 +194,17 @@
       "invalidation": "有效跌破1.785（双底低点1.801下方）。"
     },
     {
-      "id": "etf_510880",
+      "id": "510880",
       "code": "510880",
       "name": "红利ETF华泰柏瑞",
-      "board": "broad_strategy",
+      "board": "etf",
+      "sub_board": "broad_strategy",
       "setup_type": "squeeze_breakout_watch",
       "side": "right",
-      "entry_zone": [3.248, 3.275],
+      "entry_zone": [
+        3.248,
+        3.275
+      ],
       "stop_loss": 3.215,
       "target_1": 3.332,
       "target_2": 3.385,
@@ -181,16 +217,20 @@
       "invalidation": "有效跌破3.215（收敛三角下沿失守）。"
     },
     {
-      "id": "etf_512690",
+      "id": "512690",
       "code": "512690",
       "name": "酒ETF鹏华",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "falling_wedge_breakout",
       "side": "right",
-      "entry_zone": [1.644, 1.665],
-      "stop_loss": 1.610,
+      "entry_zone": [
+        1.644,
+        1.665
+      ],
+      "stop_loss": 1.61,
       "target_1": 1.735,
-      "target_2": 1.790,
+      "target_2": 1.79,
       "est_rr": 2.0,
       "est_win_rate": 0.62,
       "status": "watching",
@@ -200,18 +240,22 @@
       "invalidation": "有效跌破1.610（突破前平台及最近1H大阳线起点）。"
     },
     {
-      "id": "etf_560080",
+      "id": "560080",
       "code": "560080",
       "name": "中药ETF汇添富",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "squeeze_breakout_watch",
       "side": "right",
-      "entry_zone": [0.962, 0.976],
+      "entry_zone": [
+        0.962,
+        0.976
+      ],
       "stop_loss": 0.945,
       "target_1": 1.012,
       "target_2": 1.045,
       "est_rr": 2.0,
-      "est_win_rate": 0.60,
+      "est_win_rate": 0.6,
       "status": "watching",
       "added_date": "2026-12-11",
       "last_reviewed_date": "2026-12-11",
@@ -219,13 +263,17 @@
       "invalidation": "跌破0.945（1H上升通道下沿破位）。"
     },
     {
-      "id": "etf_159996",
+      "id": "159996",
       "code": "159996",
       "name": "家电ETF国泰",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "falling_wedge_breakout",
       "side": "right",
-      "entry_zone": [1.422, 1.446],
+      "entry_zone": [
+        1.422,
+        1.446
+      ],
       "stop_loss": 1.398,
       "target_1": 1.498,
       "target_2": 1.545,
@@ -238,13 +286,17 @@
       "invalidation": "跌破1.398（1H箱体中枢POC 1.390上方防守位失守）。"
     },
     {
-      "id": "etf_159766",
+      "id": "159766",
       "code": "159766",
       "name": "旅游ETF富国",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "double_bottom_neckline",
       "side": "right",
-      "entry_zone": [0.556, 0.566],
+      "entry_zone": [
+        0.556,
+        0.566
+      ],
       "stop_loss": 0.542,
       "target_1": 0.595,
       "target_2": 0.618,
@@ -257,13 +309,17 @@
       "invalidation": "有效跌破0.542（近期突破长阳中位失守）。"
     },
     {
-      "id": "etf_159865",
+      "id": "159865",
       "code": "159865",
       "name": "养殖ETF国泰",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "falling_wedge_breakout",
       "side": "right",
-      "entry_zone": [0.538, 0.547],
+      "entry_zone": [
+        0.538,
+        0.547
+      ],
       "stop_loss": 0.526,
       "target_1": 0.575,
       "target_2": 0.595,
@@ -276,13 +332,17 @@
       "invalidation": "跌破0.526（1H上升通道下沿失守）。"
     },
     {
-      "id": "etf_159869",
+      "id": "159869",
       "code": "159869",
       "name": "游戏ETF华夏",
-      "board": "sector",
+      "board": "etf",
+      "sub_board": "sector",
       "setup_type": "squeeze_breakout_watch",
       "side": "right",
-      "entry_zone": [0.918, 0.935],
+      "entry_zone": [
+        0.918,
+        0.935
+      ],
       "stop_loss": 0.895,
       "target_1": 0.988,
       "target_2": 1.038,
@@ -295,13 +355,17 @@
       "invalidation": "有效跌破0.895（1H上升趋势线与前低0.907下方）。"
     },
     {
-      "id": "etf_513090",
+      "id": "513090",
       "code": "513090",
       "name": "香港证券ETF易方达",
-      "board": "cross_border",
+      "board": "etf",
+      "sub_board": "cross_border",
       "setup_type": "squeeze_breakout_watch",
       "side": "right",
-      "entry_zone": [1.472, 1.495],
+      "entry_zone": [
+        1.472,
+        1.495
+      ],
       "stop_loss": 1.445,
       "target_1": 1.556,
       "target_2": 1.623,

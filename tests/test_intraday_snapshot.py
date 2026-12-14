@@ -325,3 +325,43 @@ def test_workflows_yaml_syntax_and_config() -> None:
     restore_steps = [s for s in intraday_steps if s.get("uses") == "actions/cache/restore@v4"]
     assert len(restore_steps) == 2
     assert "ths_fund_flow_history.json" not in intraday_text
+
+
+def test_deploy_pages_workflow_yaml_and_config() -> None:
+    deploy_wf = yaml.safe_load((ROOT_DIR / ".github" / "workflows" / "deploy_pages.yml").read_text(encoding="utf-8"))
+
+    on_block = deploy_wf.get(True) or deploy_wf.get("on")
+    assert "main" in on_block["push"]["branches"]
+    assert "web/**" in on_block["push"]["paths"]
+    assert ".github/workflows/deploy_pages.yml" in on_block["push"]["paths"]
+    assert "workflow_dispatch" in on_block
+    assert deploy_wf["permissions"] == {"contents": "read", "pages": "write", "id-token": "write"}
+    assert deploy_wf["concurrency"] == {"group": "pages", "cancel-in-progress": False}
+
+    assert "deploy-pages" in deploy_wf["jobs"]
+    steps = deploy_wf["jobs"]["deploy-pages"]["steps"]
+    restore_steps = [s for s in steps if s.get("uses") == "actions/cache/restore@v4"]
+    assert len(restore_steps) == 1
+    assert restore_steps[0]["with"]["key"] == "extra-etfs-published-deploy"
+    assert "extra-etfs-published-" in restore_steps[0]["with"]["restore-keys"]
+
+    uses_list = [s.get("uses") for s in steps if s.get("uses")]
+    assert "actions/configure-pages@v5" in uses_list
+    assert "actions/upload-pages-artifact@v3" in uses_list
+    assert "actions/deploy-pages@v4" in uses_list
+
+
+def test_watchlist_matches_latest_report_and_synced() -> None:
+    web_wl_path = ROOT_DIR / "web" / "data" / "watchlist.json"
+    data_wl_path = ROOT_DIR / "data" / "watchlist" / "active_watchlist.json"
+    assert web_wl_path.read_bytes() == data_wl_path.read_bytes()
+
+    wl_payload = json.loads(web_wl_path.read_text(encoding="utf-8"))
+    active = wl_payload.get("active", [])
+    assert len(active) == 16
+
+    report_payload = json.loads((ROOT_DIR / "web" / "data" / "latest_report.json").read_text(encoding="utf-8"))
+    etf_ids = {item["id"] for item in report_payload.get("boards", {}).get("etf", [])}
+    missing = [item["id"] for item in active if item.get("id") not in etf_ids]
+    assert not missing, f"Watchlist ids missing from boards.etf: {missing}"
+

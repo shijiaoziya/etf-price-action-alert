@@ -1775,12 +1775,15 @@
     const wl = state.watchlist;
     const { date: beijingDate, hhmm: beijingHHMM } = getBeijingNowParts();
     const hasActive = Boolean(wl && Array.isArray(wl.active) && wl.active.length > 0);
+    const reportDate = state.report && state.report.trading_date ? String(state.report.trading_date) : '';
+    const isIntradayReport = Boolean(state.report && state.report.update_mode === 'intraday');
+    const validUntilDate = wl ? (wl.valid_for_date || wl.expires_after_close_of || wl.updated_date || '') : '';
     const staleByReport = Boolean(
-      state.report &&
-      state.report.trading_date &&
+      reportDate &&
       wl &&
-      wl.updated_date &&
-      state.report.trading_date > wl.updated_date
+      (isIntradayReport
+        ? (validUntilDate && reportDate > validUntilDate)
+        : (wl.updated_date && reportDate > wl.updated_date))
     );
     const expiredByClose = Boolean(
       wl &&
@@ -1793,14 +1796,19 @@
     if (!isExpired) {
       for (const entry of wl.active) {
         if (!entry || typeof entry !== 'object') continue;
-        const key = String(entry.id || entry.symbol || entry.code || '').trim();
-        if (key) activeMap.set(key, entry);
+        for (const raw of [entry.id, entry.symbol, entry.code]) {
+          const key = String(raw || '').trim();
+          if (!key) continue;
+          activeMap.set(key, entry);
+          const bare = key.replace(/^etf_/i, '');
+          if (bare && bare !== key) activeMap.set(bare, entry);
+        }
       }
     }
     const gapMessage = isExpired
       ? (wl && wl.updated_date
-        ? `当日收盘已结束，上一期推荐（基于 ${wl.updated_date} 收盘）已自动清空；等待 AI 助理盘后看盘复盘后更新下一交易日推荐。`
-        : '当前暂无有效推荐；等待 AI 助理盘后看盘复盘后自动更新。')
+        ? `当日收盘已结束，上一期盯盘（基于 ${wl.updated_date} 收盘）已自动清空；等待 AI 助理盘后看盘复盘后更新下一交易日盯盘清单。`
+        : '当前暂无有效盯盘标的；等待 AI 助理盘后看盘复盘后自动更新。')
       : '';
     return {
       isExpired,
@@ -1849,7 +1857,7 @@
     const wlState = getWatchlistState();
     const recCount = getBoardRecCount(wlState);
     parts.push(
-      `<button class="pill rec-pill${state.onlyTodayRec ? ' active' : ''}" id="todayRecBtn" data-filter-role="today_rec" type="button" title="${escapeHtml(wlState.gapMessage || '筛选今日 AI 复盘推荐标的')}">今日推荐 (${recCount})</button>`
+      `<button class="pill rec-pill${state.onlyTodayRec ? ' active' : ''}" id="todayRecBtn" data-filter-role="today_rec" type="button" title="${escapeHtml(wlState.gapMessage || '筛选今日 AI 复盘盯盘标的')}">今日盯盘 (${recCount})</button>`
     );
 
     if (state.board === 'sector') {
@@ -2437,8 +2445,8 @@
     const recCount = getBoardRecCount(wlState);
     const todayRecBtn = document.getElementById('todayRecBtn');
     if (todayRecBtn) {
-      todayRecBtn.textContent = `今日推荐 (${recCount})`;
-      todayRecBtn.title = wlState.gapMessage || '筛选今日 AI 复盘推荐标的';
+      todayRecBtn.textContent = `今日盯盘 (${recCount})`;
+      todayRecBtn.title = wlState.gapMessage || '筛选今日 AI 复盘盯盘标的';
     }
 
     let filtered = state.board === 'sector' && state.sectorSignals.size > 0
@@ -2490,7 +2498,7 @@
     const wlState = getWatchlistState();
     if (state.filteredItems.length === 0) {
       if (state.onlyTodayRec && (wlState.isExpired || getBoardRecCount(wlState) === 0)) {
-        els.etfList.innerHTML = `<div class="rec-gap-hint">${escapeHtml(wlState.gapMessage || '当前暂无有效推荐；等待 AI 助理盘后看盘复盘后自动更新。')}</div>`;
+        els.etfList.innerHTML = `<div class="rec-gap-hint">${escapeHtml(wlState.gapMessage || '当前暂无有效盯盘标的；等待 AI 助理盘后看盘复盘后自动更新。')}</div>`;
       } else {
         els.etfList.innerHTML = '<div class="empty-hint">无匹配标的</div>';
       }

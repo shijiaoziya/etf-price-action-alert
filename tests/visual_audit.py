@@ -2742,12 +2742,12 @@ def run_audit() -> dict[str, Any]:
             }
             if (
                 not rec_active_res["inCategoryFilters"]
-                or rec_active_res["btnText"] != "今日推荐 (2)"
+                or rec_active_res["btnText"] != "今日盯盘 (2)"
                 or not rec_active_res["btnActive"]
                 or set(rec_active_res["syms"]) != {"588000", "518880"}
                 or len(rec_active_res["badges"]) != 2
                 or any(not b or not b["visible"] for b in rec_active_res["badges"])
-                or rec_gap_res["btnText"] != "今日推荐 (0)"
+                or rec_gap_res["btnText"] != "今日盯盘 (0)"
                 or rec_gap_res["rowCount"] != 0
                 or not rec_gap_res["hintVisible"]
                 or "2026-12-01" not in rec_gap_res["hintText"]

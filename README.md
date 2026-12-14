@@ -66,6 +66,7 @@
       3. `merge-and-deploy`：合并分片生成 `etf_extra_index.json`，校验体积后自动部署。
   - **混合本机复盘就绪校验**：提供 `scripts/check_postclose_ready.py`，用于本机 Antigravity `15:30` 复盘辅助时校验 `latest_report.json` 中 `update_mode == "post_close"`（及 `trading_date` / `snapshot_slot` / `data_version`）；
   - **`latest_report.json` 与 `bundle_{b}.json` 版本元数据**：均包含 `update_mode`（`intraday` / `post_close`）、`snapshot_slot`（`10:30` / `11:30` / `14:00` / `15:00` / `close`）与 `data_version`。
+  - **前端极速自动部署**（`.github/workflows/deploy_pages.yml`）：当 `web/**` 或工作流本身变更推送至 `main`（或手动触发 `workflow_dispatch`）时，自动恢复 `extra-etfs-published-` 缓存、校验 `web/` 体积 `< 900 MB` 并直推 GitHub Pages，无需重跑行情流水线。
   - 如需手动重算，可在仓库 **Actions** 中手动触发对应工作流（`workflow_dispatch`）。
 
 ---
@@ -188,6 +189,7 @@
 .
 ├── .github/workflows/
 │   ├── daily_1530.yml          # GitHub Actions 交易日 15:30 盘后三阶段自动化流水线
+│   ├── deploy_pages.yml        # GitHub Actions 极速前端 Pages 自动部署（web/** 变更直推）
 │   └── intraday_1h.yml         # GitHub Actions 盘中 4 次 1h 快照（10:33/11:33/14:03/15:03）
 ├── config/
 │   ├── etf_universe.json       # 120 只核心低相关 ETF 列表

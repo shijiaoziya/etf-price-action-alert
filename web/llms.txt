@@ -16,7 +16,7 @@
 - [Symbol Detail JSON](data/symbols/{id}.json): 单标的全量 `1M/1w/1d(近400根)/1h` K线、完整 `key_levels`、`patterns`、`zigzag`、`shared_vp`。
 - [Older 1d History](data/history_1d/{id}.json): 超过 400 根的更早期日线紧凑元组 `[time, open, high, low, close, volume]`。
 - [THS Fund Flow History](data/ths_fund_flow_history.json): 同花顺 90 行业近 30 日资金流与双归一化背离历史（仅 `15:30` 盘后写入，盘中 1h 快照绝不污染）。
-- [Active Watchlist](data/watchlist.json): 今日推荐与重点跟踪池（含有效期与多空计划，收盘空档期由前端自动清空展示）。
+- [Active Watchlist](data/watchlist.json): 今日盯盘与重点跟踪池（含有效期与多空计划，收盘空档期由前端自动清空展示）。
 
 ## Web 干净直达 URL 参数与零阻塞架构
 - `?board={etf|sector|index}&symbol={id}&tf={1M|1w|1d|1h}&higher_tf=1&clean=1`
