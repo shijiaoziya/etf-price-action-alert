@@ -847,12 +847,6 @@
   }
 
   function syncAllUIFromState() {
-    if (els.hdrStarBtn) {
-      els.hdrStarBtn.addEventListener('click', () => {
-        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
-      });
-    }
-
     if (els.boardTabs) {
       for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
         tab.classList.toggle('active', tab.dataset.board === state.board);
@@ -2295,12 +2289,6 @@
   async function switchBoard(board) {
     if (!board || board === state.board) return;
     state.board = board;
-    if (els.hdrStarBtn) {
-      els.hdrStarBtn.addEventListener('click', () => {
-        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
-      });
-    }
-
     if (els.boardTabs) {
       for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
         tab.classList.toggle('active', tab.dataset.board === board);
@@ -2488,13 +2476,7 @@
         if (candidateItems.some((it) => getItemId(it) === state.urlOverrideSymbol)) {
           state.board = candidateBoard;
           state.items = candidateItems;
-          if (els.hdrStarBtn) {
-      els.hdrStarBtn.addEventListener('click', () => {
-        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
-      });
-    }
-
-    if (els.boardTabs) {
+          if (els.boardTabs) {
             for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
               tab.classList.toggle('active', tab.dataset.board === state.board);
             }
@@ -3536,13 +3518,7 @@
         const best = state.currentBestEtf;
         if (!best || !best.id) return;
         state.board = 'etf';
-        if (els.hdrStarBtn) {
-      els.hdrStarBtn.addEventListener('click', () => {
-        if (state.selectedSymbol) toggleStar(state.board, state.selectedSymbol);
-      });
-    }
-
-    if (els.boardTabs) {
+        if (els.boardTabs) {
           for (const tab of els.boardTabs.querySelectorAll('.board-tab')) {
             tab.classList.toggle('active', tab.dataset.board === 'etf');
           }

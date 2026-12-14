@@ -2630,6 +2630,34 @@ def run_audit() -> dict[str, Any]:
                 }"""
             )
 
+            # 13a2. Click #hdrStarBtn directly twice -> 收藏 (0) -> 收藏 (1) -> 收藏 (0)
+            fav_page.locator("#hdrStarBtn").click()
+            two_raf(fav_page)
+            fav_hdr_on = fav_page.evaluate(
+                """() => {
+                    const btn = document.getElementById('todayRecBtn');
+                    const hdrStar = document.getElementById('hdrStarBtn');
+                    return {
+                        btnText: btn ? btn.textContent.trim() : '',
+                        hdrText: hdrStar ? hdrStar.textContent.trim() : '',
+                        hdrStarred: Boolean(hdrStar && hdrStar.classList.contains('starred')),
+                    };
+                }"""
+            )
+            fav_page.locator("#hdrStarBtn").click()
+            two_raf(fav_page)
+            fav_hdr_off = fav_page.evaluate(
+                """() => {
+                    const btn = document.getElementById('todayRecBtn');
+                    const hdrStar = document.getElementById('hdrStarBtn');
+                    return {
+                        btnText: btn ? btn.textContent.trim() : '',
+                        hdrText: hdrStar ? hdrStar.textContent.trim() : '',
+                        hdrStarred: Boolean(hdrStar && hdrStar.classList.contains('starred')),
+                    };
+                }"""
+            )
+
             # 13b. Click first row's star button -> should become 收藏 (1) without switching chart
             first_sym = fav_page.locator("#etfList .etf-item").first.get_attribute("data-symbol")
             fav_page.locator("#etfList .etf-item .star-btn").first.click()
@@ -2701,6 +2729,8 @@ def run_audit() -> dict[str, Any]:
 
             metrics["star_favorites"] = {
                 "init": fav_init,
+                "hdr_on": fav_hdr_on,
+                "hdr_off": fav_hdr_off,
                 "after_star": fav_after_star,
                 "filtered": fav_filtered,
                 "after_reload": fav_after_reload,
@@ -2713,6 +2743,12 @@ def run_audit() -> dict[str, Any]:
                 or "localStorage" not in fav_init["btnTitle"]
                 or "他人" not in fav_init["btnTitle"]
                 or not fav_init["hasHdrStar"]
+                or fav_hdr_on["btnText"] != "收藏 (1)"
+                or fav_hdr_on["hdrText"] != "★"
+                or not fav_hdr_on["hdrStarred"]
+                or fav_hdr_off["btnText"] != "收藏 (0)"
+                or fav_hdr_off["hdrText"] != "☆"
+                or fav_hdr_off["hdrStarred"]
                 or fav_after_star["btnText"] != "收藏 (1)"
                 or fav_after_star["firstStarText"] != "★"
                 or not fav_after_star["firstStarred"]
