@@ -4,7 +4,7 @@
  * - 仅对静态外壳资源做 Cache-First + 后台 SWR 更新
  * - ./llms.txt、./data/* 及非静态资源请求全部直通放行
  */
-const CACHE_NAME = 'pa-alert-shell-v7';
+const CACHE_NAME = 'pa-alert-shell-v8';
 const PRECACHE_URLS = [
   './',
   './index.html',

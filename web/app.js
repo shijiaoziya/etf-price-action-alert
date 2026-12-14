@@ -2573,7 +2573,7 @@
       let recBadgeHtml = '';
       if (!wlState.isExpired && wlState.activeMap.has(itemId)) {
         const rec = wlState.activeMap.get(itemId);
-        const sideLabel = rec.side === 'right' ? '荐·右侧' : (rec.side === 'left' ? '荐·左侧' : '荐');
+        const sideLabel = rec.side === 'right' ? '盯·右侧' : (rec.side === 'left' ? '盯·左侧' : '盯');
         const recTitleParts = [];
         if (rec.setup_type) recTitleParts.push(rec.setup_type);
         if (rec.entry_zone) recTitleParts.push(`入场: ${rec.entry_zone}`);
