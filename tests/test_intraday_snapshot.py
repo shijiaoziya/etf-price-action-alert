@@ -5,15 +5,17 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import pytest
 import yaml
 
-from scripts import check_postclose_ready
+from scripts import check_intraday_stale, check_postclose_ready
 from src.data import fetcher
 from src.data.cleaner import CANONICAL_COLUMNS, resample_monthly
 from src.pipeline import run_daily
+from src.price_action.swings import format_bar_time
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
 
@@ -314,15 +316,37 @@ def test_workflows_yaml_syntax_and_config() -> None:
     for s in save_steps:
         assert merge_steps.index(s) < upload_idx
 
-    # intraday_1h.yml crons, permissions, concurrency, cache restore, no fund flow commit
+    # intraday_1h.yml crons, permissions, concurrency, stale gate, cache restore, no fund flow commit
     on_block = intraday_wf.get(True) or intraday_wf.get("on")
     crons = [c["cron"] for c in on_block["schedule"]]
-    assert crons == ["33 2 * * 1-5", "33 3 * * 1-5", "3 6 * * 1-5", "3 7 * * 1-5"]
+    assert crons == [
+        "31,45 2 * * 1-5",
+        "31,45 3 * * 1-5",
+        "1,15,30 6 * * 1-5",
+        "1,15 7 * * 1-5",
+    ]
     assert "workflow_dispatch" in on_block
+    dispatch_inputs = on_block["workflow_dispatch"]["inputs"]
+    assert "snapshot_slot" in dispatch_inputs
+    assert dispatch_inputs["force"]["type"] == "boolean"
+    assert dispatch_inputs["force"]["default"] is False
     assert intraday_wf["concurrency"] == {"group": "pages", "cancel-in-progress": False}
     assert intraday_wf["permissions"] == {"contents": "read", "pages": "write", "id-token": "write"}
 
     intraday_steps = intraday_wf["jobs"]["intraday-update"]["steps"]
+    step_names = [s.get("name") for s in intraday_steps]
+    setup_idx = step_names.index("Set up Python 3.12")
+    stale_idx = step_names.index("Check intraday staleness")
+    install_idx = step_names.index("Install dependencies")
+    assert setup_idx < stale_idx < install_idx
+    assert intraday_steps[stale_idx]["id"] == "stale"
+    assert "scripts/check_intraday_stale.py" in intraday_steps[stale_idx]["run"]
+
+    expected_gate = "steps.stale.outputs.should_run == 'true' || inputs.force == true"
+    for step in intraday_steps[stale_idx + 1 :]:
+        assert step.get("if") == expected_gate, f"Missing stale gate on step: {step.get('name')}"
+
+    assert "inputs.snapshot_slot || steps.stale.outputs.snapshot_slot" in intraday_text
     restore_steps = [s for s in intraday_steps if s.get("uses") == "actions/cache/restore@v4"]
     assert len(restore_steps) == 2
     assert "ths_fund_flow_history.json" not in intraday_text
@@ -390,4 +414,151 @@ def test_watchlist_matches_latest_report_and_synced() -> None:
     etf_ids = {item["id"] for item in report_payload.get("boards", {}).get("etf", [])}
     missing = [item["id"] for item in active if item.get("id") not in etf_ids]
     assert not missing, f"Watchlist ids missing from boards.etf: {missing}"
+
+
+def test_compute_latest_1h_bar_time_uses_shanghai_tz() -> None:
+    ts_1030 = format_bar_time(pd.Timestamp("2026-12-14 10:30:00"), "1h")
+    ts_1400 = format_bar_time(pd.Timestamp("2026-12-14 14:00:00"), "1h")
+    etf_items = [
+        {"id": "510300", "timeframes": {"1h": {"bars": [{"time": ts_1030}]}}},
+        {"id": "510050", "timeframes": {"1h": {"bars": [{"time": ts_1400}]}}},
+        {"id": "512480", "timeframes": {"1h": {"bars": []}}},
+    ]
+    assert run_daily._compute_latest_1h_bar_time(etf_items) == "2026-12-14 14:00"
+    assert run_daily._compute_latest_1h_bar_time([{"id": "512480", "timeframes": {}}]) is None
+
+
+def test_parse_latest_closed_1h_bar_filters_unclosed_and_bad_rows() -> None:
+    tz_cst = ZoneInfo("Asia/Shanghai")
+    rows = [
+        ["202612141030", "4.00", "4.05", "4.06", "3.99", "1000"],
+        ["202612141130", "4.05", "4.08", "4.10", "4.04", "1200"],
+        ["202612141400", "4.08", "4.11", "4.12", "4.07", "900"],
+        ["bad_row"],
+        [],
+    ]
+    # At 11:31 CST, 14:00 bar is not closed yet -> max closed is 11:30
+    assert (
+        check_intraday_stale.parse_latest_closed_1h_bar(
+            rows,
+            datetime(2026, 12, 14, 11, 31, tzinfo=tz_cst),
+        )
+        == "2026-12-14 11:30"
+    )
+    # At exact 14:00 CST, 14:00 bar is closed
+    assert (
+        check_intraday_stale.parse_latest_closed_1h_bar(
+            rows,
+            datetime(2026, 12, 14, 14, 0, tzinfo=tz_cst),
+        )
+        == "2026-12-14 14:00"
+    )
+    # Before first bar -> None
+    assert (
+        check_intraday_stale.parse_latest_closed_1h_bar(
+            rows,
+            datetime(2026, 12, 14, 9, 45, tzinfo=tz_cst),
+        )
+        is None
+    )
+
+
+def test_infer_slot_from_bar_time_and_evaluate_staleness() -> None:
+    assert check_intraday_stale.infer_slot_from_bar_time("2026-12-14 10:30") == "10:30"
+    assert check_intraday_stale.infer_slot_from_bar_time("2026-12-14 11:30") == "11:30"
+    assert check_intraday_stale.infer_slot_from_bar_time("2026-12-14 14:00") == "14:00"
+    assert check_intraday_stale.infer_slot_from_bar_time("2026-12-14 15:00") == "15:00"
+    assert check_intraday_stale.infer_slot_from_bar_time("2026-12-14 13:15") == "15:00"
+    assert check_intraday_stale.infer_slot_from_bar_time(None) == "15:00"
+
+    # 1. Same timestamp -> skip
+    same_res = check_intraday_stale.evaluate_staleness(
+        "2026-12-14 14:00",
+        {"latest_1h_bar_time": "2026-12-14 14:00", "trading_date": "2026-12-14"},
+    )
+    assert same_res["should_run"] is False
+    assert same_res["reason"] == "up_to_date"
+
+    # 2. Holiday / no market bar -> skip
+    holiday_res = check_intraday_stale.evaluate_staleness(
+        None,
+        {"latest_1h_bar_time": "2026-12-11 15:00"},
+    )
+    assert holiday_res["should_run"] is False
+    assert holiday_res["reason"] == "no_market_bar"
+
+    # 3. Holiday when market bar is still previous trading day 15:00 -> skip
+    holiday_same_res = check_intraday_stale.evaluate_staleness(
+        "2026-12-11 15:00",
+        {"latest_1h_bar_time": "2026-12-11 15:00"},
+    )
+    assert holiday_same_res["should_run"] is False
+    assert holiday_same_res["reason"] == "up_to_date"
+
+    # 4. Stale against old post-close report (with fallback when latest_1h_bar_time missing)
+    stale_postclose = check_intraday_stale.evaluate_staleness(
+        "2026-12-14 10:30",
+        {"trading_date": "2026-12-11", "update_mode": "post_close", "snapshot_slot": "close"},
+    )
+    assert stale_postclose["should_run"] is True
+    assert stale_postclose["reason"] == "stale"
+    assert stale_postclose["snapshot_slot"] == "10:30"
+    assert stale_postclose["published_latest_1h"] == "2026-12-11 15:00"
+
+    # 5. Stale against old intraday slot fallback (without latest_1h_bar_time)
+    stale_intraday = check_intraday_stale.evaluate_staleness(
+        "2026-12-14 14:00",
+        {"trading_date": "2026-12-14", "update_mode": "intraday", "snapshot_slot": "11:30"},
+    )
+    assert stale_intraday["should_run"] is True
+    assert stale_intraday["reason"] == "stale"
+    assert stale_intraday["snapshot_slot"] == "14:00"
+    assert stale_intraday["published_latest_1h"] == "2026-12-14 11:30"
+
+    # 6. Missing published report -> run
+    missing_report = check_intraday_stale.evaluate_staleness("2026-12-14 10:30", None)
+    assert missing_report["should_run"] is True
+    assert missing_report["reason"] == "stale"
+    assert missing_report["snapshot_slot"] == "10:30"
+
+
+def test_check_intraday_stale_cli_writes_github_output(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    local_report = tmp_path / "latest_report.json"
+    local_report.write_text(
+        json.dumps({"trading_date": "2026-12-14", "latest_1h_bar_time": "2026-12-14 11:30"}),
+        encoding="utf-8",
+    )
+    gh_out = tmp_path / "github_output.txt"
+
+    monkeypatch.setattr(
+        check_intraday_stale,
+        "fetch_tencent_m60",
+        lambda *args, **kwargs: [["202612141400", "4.08", "4.10", "4.12", "4.07", "900"]],
+    )
+
+    rc = check_intraday_stale.main(
+        [
+            "--report-url",
+            "",
+            "--local-report",
+            str(local_report),
+            "--github-output",
+            str(gh_out),
+        ]
+    )
+    assert rc == 0
+    stdout_payload = json.loads(capsys.readouterr().out)
+    assert stdout_payload["should_run"] is True
+    assert stdout_payload["snapshot_slot"] == "14:00"
+    assert stdout_payload["reason"] == "stale"
+
+    out_text = gh_out.read_text(encoding="utf-8")
+    assert "should_run=true\n" in out_text
+    assert "snapshot_slot=14:00\n" in out_text
+    assert "market_latest_1h=2026-12-14 14:00\n" in out_text
+    assert "reason=stale\n" in out_text
 

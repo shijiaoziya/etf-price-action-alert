@@ -59,13 +59,16 @@
   - 顶栏状态徽标 **`#snapshotStatusBadge`** 实时展示盘中/收盘快照状态，配合 `data_version` 校验与 **`web/sw.js`** 缓存策略实现静态托管下的秒开与版本一致性。
 - **GitHub Pages + GitHub Actions 每日 4+1 次零成本自动化**：
   - 采用 GitHub Pages 纯静态托管，每个交易日（周一至周五）北京时间自动执行 **4 次盘中快照 + 1 次盘后大检查**：
-    - **盘中 4 次 1h 快照**（`.github/workflows/intraday_1h.yml`，北京时间 `10:33` / `11:33` / `14:03` / `15:03`）：自动用 `1h` 合成当日 `1d / 1w / 1M` 快照并重算结构（`update_mode: "intraday"`、`snapshot_slot`: `10:30` / `11:30` / `14:00` / `15:00`），**绝不写入或污染 `data/ths_fund_flow_history.json`**；
+    - **盘中 4 次 1h 快照**（`.github/workflows/intraday_1h.yml`，北京时间 `10:31` / `11:31` / `14:01` / `15:01` 首发 + 交易时段每 15 分钟过时自检）：自动用 `1h` 合成当日 `1d / 1w / 1M` 快照并重算结构（`update_mode: "intraday"`、`snapshot_slot`: `10:30` / `11:30` / `14:00` / `15:00`），**绝不写入或污染 `data/ths_fund_flow_history.json`**；配合 `scripts/check_intraday_stale.py` 校验 `latest_report.json` 中的 `latest_1h_bar_time` 是否过时并自动补齐防漏更；
     - **`15:30` 盘后大检查**（`.github/workflows/daily_1530.yml`，`update_mode: "post_close"`、`snapshot_slot: "close"`）：分三阶段自动执行并部署：
       1. `core-boards`：拉取并计算全量三板（120 ETF + 90 同花顺行业 + 31 指数）、库外非货币 ETF 清单及同花顺资金流日度归档；
       2. `extra-etfs`（4 路矩阵分片并行）：并发分析全市场库外非货币 ETF；
       3. `merge-and-deploy`：合并分片生成 `etf_extra_index.json`，校验体积后自动部署。
+  - **行情延迟范围与原因说明（GitHub Actions 免费版）**：
+    - **盘中 1h 快照**：通常延迟约 **3–15 分钟**（高峰队列可能略长），原因：使用 **GitHub Actions 免费版**，包含数据源整点落稳（约 1 分钟）+ GitHub 免费 Runner 定时调度队列抖动 + 241 只标的拉取/计算与 Pages 发布耗时（约 2–3 分钟）；交易时段通过每 15 分钟过时自检自动兜底防漏更。
+    - **`15:30` 盘后总检（含全市场库外 ETF 4 分片）**：通常延迟约 **10–15 分钟**（约 `15:40–15:50` 上线）。
   - **混合本机复盘就绪校验**：提供 `scripts/check_postclose_ready.py`，用于本机 Antigravity `15:30` 复盘辅助时校验 `latest_report.json` 中 `update_mode == "post_close"`（及 `trading_date` / `snapshot_slot` / `data_version`）；
-  - **`latest_report.json` 与 `bundle_{b}.json` 版本元数据**：均包含 `update_mode`（`intraday` / `post_close`）、`snapshot_slot`（`10:30` / `11:30` / `14:00` / `15:00` / `close`）与 `data_version`。
+  - **`latest_report.json` 与 `bundle_{b}.json` 版本元数据**：均包含 `update_mode`（`intraday` / `post_close`）、`snapshot_slot`（`10:30` / `11:30` / `14:00` / `15:00` / `close`）、`latest_1h_bar_time` 与 `data_version`。
   - **前端极速自动部署**（`.github/workflows/deploy_pages.yml`）：当 `web/**` 或工作流本身变更推送至 `main`（或手动触发 `workflow_dispatch`）时，自动恢复 `extra-etfs-published-` 缓存、校验 `web/` 体积 `< 900 MB` 并直推 GitHub Pages，无需重跑行情流水线。
   - 如需手动重算，可在仓库 **Actions** 中手动触发对应工作流（`workflow_dispatch`）。
 
@@ -190,7 +193,7 @@
 ├── .github/workflows/
 │   ├── daily_1530.yml          # GitHub Actions 交易日 15:30 盘后三阶段自动化流水线
 │   ├── deploy_pages.yml        # GitHub Actions 极速前端 Pages 自动部署（web/** 变更直推）
-│   └── intraday_1h.yml         # GitHub Actions 盘中 4 次 1h 快照（10:33/11:33/14:03/15:03）
+│   └── intraday_1h.yml         # GitHub Actions 盘中 4 次 1h 快照（:01 首发 + 每 15 分钟过时自检）
 ├── config/
 │   ├── etf_universe.json       # 120 只核心低相关 ETF 列表
 │   ├── etf_extra_universe.json # 1,486 只库外全 A 股可投资非货币 ETF 列表
@@ -204,6 +207,7 @@
 │   └── TASK_SPEC.md            # 系统规格与设计说明
 ├── scripts/
 │   ├── agent_radar.py          # AI Agent 三层数据命令行筛选与全景导出工具
+│   ├── check_intraday_stale.py # 盘中 1h 快照过时自检脚本（比对 latest_1h_bar_time，交易时段每 15 分钟防漏更）
 │   ├── check_postclose_ready.py # 15:30 盘后快照就绪校验脚本（校验 update_mode == "post_close"）
 │   ├── launch_viewer.ps1       # 本地看盘服务启动脚本
 │   ├── register_task.ps1       # Windows 计划任务注册脚本（可选 15:30 本地定时）

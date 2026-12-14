@@ -2293,14 +2293,19 @@
       badge.classList.add('hidden');
       badge.classList.remove('is-intraday', 'is-postclose');
       badge.textContent = '';
+      badge.title = '';
       return;
     }
+    const slot = report.snapshot_slot || '';
+    const tradingDate = report.trading_date || '';
     if (report.update_mode === 'intraday') {
-      badge.textContent = `盘中快照 · ${report.snapshot_slot || ''}`;
+      badge.textContent = `盘中快照 · ${slot || tradingDate} · 延迟3-15m`;
+      badge.title = '盘中快照（行情通常延迟约 3–15 分钟，原因：数据源整点落稳约 1 分钟 + GitHub Actions 免费版定时队列调度与全市场计算发布耗时约 2–14 分钟；交易时段每 15 分钟自动检测是否过时并补齐）';
       badge.classList.remove('hidden', 'is-postclose');
       badge.classList.add('is-intraday');
     } else {
-      badge.textContent = `收盘定稿 · ${report.trading_date || ''}`;
+      badge.textContent = `收盘定稿 · ${tradingDate || '--'}`;
+      badge.title = '收盘定稿（15:30 触发，因使用 GitHub Actions 免费版全市场拉取计算与发布，通常于 15:40–15:50 间上线）';
       badge.classList.remove('hidden', 'is-intraday');
       badge.classList.add('is-postclose');
     }

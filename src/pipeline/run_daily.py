@@ -14,6 +14,7 @@ from concurrent.futures import ProcessPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from src.data.boards import get_board_names, load_board_universe
 from src.data.cleaner import load_ohlcv, resample_monthly
@@ -1230,6 +1231,34 @@ def merge_extra_etfs_pipeline(settings_path: Path | str | None = None) -> dict[s
     }
 
 
+def _compute_latest_1h_bar_time(etf_items: list[dict[str, Any]]) -> str | None:
+    """Compute max last-1h-bar timestamp formatted in Asia/Shanghai as 'YYYY-MM-DD HH:MM'."""
+    tz_cst = ZoneInfo("Asia/Shanghai")
+    latest_ts: int | None = None
+    for item in etf_items:
+        bars = ((item.get("timeframes") or {}).get("1h") or {}).get("bars") or []
+        if not bars:
+            continue
+        last_bar = bars[-1]
+        if isinstance(last_bar, dict):
+            raw_time = last_bar.get("time")
+        elif isinstance(last_bar, (list, tuple)) and last_bar:
+            raw_time = last_bar[0]
+        else:
+            raw_time = None
+        if raw_time is None:
+            continue
+        try:
+            ts = int(raw_time)
+        except (TypeError, ValueError):
+            continue
+        if latest_ts is None or ts > latest_ts:
+            latest_ts = ts
+    if latest_ts is None:
+        return None
+    return datetime.fromtimestamp(latest_ts, tz=tz_cst).strftime("%Y-%m-%d %H:%M")
+
+
 def run_pipeline(
     skip_fetch: bool = False,
     enable_ai: bool = False,
@@ -1399,6 +1428,7 @@ def run_pipeline(
                 old_hist.unlink(missing_ok=True)
 
     etf_items = boards_report.get("etf", [])
+    latest_1h_bar_time = _compute_latest_1h_bar_time(ranked_by_board.get("etf", []))
     board_counts = {b: len(boards_report[b]) for b in selected_boards}
     total_exported = sum(board_counts.values())
 
@@ -1407,6 +1437,7 @@ def run_pipeline(
         "trading_date": trading_date,
         "update_mode": update_mode,
         "snapshot_slot": resolved_slot,
+        "latest_1h_bar_time": latest_1h_bar_time,
         "data_version": data_version,
         "universe_count": total_exported,
         "board_counts": board_counts,
