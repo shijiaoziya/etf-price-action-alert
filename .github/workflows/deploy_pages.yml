@@ -36,7 +36,6 @@ jobs:
           key: web-data-core-deploy
           restore-keys: |
             web-data-core-
-            web-data-published-
 
       - name: Restore published extra ETFs cache if missing
         if: hashFiles('web/data/etf_extra_index.json') == ''
