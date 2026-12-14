@@ -952,7 +952,7 @@ def test_compute_sector_flow_signals_rules_and_exclusion() -> None:
 
 
 def test_agent_layer_files_and_universe_map_invariants() -> None:
-    """Verify AI Agent Layer docs, schemas, universe_map (11 indices + 241 items), and 241 chart markdowns."""
+    """Verify AI Agent Layer docs, schemas, universe_map (241 items, no market_regime/style), and 241 chart markdowns."""
     import re
 
     web_dir = ROOT_DIR / "web"
@@ -963,6 +963,8 @@ def test_agent_layer_files_and_universe_map_invariants() -> None:
     llms_text = llms_path.read_text(encoding="utf-8").strip()
     assert len(llms_text) > 100
     assert "universe_map.json" in llms_text and "agent_radar.py" in llms_text
+    assert "market_regime" not in llms_text and "--market-regime" not in llms_text
+    assert "--style" not in llms_text and "风格标签" not in llms_text
 
     ffh_path = web_dir / "data" / "ths_fund_flow_history.json"
     assert ffh_path.exists(), f"Missing {ffh_path}"
@@ -994,39 +996,24 @@ def test_agent_layer_files_and_universe_map_invariants() -> None:
     um = json.loads(um_path.read_text(encoding="utf-8"))
     assert um.get("universe_count") == 241
     assert um.get("board_counts") == {"etf": 120, "sector": 90, "index": 31}
-
-    regime = um.get("market_regime")
-    assert isinstance(regime, dict), "universe_map.json missing market_regime dict"
-    assert regime.get("indices_count") == 11
-    indices = regime.get("indices")
-    assert isinstance(indices, list) and len(indices) == 11, f"Expected 11 regime indices, got {len(indices or [])}"
-    for idx in indices:
-        for req_k in (
-            "id",
-            "name",
-            "latest_close",
-            "change_pct",
-            "total_score",
-            "primary_interaction_label",
-            "position_state",
-            "tf_trends",
-        ):
-            assert req_k in idx, f"market_regime index {idx.get('id')} missing {req_k}"
+    assert "market_regime" not in um, "universe_map.json must not contain market_regime"
 
     items = um.get("items")
     assert isinstance(items, list) and len(items) == 241, f"Expected 241 items, got {len(items or [])}"
     item_ids = [str(it["id"]) for it in items]
     assert len(set(item_ids)) == 241, "Duplicate item ids in universe_map.json"
+    assert sum(1 for it in items if it.get("board") == "etf") == 120
+    assert sum(1 for it in items if it.get("board") == "sector") == 90
+    assert sum(1 for it in items if it.get("board") == "index") == 31
 
     charts_dir = agent_dir / "charts"
     assert charts_dir.is_dir(), f"Missing {charts_dir}"
     chart_files = list(charts_dir.glob("*.md"))
     assert len(chart_files) == 241, f"Expected 241 chart markdowns, got {len(chart_files)}"
 
-    valid_styles = {"defensive", "neutral", "offensive"}
     for it in items:
         sym_id = str(it["id"])
-        assert it.get("style") in valid_styles, f"{sym_id}: invalid style {it.get('style')!r}"
+        assert "style" not in it, f"{sym_id}: style field must be removed"
         assert isinstance(it.get("nearest_supports"), list), f"{sym_id}: nearest_supports must be list"
         assert isinstance(it.get("nearest_resistances"), list), f"{sym_id}: nearest_resistances must be list"
         for sr in it["nearest_supports"] + it["nearest_resistances"]:
@@ -1046,19 +1033,20 @@ def test_agent_layer_files_and_universe_map_invariants() -> None:
         chart_text = chart_path.read_text(encoding="utf-8")
         assert chart_text.startswith(f"# {sym_id} · "), f"{sym_id}.md missing expected title header"
         assert "## 上下价位阶梯" in chart_text and "## 多周期结构链" in chart_text
+        assert "板块/风格" not in chart_text, f"{sym_id}.md must not contain 板块/风格"
         assert not re.search(r"\bNaN\b|\binf\b", chart_text), f"{sym_id}.md contains NaN/inf"
 
 
 def test_agent_radar_cli_json_outputs() -> None:
-    """Verify scripts/agent_radar.py CLI produces valid JSON for market-regime and board queries."""
+    """Verify scripts/agent_radar.py CLI produces valid JSON for index/etf queries and omits --style/--market-regime."""
     import subprocess
     import sys
 
     script_path = ROOT_DIR / "scripts" / "agent_radar.py"
     assert script_path.exists(), f"Missing {script_path}"
 
-    res_regime = subprocess.run(
-        [sys.executable, str(script_path), "--market-regime", "--json"],
+    res_help = subprocess.run(
+        [sys.executable, str(script_path), "--help"],
         cwd=str(ROOT_DIR),
         capture_output=True,
         text=True,
@@ -1066,10 +1054,22 @@ def test_agent_radar_cli_json_outputs() -> None:
         timeout=30,
         check=False,
     )
-    assert res_regime.returncode == 0, f"agent_radar --market-regime failed: {res_regime.stderr}"
-    regime_data = json.loads(res_regime.stdout)
-    assert isinstance(regime_data, dict)
-    assert len(regime_data.get("indices") or []) == 11
+    assert res_help.returncode == 0, f"agent_radar --help failed: {res_help.stderr}"
+    assert "--style" not in res_help.stdout and "--market-regime" not in res_help.stdout
+
+    res_index = subprocess.run(
+        [sys.executable, str(script_path), "--board", "index", "--limit", "31", "--json"],
+        cwd=str(ROOT_DIR),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=30,
+        check=False,
+    )
+    assert res_index.returncode == 0, f"agent_radar --board index failed: {res_index.stderr}"
+    index_list = json.loads(res_index.stdout)
+    assert isinstance(index_list, list) and len(index_list) == 31
+    assert all(item.get("board") == "index" and "style" not in item for item in index_list)
 
     res_etf = subprocess.run(
         [sys.executable, str(script_path), "--board", "etf", "--sort", "score", "--limit", "5", "--json"],

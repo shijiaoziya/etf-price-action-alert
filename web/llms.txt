@@ -2,8 +2,8 @@
 
 > 三层无损 + 空间感 + 完整筛选排序的 Price Action 看盘数据层（覆盖 120 核心 ETF + 90 同花顺行业 + 31 核心指数，共 241 只标的）。
 
-## Layer 1: 宏观与全市场索引
-- [Agent Universe Map](data/agent/universe_map.json): 241 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流、风格标签与相似走势聚类，含 `market_regime` 核心指数快照。
+## Layer 1: 全市场客观索引
+- [Agent Universe Map](data/agent/universe_map.json): 241 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流与相似走势聚类（AI 仅客观分析 ETF 与同花顺行业板块，31 只指数仅作原始数据展示）。
 - [Agent Schema](data/agent/schema.json): 全部字段、4 类交互、6 档关键度打分、`shared_vp` `tuple3` 解包公式、双归一化资金流背离公式的机器可读词典。
 - [PA Decision Guide](data/agent/pa_guide.md): 主信号 vs 辅助信号、左右侧买点、R:R 估算、顺大顺小与剔除规则。
 - [Visual Legend](data/agent/visual_legend.md): 与 Web 前端 `web/primitives/*.js` 完全对齐的像素级视觉图例。
@@ -22,7 +22,7 @@
 - `?board={etf|sector|index}&symbol={id}&tf={1M|1w|1d|1h}&higher_tf=1&clean=1`
 
 ## CLI 工具
-- `E:\Python\python.exe scripts/agent_radar.py --market-regime` — 查看核心指数宏观环境
+- `E:\Python\python.exe scripts/agent_radar.py --board index --limit 31` — 查看 31 只指数原始客观数据列表
 - `E:\Python\python.exe scripts/agent_radar.py --board etf --sort score --limit 10` — 多维筛选与排序
 - `E:\Python\python.exe scripts/agent_radar.py --chart 159930` — 输出单标的 Layer 2 Markdown 全景图
 - `E:\Python\python.exe scripts/agent_radar.py --raw 159930` — 读取单标的 Layer 3 无损 JSON

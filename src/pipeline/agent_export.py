@@ -18,42 +18,6 @@ logger = logging.getLogger(__name__)
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 
-MARKET_REGIME_INDEX_IDS: tuple[str, ...] = (
-    "idx_sh000001",
-    "idx_sh000300",
-    "idx_sz399006",
-    "idx_sh000688",
-    "idx_sh000905",
-    "idx_sh000852",
-    "idx_hkHSI",
-    "idx_hkHSTECH",
-    "idx_usNDX",
-    "idx_usGSPC",
-    "idx_cmdGC",
-)
-
-DEFENSIVE_KEYWORDS: tuple[str, ...] = (
-    "红利", "高股息", "低波", "电力", "公用事业", "银行", "煤炭", "黄金",
-    "国债", "政金", "城投", "可转债", "公路", "高速", "燃气", "水务",
-    "养老", "铁路", "港口", "石油", "石化", "保险",
-)
-
-OFFENSIVE_KEYWORDS: tuple[str, ...] = (
-    "科创", "创业板", "创业", "中证1000", "1000ETF", "中证2000", "2000ETF",
-    "微盘", "半导体", "芯片", "AI", "人工智能", "机器人", "软件", "计算机",
-    "通信", "算力", "光模块", "军工", "国防", "券商", "证券", "金融科技",
-    "有色", "稀土", "锂", "新能源", "光伏", "电池", "储能", "智能汽车",
-    "港股科技", "恒生科技", "纳指", "纳斯达克", "标普", "费城半导体",
-    "创新药", "生物科技", "游戏", "影视", "传媒", "互联网", "云计算",
-    "信创", "电子", "消费电子", "PCB", "自动化", "工业母机", "卫星", "低空",
-)
-
-NEUTRAL_KEYWORDS: tuple[str, ...] = (
-    "沪深300", "上证50", "A500", "A50", "中证500", "500ETF", "上证指数",
-    "消费", "食品饮料", "白酒", "家电", "医药", "医疗", "交运", "物流",
-    "农业", "农牧", "养殖", "建筑", "建材", "钢铁", "化工", "机械", "地产",
-)
-
 NON_LEVEL_TYPES = {"climax_day", "candle_pattern"}
 PRIMARY_LEVEL_TYPES = {
     "pattern_neckline",
@@ -96,21 +60,6 @@ def _atomic_write_text(path: Path, content: str) -> None:
     with tmp_path.open("w", encoding="utf-8", newline="\n") as f:
         f.write(content)
     os.replace(tmp_path, path)
-
-
-def classify_style(item: dict[str, Any]) -> str:
-    """Classify a symbol into defensive | neutral | offensive."""
-    text = " ".join(
-        str(item.get(k) or "")
-        for k in ("name", "category", "sub_category", "id", "symbol")
-    )
-    if any(kw in text for kw in DEFENSIVE_KEYWORDS):
-        return "defensive"
-    if any(kw in text for kw in OFFENSIVE_KEYWORDS):
-        return "offensive"
-    if any(kw in text for kw in NEUTRAL_KEYWORDS):
-        return "neutral"
-    return "neutral"
 
 
 def _extract_1d_log_returns(sym_payload: dict[str, Any], max_days: int = 250) -> dict[str, float]:
@@ -493,8 +442,10 @@ def _render_chart_markdown(
     lines.append(f"# {item_id} · {entry['name']} ({entry['code']})")
     lines.append("")
     lines.append(
-        f"- **板块/风格**: `{entry['board']}` / `{entry['style']}` | **分类**: {entry.get('category', '-')}/{entry.get('sub_category', '-')}"
+        f"- **板块**: `{entry['board']}` | **分类**: {entry.get('category', '-')}/{entry.get('sub_category', '-')}"
     )
+    if entry.get("board") == "index":
+        lines.append("- **数据说明**: 指数仅作原始行情与客观结构数据展示，不作主观大盘环境研判。")
     lines.append(
         f"- **最新价**: `{entry['latest_close']}` ({entry['change_pct']:+.2f}%) | **日期**: `{entry['latest_date']}` | **ATR(1d)**: `{entry['atr_1d']}`"
     )
@@ -610,6 +561,11 @@ def _build_schema_dict() -> dict[str, Any]:
     return {
         "schema_version": "1.0",
         "description": "Machine-readable schema for ETF/Sector/Index Price Action Agent Layer",
+        "board_roles": {
+            "etf": "objective PA analysis target",
+            "sector": "objective PA and fund-flow analysis target",
+            "index": "raw objective market data only (no subjective market regime judgment)",
+        },
         "endpoints": {
             "llms_txt": "llms.txt",
             "universe_map": "data/agent/universe_map.json",
@@ -752,6 +708,10 @@ def _build_pa_guide_md() -> str:
 - **真正需要淘汰的冲突 (`has_noisy_or_tf_conflict == true`)**：① 缺乏主结构，仅靠均线/黄金分割/孤立K线等辅助信号相互打架；② `1w` 下降趋势对抗 `1d` 上升且缺乏周/月线主支撑托底。
 - **半空中剔除 (`mid_air`)**：`primary_interaction == "none"` 且最近支撑与阻力均较远时，盈亏比差，应剔除等待。
 - **跨境/商品 ETF 规则**：当 `skip_candle_patterns == true` 时，A 股 ETF 本身的 K 线形态与跳空缺口受汇率、溢价率与交易时段错位干扰，**必须转看 `underlying_benchmark` 对应的原生指数**做形态与缺口判断。
+
+## 4. 分析范围与客观原则
+- **分析范围**：AI 仅客观分析 **ETF (`etf`)** 与 **同花顺细分行业板块 (`sector`)**；全部 31 只 **主要指数 (`index`)** 仅作为原始行情与结构数据展示，不做主观大盘环境研判。
+- **无主观风格标签**：所有标的均基于客观结构、关键度、量价与资金流数据筛选，不使用“防御/中性/进攻”等主观风格标签进行预分类。
 """
 
 
@@ -761,8 +721,8 @@ def _build_llms_txt() -> str:
 
 > 三层无损 + 空间感 + 完整筛选排序的 Price Action 看盘数据层（覆盖 120 核心 ETF + 90 同花顺行业 + 31 核心指数，共 241 只标的）。
 
-## Layer 1: 宏观与全市场索引
-- [Agent Universe Map](data/agent/universe_map.json): 241 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流、风格标签与相似走势聚类，含 `market_regime` 核心指数快照。
+## Layer 1: 全市场客观索引
+- [Agent Universe Map](data/agent/universe_map.json): 241 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流与相似走势聚类（AI 仅客观分析 ETF 与同花顺行业板块，31 只指数仅作原始数据展示）。
 - [Agent Schema](data/agent/schema.json): 全部字段、4 类交互、6 档关键度打分、`shared_vp` `tuple3` 解包公式、双归一化资金流背离公式的机器可读词典。
 - [PA Decision Guide](data/agent/pa_guide.md): 主信号 vs 辅助信号、左右侧买点、R:R 估算、顺大顺小与剔除规则。
 - [Visual Legend](data/agent/visual_legend.md): 与 Web 前端 `web/primitives/*.js` 完全对齐的像素级视觉图例。
@@ -781,7 +741,7 @@ def _build_llms_txt() -> str:
 - `?board={etf|sector|index}&symbol={id}&tf={1M|1w|1d|1h}&higher_tf=1&clean=1`
 
 ## CLI 工具
-- `E:\\Python\\python.exe scripts/agent_radar.py --market-regime` — 查看核心指数宏观环境
+- `E:\\Python\\python.exe scripts/agent_radar.py --board index --limit 31` — 查看 31 只指数原始客观数据列表
 - `E:\\Python\\python.exe scripts/agent_radar.py --board etf --sort score --limit 10` — 多维筛选与排序
 - `E:\\Python\\python.exe scripts/agent_radar.py --chart 159930` — 输出单标的 Layer 2 Markdown 全景图
 - `E:\\Python\\python.exe scripts/agent_radar.py --raw 159930` — 读取单标的 Layer 3 无损 JSON
@@ -908,7 +868,6 @@ def export_agent_layer(
                 "name": entry.get("name"),
                 "category": entry.get("category", ""),
                 "sub_category": entry.get("sub_category", ""),
-                "style": classify_style(entry),
                 "latest_close": latest_close,
                 "change_pct": entry.get("change_pct"),
                 "change_pct_rank": rank_info.get("change_pct_rank"),
@@ -964,50 +923,12 @@ def export_agent_layer(
             _atomic_write_text(charts_dir / f"{eid}.md", chart_md)
             charts_written += 1
 
-    # 4. Build market_regime from core indices
-    regime_indices: list[dict[str, Any]] = []
-    for idx_id in MARKET_REGIME_INDEX_IDS:
-        it = item_by_id.get(idx_id)
-        if not it:
-            continue
-        sup1_atr = it["nearest_supports"][0]["distance_atr"] if it["nearest_supports"] else None
-        res1_atr = it["nearest_resistances"][0]["distance_atr"] if it["nearest_resistances"] else None
-        regime_indices.append(
-            {
-                "id": it["id"],
-                "name": it["name"],
-                "latest_close": it["latest_close"],
-                "change_pct": it["change_pct"],
-                "latest_date": it["latest_date"],
-                "total_score": it["total_score"],
-                "primary_interaction_label": it["primary_interaction_label"],
-                "position_state": it["position_state"],
-                "nearest_support_atr": sup1_atr,
-                "nearest_resistance_atr": res1_atr,
-                "tf_trends": {k: v["trend"] for k, v in it["tf_trends"].items()},
-            }
-        )
-
-    up_1d_cnt = sum(1 for r in regime_indices if r["tf_trends"].get("1d") == "uptrend")
-    down_1d_cnt = sum(1 for r in regime_indices if r["tf_trends"].get("1d") == "downtrend")
-    market_regime = {
-        "trading_date": report.get("trading_date"),
-        "indices_count": len(regime_indices),
-        "summary": {
-            "1d_uptrend": up_1d_cnt,
-            "1d_downtrend": down_1d_cnt,
-            "1d_range": len(regime_indices) - up_1d_cnt - down_1d_cnt,
-        },
-        "indices": regime_indices,
-    }
-
-    # 5. Write universe_map.json, schema.json, visual_legend.md, pa_guide.md, web/llms.txt
+    # 4. Write universe_map.json, schema.json, visual_legend.md, pa_guide.md, web/llms.txt
     universe_payload = {
         "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
         "trading_date": report.get("trading_date"),
         "universe_count": len(all_items),
         "board_counts": report.get("board_counts", {}),
-        "market_regime": market_regime,
         "items": all_items,
     }
     _atomic_write_json(agent_dir / "universe_map.json", universe_payload)
@@ -1017,14 +938,12 @@ def export_agent_layer(
     _atomic_write_text(web_dir / "llms.txt", _build_llms_txt())
 
     logger.info(
-        "Agent layer exported: %d items, %d chart MDs, %d regime indices",
+        "Agent layer exported: %d items, %d chart MDs",
         len(all_items),
         charts_written,
-        len(regime_indices),
     )
     return {
         "universe_count": len(all_items),
         "charts_written": charts_written,
-        "regime_indices": len(regime_indices),
         "agent_dir": str(agent_dir),
     }

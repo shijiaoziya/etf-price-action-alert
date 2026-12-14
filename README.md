@@ -147,7 +147,7 @@
 
 ### 2. 三层无损数据架构
 
-1. **Layer 1 · 全市场索引（`data/agent/universe_map.json`）**：覆盖全 **241** 只核心标的（120 ETF + 90 行业 + 31 指数），提供 `market_regime` 宏观快照、多周期趋势、6 档关键度、动量/反转多因子、资金流背离信号、风格标签与相似走势聚类，支持毫秒级初筛；
+1. **Layer 1 · 全市场索引（`data/agent/universe_map.json`）**：覆盖全 **241** 只核心标的（120 ETF + 90 行业 + 31 指数），提供多周期趋势、6 档关键度、动量/反转多因子、资金流背离信号与相似走势聚类（AI 仅客观分析 ETF 与同花顺行业板块，31 只指数仅作原始数据展示），支持毫秒级初筛；
 2. **Layer 2 · 单标的全景视图（`data/agent/charts/{id}.md`）**：241 份紧凑 Markdown 全景图，包含上下价位阶梯（`R3~R1` / `S1~S3`）、4 周期 ZigZag 结构链、筹码分布（VP）及最近 `20日 / 12周 / 8月 / 16小时` 紧凑 K 线（OHLCV + 量比 + 影线）；
 3. **Layer 3 · 原始无损明细（`data/symbols/{id}.json` + `data/history_1d/{id}.json` + `data/ths_fund_flow_history.json`）**：提供全量 `1M / 1w / 1d（近 400 根）/ 1h` K 线、完整 `key_levels`、`patterns`、`shared_vp`、更早期日线历史及同花顺 90 行业 30 日资金流快照。
 
@@ -159,8 +159,8 @@
   ```
 - **命令行筛选与看盘工具（`scripts/agent_radar.py`）**：
   ```powershell
-  # 查看核心指数宏观环境
-  python scripts/agent_radar.py --market-regime
+  # 查看 31 只指数原始客观数据列表
+  python scripts/agent_radar.py --board index --limit 31
   # 按板块、关键度等条件筛选与排序
   python scripts/agent_radar.py --board etf --sort score --limit 10
   # 输出单标的 Layer 2 Markdown 全景图 / Layer 3 无损 JSON
