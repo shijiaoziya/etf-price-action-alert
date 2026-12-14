@@ -8,9 +8,6 @@ from numpy.lib.stride_tricks import sliding_window_view
 
 from src.price_action.swings import SwingPoint, compute_atr, format_bar_time, to_unix_ts
 
-# 2026-12-12 (#179): max consolidation box height / mid price per timeframe.
-ZONE_MAX_HEIGHT_PCT = {"1h": 0.05, "1d": 0.08, "1w": 0.14, "1M": 0.20}
-
 
 def _count_internal_reversals(
     win_h: np.ndarray,
@@ -67,9 +64,10 @@ def detect_consolidation_zones(
     """Identify ALL compact horizontal consolidation platforms (中枢平台) between two trend legs.
 
     2026-12-12 老板硬要求 (#179): platforms must be NARROW relative to the big move
-    (0.5..2.0 ATR trimmed box, <= 3.0 ATR full envelope, <= 16% / 22% of the 250-bar range,
-    height / mid capped per timeframe), no single bar range > 2.2 ATR or close jump > 1.8 ATR inside,
+    (0.5..2.0 ATR trimmed box, <= 3.0 ATR full envelope, <= 16% / 22% of the 250-bar range),
+    no single bar range > 2.2 ATR or close jump > 1.8 ATR inside,
     and every time-disjoint qualifying platform is kept (dedup by time overlap only, up to 10).
+    2026-12-14: removed hardcoded ZONE_MAX_HEIGHT_PCT absolute percentage cap in favor of pure ATR + 250-bar range normalization.
     """
     n = len(df)
     if timeframe == "1M":
@@ -78,7 +76,6 @@ def detect_consolidation_zones(
         min_w, max_w = (6, 28)
     else:
         min_w, max_w = (8, 60)
-    max_height_pct = ZONE_MAX_HEIGHT_PCT.get(timeframe, 0.08)
     if n < min_w + 3:
         return []
 
@@ -126,7 +123,6 @@ def detect_consolidation_zones(
             & (FS <= 3.0 * A_mean)
             & (FS <= max_span_full)
             & (MID > 0)
-            & (HT <= max_height_pct * np.maximum(MID, 1e-12))
             # No big candles / jumps inside a platform
             & ~np.any((H - Lw) > 2.2 * A_mean[:, None], axis=1)
             & ~np.any(np.abs(np.diff(C, axis=1)) > 1.8 * A_mean[:, None], axis=1)

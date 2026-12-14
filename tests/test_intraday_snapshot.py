@@ -308,7 +308,10 @@ def test_workflows_yaml_syntax_and_config() -> None:
     intraday_text = (ROOT_DIR / ".github" / "workflows" / "intraday_1h.yml").read_text(encoding="utf-8")
     intraday_wf = yaml.safe_load(intraday_text)
 
-    # daily_1530.yml: concurrency only on merge-and-deploy, no history_1d in extra-shard or extra-etfs-published
+    # daily_1530.yml: staggered off :30 peak, concurrency only on merge-and-deploy, no history_1d in extra-shard or extra-etfs-published
+    daily_on = daily_wf.get(True) or daily_wf.get("on")
+    daily_crons = [c["cron"] for c in daily_on["schedule"]]
+    assert daily_crons == ["32 7 * * 1-5"]
     assert "concurrency" not in daily_wf
     assert daily_wf["jobs"]["merge-and-deploy"]["concurrency"] == {
         "group": "pages",
@@ -336,10 +339,10 @@ def test_workflows_yaml_syntax_and_config() -> None:
     on_block = intraday_wf.get(True) or intraday_wf.get("on")
     crons = [c["cron"] for c in on_block["schedule"]]
     assert crons == [
-        "31,45 2 * * 1-5",
-        "31,45 3 * * 1-5",
-        "1,15,30 6 * * 1-5",
-        "1,15 7 * * 1-5",
+        "32,47 2 * * 1-5",
+        "32,47 3 * * 1-5",
+        "2,17,32 6 * * 1-5",
+        "2,17 7 * * 1-5",
     ]
     assert "workflow_dispatch" in on_block
     dispatch_inputs = on_block["workflow_dispatch"]["inputs"]

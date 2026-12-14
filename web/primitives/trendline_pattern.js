@@ -609,6 +609,7 @@
       this._zigzags = [];
       this._calcWindowStart = null;
       this._bars = [];
+      this._barsByTf = {};
       this._currentTf = '1d';
       this._opts = {
         showHsr: true,
@@ -652,6 +653,12 @@
       }
       this._calcWindowStart = (payload && (payload.calc_window_start_ts || payload.calc_window_start_time)) || null;
       this._bars = (payload && payload.bars) || [];
+      this._barsByTf = {
+        '1M': (payload && payload.monthlyBars) || [],
+        '1w': (payload && payload.weeklyBars) || [],
+        '1d': (payload && payload.dailyBars) || [],
+        '1h': (payload && payload.hourlyBars) || [],
+      };
       if (options) {
         this._opts = Object.assign({}, this._opts, options);
       }
@@ -869,6 +876,7 @@
           if (!this._opts.showMaLevel || (!lv.is_near_latest && !isFocused)) continue;
           const period = extractMaPeriod(lv);
           const maColor = MA_COLORS[period] || '#facc15';
+          let drewCurve = false;
           if (tf === this._currentTf && period && this._bars.length >= period) {
             const smaVals = computeSMAValues(this._bars, period);
             const pts = [];
@@ -889,8 +897,54 @@
                 isFocused,
                 alpha: catalogDimAll ? (isFocused ? 1.0 : 0.08) : 1.0,
               });
+              drewCurve = true;
             }
-          } else {
+          } else if (tf !== this._currentTf && period) {
+            const srcBars = this._barsByTf[tf] || [];
+            if (srcBars.length >= period) {
+              const smaVals = computeSMAValues(srcBars, period);
+              const pts = [];
+              let leftAnchor = null;
+              let rightAnchor = null;
+              for (let i = 0; i < srcBars.length; i++) {
+                if (smaVals[i] === null) continue;
+                const x = reg.resolveTimeToX(timeScale, srcBars[i].time, this._bars, chartWidth);
+                if (x === null || !Number.isFinite(x)) continue;
+                const y = this._series.priceToCoordinate(smaVals[i]);
+                if (y === null || !Number.isFinite(y)) continue;
+                if (x < -80) {
+                  leftAnchor = { x, y };
+                } else if (x > chartWidth + 80) {
+                  if (!rightAnchor) rightAnchor = { x, y };
+                  break;
+                } else {
+                  if (leftAnchor && pts.length === 0) {
+                    pts.push(leftAnchor);
+                    leftAnchor = null;
+                  }
+                  pts.push({ x, y });
+                }
+              }
+              if (pts.length === 0 && leftAnchor && rightAnchor) {
+                pts.push(leftAnchor, rightAnchor);
+              } else if (rightAnchor && pts.length > 0) {
+                pts.push(rightAnchor);
+              }
+              if (pts.length >= 2) {
+                maLines.push({
+                  level: lv,
+                  pts,
+                  y: null,
+                  color: maColor,
+                  lineWidth: isFocused ? Math.max(1.8, baseWidth + 0.5) : baseWidth,
+                  isFocused,
+                  alpha: catalogDimAll ? (isFocused ? 1.0 : 0.08) : (isFocused ? 1.0 : 0.65),
+                });
+                drewCurve = true;
+              }
+            }
+          }
+          if (!drewCurve) {
             const y = this._series.priceToCoordinate(lv.price_ref);
             if (y !== null) {
               maLines.push({

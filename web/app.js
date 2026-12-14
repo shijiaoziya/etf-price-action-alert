@@ -3110,6 +3110,9 @@
         }
       }
     }
+    if (catTf && tfs[catTf] && !tfs[catTf]._unpacked) {
+      unpackSymbolDetail(detail, catTf);
+    }
     const monthlyBars = (tfs['1M'] && tfs['1M']._unpacked && tfs['1M'].bars) || [];
     const weeklyBars = (tfs['1w'] && tfs['1w']._unpacked && tfs['1w'].bars) || [];
     const dailyBars = (tfs['1d'] && tfs['1d']._unpacked && tfs['1d'].bars) || [];

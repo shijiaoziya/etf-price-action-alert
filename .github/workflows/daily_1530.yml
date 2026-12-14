@@ -2,8 +2,8 @@ name: Daily 15:30 Multi-Board Price Action Radar
 
 on:
   schedule:
-    # UTC 07:30 = Asia/Shanghai 15:30 (Monday - Friday)
-    - cron: '30 7 * * 1-5'
+    # UTC 07:32 = Asia/Shanghai 15:32 (Monday - Friday, staggered off :30 peak)
+    - cron: '32 7 * * 1-5'
   workflow_dispatch:
 
 permissions:

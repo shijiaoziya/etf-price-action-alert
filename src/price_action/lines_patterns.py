@@ -876,7 +876,7 @@ def detect_rounding_top_bottom(
     """Detect rounding tops (圆弧顶) / bottoms (圆弧底) with a vectorized sliding quadratic fit.
 
     Gates: R^2 >= 0.72, max |residual| <= 2.2 * ATR, vertex u_v in [0.25, 0.75],
-    depth |y(u_v) - rim| >= max(2.2 * ATR, 4% of rim) with rim = left-rim fitted price (neckline),
+    depth |y(u_v) - rim| >= 2.2 * ATR with rim = left-rim fitted price (neckline),
     the right wing must already curve back toward the neckline (>= max(25% depth, 1 ATR)),
     a prior opposite trend must lead into the arc, and no later close may exceed the dome
     (trough) extreme by 0.5 * ATR.
@@ -931,7 +931,7 @@ def detect_rounding_top_bottom(
             & (max_res <= ROUNDING_MAX_RESID_ATR * win_atr)
             & (u_v >= ROUNDING_VERTEX_RANGE[0])
             & (u_v <= ROUNDING_VERTEX_RANGE[1])
-            & (depth >= np.maximum(2.2 * win_atr, 0.04 * np.abs(y0)))
+            & (depth >= 2.2 * win_atr)
             & (right_ret >= np.maximum(0.25 * depth, 1.0 * win_atr))
         )
         for k in np.flatnonzero(mask):
@@ -1173,7 +1173,7 @@ def detect_classic_patterns(
     2026-12-12 strict audit: height >= 2.0 * ATR for every reversal pattern, M/W tops (bottoms) must be
     independent swings >= 6 bars apart (4 on 1w/1M), H&S head must clear both shoulders by
     max(0.6 * ATR, 15% height) with balanced shoulders (time ratio 0.4..2.5), triple tops/bottoms
-    must be level within max(1.0 * ATR, 2%) and <= 35% of height.
+    must be level within 1.0 * ATR and <= 35% of height.
     """
     n = len(df)
     if n < 15:
@@ -1315,7 +1315,7 @@ def detect_classic_patterns(
                 min_h = min(p1.price, p3.price, p5.price)
                 tri_height = max_h - min(p2.price, p4.price)
                 if (
-                    max_h - min_h <= max(1.0 * local_atr, 0.02 * max_h)
+                    max_h - min_h <= 1.0 * local_atr
                     and max_h - min_h <= 0.35 * tri_height
                     and _balanced(p1.index, p3.index, p5.index)
                 ):
@@ -1406,7 +1406,7 @@ def detect_classic_patterns(
                 min_l = min(p1.price, p3.price, p5.price)
                 tri_height = max(p2.price, p4.price) - min_l
                 if (
-                    max_l - min_l <= max(1.0 * local_atr, 0.02 * max_l)
+                    max_l - min_l <= 1.0 * local_atr
                     and max_l - min_l <= 0.35 * tri_height
                     and _balanced(p1.index, p3.index, p5.index)
                 ):
@@ -1454,16 +1454,18 @@ def detect_classic_patterns(
         pts_seq = (pivots[i - 1], p1, p2, p3) if i >= 1 else (p1, p2, p3)
 
         if p1.kind == "high" and p2.kind == "low" and p3.kind == "high":
-            if p3.index - p1.index >= min_sep and abs(p1.price - p3.price) <= max(
-                1.0 * local_atr, 0.015 * p1.price
+            max_h = max(p1.price, p3.price)
+            height = max_h - p2.price
+            if (
+                p3.index - p1.index >= min_sep
+                and abs(p1.price - p3.price) <= 1.0 * local_atr
+                and abs(p1.price - p3.price) <= 0.35 * height
             ):
                 if np.any(closes[p3.index :] > p1.price + 0.5 * local_atr) or (
                     p3.index < n - 1 and np.any(closes[p3.index + 1 :] > max(p1.price, p3.price) + 0.5 * local_atr)
                 ):
                     continue
                 top_p = 0.5 * (p1.price + p3.price)
-                max_h = max(p1.price, p3.price)
-                height = max_h - p2.price
                 ok_leg, orig_idx, orig_price = (
                     _resolve_prior_trend_and_origin(p1.index, max_h, p2.price, height, p3.index - p1.index, local_atr, "bearish")
                     if height >= min_height_mult * local_atr
@@ -1496,16 +1498,18 @@ def detect_classic_patterns(
                         )
 
         elif p1.kind == "low" and p2.kind == "high" and p3.kind == "low":
-            if p3.index - p1.index >= min_sep and abs(p1.price - p3.price) <= max(
-                1.0 * local_atr, 0.015 * p1.price
+            min_l = min(p1.price, p3.price)
+            height = p2.price - min_l
+            if (
+                p3.index - p1.index >= min_sep
+                and abs(p1.price - p3.price) <= 1.0 * local_atr
+                and abs(p1.price - p3.price) <= 0.35 * height
             ):
                 if np.any(closes[p3.index :] < p1.price - 0.5 * local_atr) or (
                     p3.index < n - 1 and np.any(closes[p3.index + 1 :] < min(p1.price, p3.price) - 0.5 * local_atr)
                 ):
                     continue
                 bot_p = 0.5 * (p1.price + p3.price)
-                min_l = min(p1.price, p3.price)
-                height = p2.price - min_l
                 ok_leg, orig_idx, orig_price = (
                     _resolve_prior_trend_and_origin(p1.index, min_l, p2.price, height, p3.index - p1.index, local_atr, "bullish")
                     if height >= min_height_mult * local_atr
@@ -1544,16 +1548,17 @@ def detect_classic_patterns(
             idx_h2 = p2.index + 1 + rel_h2
             curr_high = float(highs[idx_h2])
             local_atr = max(float(atr_arr[idx_h2]), 1e-6)
+            max_h = max(p1.price, curr_high)
+            height = max_h - p2.price
             if (
                 idx_h2 >= n - 6
                 and idx_h2 - p1.index >= min_sep
-                and abs(curr_high - p1.price) <= max(1.0 * local_atr, 0.02 * p1.price)
-                and (max(p1.price, curr_high) - p2.price) >= min_height_mult * local_atr
+                and abs(curr_high - p1.price) <= 1.0 * local_atr
+                and abs(curr_high - p1.price) <= 0.35 * height
+                and height >= min_height_mult * local_atr
                 and latest_close <= p1.price + 0.5 * local_atr
                 and (idx_h2 == n - 1 or not np.any(closes[idx_h2 + 1 :] > max(p1.price, curr_high) + 0.5 * local_atr))
             ):
-                max_h = max(p1.price, curr_high)
-                height = max_h - p2.price
                 ok_leg, orig_idx, orig_price = _resolve_prior_trend_and_origin(
                     p1.index, max_h, p2.price, height, idx_h2 - p1.index, local_atr, "bearish"
                 )
@@ -1595,16 +1600,17 @@ def detect_classic_patterns(
             idx_l2 = p2.index + 1 + rel_l2
             curr_low = float(lows[idx_l2])
             local_atr = max(float(atr_arr[idx_l2]), 1e-6)
+            min_l = min(p1.price, curr_low)
+            height = p2.price - min_l
             if (
                 idx_l2 >= n - 6
                 and idx_l2 - p1.index >= min_sep
-                and abs(curr_low - p1.price) <= max(1.0 * local_atr, 0.02 * p1.price)
-                and (p2.price - min(p1.price, curr_low)) >= min_height_mult * local_atr
+                and abs(curr_low - p1.price) <= 1.0 * local_atr
+                and abs(curr_low - p1.price) <= 0.35 * height
+                and height >= min_height_mult * local_atr
                 and latest_close >= p1.price - 0.5 * local_atr
                 and (idx_l2 == n - 1 or not np.any(closes[idx_l2 + 1 :] < min(p1.price, curr_low) - 0.5 * local_atr))
             ):
-                min_l = min(p1.price, curr_low)
-                height = p2.price - min_l
                 ok_leg, orig_idx, orig_price = _resolve_prior_trend_and_origin(
                     p1.index, min_l, p2.price, height, idx_l2 - p1.index, local_atr, "bullish"
                 )
@@ -1657,7 +1663,7 @@ def detect_classic_patterns(
                 height = max_h - neck_p
                 if (
                     idx_h3 >= n - 6
-                    and max_h - min_h <= max(1.0 * local_atr, 0.02 * max_h)
+                    and max_h - min_h <= 1.0 * local_atr
                     and max_h - min_h <= 0.35 * height
                     and _balanced(tp1.index, tp3.index, idx_h3)
                     and height >= min_height_mult * local_atr
@@ -1711,7 +1717,7 @@ def detect_classic_patterns(
                 height = neck_p - min_l
                 if (
                     idx_l3 >= n - 6
-                    and max_l - min_l <= max(1.0 * local_atr, 0.02 * max_l)
+                    and max_l - min_l <= 1.0 * local_atr
                     and max_l - min_l <= 0.35 * height
                     and _balanced(tp1.index, tp3.index, idx_l3)
                     and height >= min_height_mult * local_atr
