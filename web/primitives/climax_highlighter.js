@@ -237,6 +237,13 @@
       if (this._requestUpdate) this._requestUpdate();
     }
 
+    setOptions(options) {
+      if (options) {
+        this._opts = Object.assign({}, this._opts, options);
+      }
+      if (this._requestUpdate) this._requestUpdate();
+    }
+
     updateAllViews() {
       const showClimax = Boolean(this._opts.showClimax);
       const showPatterns = this._opts.showCandlePatterns !== false;

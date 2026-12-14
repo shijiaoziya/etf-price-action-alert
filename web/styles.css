@@ -301,6 +301,35 @@ html, body {
   opacity: 0.85;
 }
 
+.snapshot-badge {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-root);
+  color: var(--text-secondary);
+  font-size: 11px;
+  line-height: 20px;
+  white-space: nowrap;
+  flex-shrink: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  user-select: none;
+}
+
+.snapshot-badge.is-intraday {
+  border-color: rgba(245, 158, 11, 0.55);
+  background: rgba(245, 158, 11, 0.14);
+  color: #fde68a;
+}
+
+.snapshot-badge.is-postclose {
+  border-color: rgba(148, 163, 184, 0.35);
+  background: rgba(148, 163, 184, 0.1);
+  color: var(--text-secondary);
+}
+
 /* 下拉菜单 */
 .dropdown-wrap {
   position: relative;

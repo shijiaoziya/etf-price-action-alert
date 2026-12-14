@@ -148,6 +148,15 @@ jobs:
           python -m src.pipeline.run_daily --merge-extra
           python -c "import json; d=json.load(open('web/data/etf_extra_index.json')); assert d['count'] > 0, 'etf_extra_index count is 0!'"
 
+      - name: Save extra ETFs cache for intraday runs
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            web/data/symbols_extra
+            web/data/etf_extra_index.json
+            web/data/history_1d
+          key: extra-etfs-published-${{ github.run_id }}
+
       - name: Commit updated THS fund flow history
         run: |
           git config user.name "github-actions[bot]"

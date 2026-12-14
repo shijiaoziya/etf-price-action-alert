@@ -8,7 +8,7 @@
 
 面向 **A 股全市场 ETF / 同花顺细分行业 / A·港·美及商品·海外主要指数** 的多周期价格行为学（Price Action）关键位雷达与纯静态极速看盘前端。
 
-👉 **在线体验直达**：**<https://shijiaoziya.github.io/etf-price-action-alert/>**（免安装、免开机，每个交易日北京时间 `15:30` 由 GitHub Actions 自动更新并发布）
+👉 **在线体验直达**：**<https://shijiaoziya.github.io/etf-price-action-alert/>**（免安装、免开机，每个交易日北京时间盘中 `4` 次 1h 快照 + `15:30` 盘后全量由 GitHub Actions 自动更新并发布）
 
 ---
 
@@ -51,15 +51,22 @@
 - **30 天本地记忆（`localStorage` 持久化）**：
   - 自动在浏览器 `localStorage` 保存用户偏好、按「标的 + 周期」记忆 K 线缩放/拖动视口（最多 **120 组**）、离线指标开关及手工画线，并采用 **30 天滑动有效期**自动延续活跃记忆；
   - 在顶栏 **「图层 ▾」** 菜单底部提供 **「恢复默认设置」** 按钮，支持一键清空并恢复初始配置。
-- **IndexedDB v2 + Service Worker 离线极速加速**：
+- **前端零阻塞性能架构（Web Worker + IndexedDB v2 + Service Worker）**：
   - 后端导出 `compact_v1` 紧凑打包格式（K 线 6 元组压缩 + 筹码分布 `shared_vp` 去重），日线主包保留近 400 根 K 线，更早历史按需从 `history_1d/` 懒加载；
-  - 前端结合 **IndexedDB v2** 持久化预热与 **Service Worker**（`web/sw.js`）缓存策略，实现静态托管下的秒开缓存与毫秒级标间切换。
-- **GitHub Pages + GitHub Actions 15:30 零成本自动化**：
-  - 采用 GitHub Pages 纯静态托管，每个交易日（周一至周五）北京时间 **15:30** 由 GitHub Actions 分三阶段自动执行并部署：
-    1. `core-boards`：拉取并计算核心三榜与库外非货币 ETF 清单；
-    2. `extra-etfs`（4 路矩阵分片并行）：并发分析全市场库外非货币 ETF；
-    3. `merge-and-deploy`：合并分片生成 `etf_extra_index.json`，校验体积后自动部署。
-  - 如需盘中手动重算，可在仓库 **Actions → Daily 15:30 Multi-Board Price Action Radar → Run workflow** 手动触发。
+  - **`web/cache_worker.js`** 在独立 Web Worker 线程后台下载、解析 `bundle_{board}.json` 并分片写入 **IndexedDB v2**，实现主线程零阻塞；
+  - **`web/indicators/offline_indicators.js`** 采用副图与 Series 原地复用机制，切换标的或周期时免于重复销毁重建；
+  - 悬停高亮 `setOptions` 与 144 格波段 VP 缓存解耦，保障高频鼠标交互与图形渲染丝滑响应；
+  - 顶栏状态徽标 **`#snapshotStatusBadge`** 实时展示盘中/收盘快照状态，配合 `data_version` 校验与 **`web/sw.js`** 缓存策略实现静态托管下的秒开与版本一致性。
+- **GitHub Pages + GitHub Actions 每日 4+1 次零成本自动化**：
+  - 采用 GitHub Pages 纯静态托管，每个交易日（周一至周五）北京时间自动执行 **4 次盘中快照 + 1 次盘后大检查**：
+    - **盘中 4 次 1h 快照**（`.github/workflows/intraday_1h.yml`，北京时间 `10:33` / `11:33` / `14:03` / `15:03`）：自动用 `1h` 合成当日 `1d / 1w / 1M` 快照并重算结构（`update_mode: "intraday"`、`snapshot_slot`: `10:30` / `11:30` / `14:00` / `15:00`），**绝不写入或污染 `data/ths_fund_flow_history.json`**；
+    - **`15:30` 盘后大检查**（`.github/workflows/daily_1530.yml`，`update_mode: "post_close"`、`snapshot_slot: "close"`）：分三阶段自动执行并部署：
+      1. `core-boards`：拉取并计算全量三板（120 ETF + 90 同花顺行业 + 31 指数）、库外非货币 ETF 清单及同花顺资金流日度归档；
+      2. `extra-etfs`（4 路矩阵分片并行）：并发分析全市场库外非货币 ETF；
+      3. `merge-and-deploy`：合并分片生成 `etf_extra_index.json`，校验体积后自动部署。
+  - **混合本机复盘就绪校验**：提供 `scripts/check_postclose_ready.py`，用于本机 Antigravity `15:30` 复盘辅助时校验 `latest_report.json` 中 `update_mode == "post_close"`（及 `trading_date` / `snapshot_slot` / `data_version`）；
+  - **`latest_report.json` 与 `bundle_{b}.json` 版本元数据**：均包含 `update_mode`（`intraday` / `post_close`）、`snapshot_slot`（`10:30` / `11:30` / `14:00` / `15:00` / `close`）与 `data_version`。
+  - 如需手动重算，可在仓库 **Actions** 中手动触发对应工作流（`workflow_dispatch`）。
 
 ---
 
@@ -147,9 +154,9 @@
 
 ### 2. 三层无损数据架构
 
-1. **Layer 1 · 全市场索引（`data/agent/universe_map.json`）**：覆盖全 **241** 只核心标的（120 ETF + 90 行业 + 31 指数），提供多周期趋势、6 档关键度、动量/反转多因子、资金流背离信号与相似走势聚类（AI 仅客观分析 ETF 与同花顺行业板块，31 只指数仅作原始数据展示），支持毫秒级初筛；
+1. **Layer 1 · 全市场索引（`data/agent/universe_map.json`）**：覆盖全 **241** 只核心标的（120 ETF + 90 行业 + 31 指数），提供多周期趋势、6 档关键度、动量/反转多因子、资金流背离信号与相似走势聚类（**AI 边界红线**：大盘/指数仅作客观原始数据供人类交易员研判，AI 严禁分析大盘、严禁贴防御/中性/进攻标签或给仓位建议，仅客观分析 ETF 与同花顺行业板块），支持毫秒级初筛；
 2. **Layer 2 · 单标的全景视图（`data/agent/charts/{id}.md`）**：241 份紧凑 Markdown 全景图，包含上下价位阶梯（`R3~R1` / `S1~S3`）、4 周期 ZigZag 结构链、筹码分布（VP）及最近 `20日 / 12周 / 8月 / 16小时` 紧凑 K 线（OHLCV + 量比 + 影线）；
-3. **Layer 3 · 原始无损明细（`data/symbols/{id}.json` + `data/history_1d/{id}.json` + `data/ths_fund_flow_history.json`）**：提供全量 `1M / 1w / 1d（近 400 根）/ 1h` K 线、完整 `key_levels`、`patterns`、`shared_vp`、更早期日线历史及同花顺 90 行业 30 日资金流快照。
+3. **Layer 3 · 原始无损明细（`data/latest_report.json` + `data/bundle_{b}.json` + `data/symbols/{id}.json` + `data/history_1d/{id}.json` + `data/ths_fund_flow_history.json`）**：提供全量 `1M / 1w / 1d（近 400 根）/ 1h` K 线、完整 `key_levels`、`patterns`、`shared_vp`、更早期日线历史、同花顺 90 行业 30 日资金流快照，以及 `update_mode`（`intraday` / `post_close`）、`snapshot_slot`（`10:30` / `11:30` / `14:00` / `15:00` / `close`）与 `data_version` 元数据。
 
 ### 3. 多模态纯净截屏直达与配套 CLI 工具
 
@@ -180,7 +187,8 @@
 ```text
 .
 ├── .github/workflows/
-│   └── daily_1530.yml          # GitHub Actions 交易日 15:30 三阶段自动化流水线
+│   ├── daily_1530.yml          # GitHub Actions 交易日 15:30 盘后三阶段自动化流水线
+│   └── intraday_1h.yml         # GitHub Actions 盘中 4 次 1h 快照（10:33/11:33/14:03/15:03）
 ├── config/
 │   ├── etf_universe.json       # 120 只核心低相关 ETF 列表
 │   ├── etf_extra_universe.json # 1,486 只库外全 A 股可投资非货币 ETF 列表
@@ -194,6 +202,7 @@
 │   └── TASK_SPEC.md            # 系统规格与设计说明
 ├── scripts/
 │   ├── agent_radar.py          # AI Agent 三层数据命令行筛选与全景导出工具
+│   ├── check_postclose_ready.py # 15:30 盘后快照就绪校验脚本（校验 update_mode == "post_close"）
 │   ├── launch_viewer.ps1       # 本地看盘服务启动脚本
 │   ├── register_task.ps1       # Windows 计划任务注册脚本（可选 15:30 本地定时）
 │   ├── render_agent_chart.py   # 无头 Playwright 纯净 K 线批量截屏工具（多模态用）
@@ -212,7 +221,7 @@
 │   ├── indicators/             # 离线指标计算
 │   ├── primitives/             # Lightweight Charts 自定义图层（水平区、斜线形态、筹码、极端PA高亮、手绘批注等）
 │   ├── vendor/                 # Lightweight Charts 独立运行时
-│   ├── app.js / index.html / styles.css / sw.js / manifest.webmanifest / icon.svg
+│   ├── app.js / cache_worker.js / index.html / styles.css / sw.js / manifest.webmanifest / icon.svg
 │   └── llms.txt                # AI Agent 标准数据层入口索引
 ├── LICENSE
 ├── requirements.txt

@@ -550,6 +550,13 @@
       if (this._requestUpdate) this._requestUpdate();
     }
 
+    setOptions(options) {
+      if (options) {
+        this._opts = Object.assign({}, this._opts, options);
+      }
+      if (this._requestUpdate) this._requestUpdate();
+    }
+
     updateAllViews() {
       if (!this._chart || !this._series) {
         this._renderData = { items: [] };

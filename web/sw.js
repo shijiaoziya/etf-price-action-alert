@@ -4,7 +4,7 @@
  * - 仅对静态外壳资源做 Cache-First + 后台 SWR 更新
  * - ./llms.txt、./data/* 及非静态资源请求全部直通放行
  */
-const CACHE_NAME = 'pa-alert-shell-v5';
+const CACHE_NAME = 'pa-alert-shell-v6';
 const PRECACHE_URLS = [
   './',
   './index.html',
@@ -12,6 +12,7 @@ const PRECACHE_URLS = [
   './icon.svg',
   './styles.css',
   './app.js',
+  './cache_worker.js',
   './vendor/lightweight-charts.standalone.production.js',
   './primitives/climax_highlighter.js',
   './primitives/horizontal_zone.js',
@@ -36,7 +37,7 @@ function isStaticShellAsset(url) {
   if (path.startsWith(scopePath + 'data/') || path === scopePath + 'llms.txt') return false;
   if (path === scopePath || path === scopePath + 'index.html') return true;
   if (path === scopePath + 'manifest.webmanifest' || path === scopePath + 'icon.svg') return true;
-  if (path === scopePath + 'styles.css' || path === scopePath + 'app.js') return true;
+  if (path === scopePath + 'styles.css' || path === scopePath + 'app.js' || path === scopePath + 'cache_worker.js') return true;
   if (path === scopePath + 'vendor/lightweight-charts.standalone.production.js') return true;
   if (path === scopePath + 'indicators/offline_indicators.js') return true;
   if (path.startsWith(scopePath + 'primitives/') && path.endsWith('.js')) return true;

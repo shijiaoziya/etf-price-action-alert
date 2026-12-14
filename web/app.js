@@ -65,9 +65,21 @@
         return await new Promise((resolve) => {
           try {
             const tx = db.transaction(['meta', 'symbols'], 'readwrite');
+            const metaStore = tx.objectStore('meta');
             tx.objectStore('symbols').clear();
-            tx.objectStore('meta').clear();
-            tx.objectStore('meta').put(versionKey, 'version');
+            const keysReq = metaStore.getAllKeys();
+            keysReq.onsuccess = () => {
+              const keys = keysReq.result || [];
+              for (const k of keys) {
+                if (typeof k === 'string' && k.startsWith('board_loaded_')) {
+                  metaStore.delete(k);
+                }
+              }
+              metaStore.put(versionKey, 'version');
+            };
+            keysReq.onerror = () => {
+              metaStore.put(versionKey, 'version');
+            };
             tx.oncomplete = () => resolve(true);
             tx.onerror = () => resolve(false);
           } catch (_) {
@@ -308,44 +320,20 @@
     return vp;
   }
 
-  function unpackSymbolDetail(raw) {
-    if (!raw || typeof raw !== 'object') return raw;
-    if (raw._unpacked) return raw;
-
-    const tfs = raw.timeframes;
-    if (!tfs || typeof tfs !== 'object') {
-      raw._unpacked = true;
-      return raw;
+  function unpackSingleTimeframe(tfKey, tfData, sharedVp) {
+    if (!tfData || typeof tfData !== 'object' || tfData._unpacked) return;
+    if (!Array.isArray(tfData.candle_patterns)) {
+      tfData.candle_patterns = [];
     }
-
-    const sharedVp = raw.shared_vp;
-    if (sharedVp && typeof sharedVp === 'object') {
-      if (Array.isArray(sharedVp.bins)) {
-        normalizeVpObj(sharedVp);
-      } else {
-        for (const v of Object.values(sharedVp)) {
-          normalizeVpObj(v);
-        }
-      }
+    if (sharedVp && !tfData.volume_profile) {
+      tfData.volume_profile = sharedVp[tfKey] !== undefined ? sharedVp[tfKey] : sharedVp;
     }
+    if (tfData.vp) normalizeVpObj(tfData.vp);
+    if (tfData.volume_profile) normalizeVpObj(tfData.volume_profile);
+    if (!tfData.vp && tfData.volume_profile) tfData.vp = tfData.volume_profile;
 
-    raw.skip_candle_patterns = Boolean(raw.skip_candle_patterns);
-    raw.underlying_benchmark = raw.underlying_benchmark || null;
-
-    for (const [tfKey, tfData] of Object.entries(tfs)) {
-      if (!tfData || typeof tfData !== 'object') continue;
-      if (!Array.isArray(tfData.candle_patterns)) {
-        tfData.candle_patterns = [];
-      }
-      if (sharedVp && !tfData.volume_profile) {
-        tfData.volume_profile = sharedVp[tfKey] !== undefined ? sharedVp[tfKey] : sharedVp;
-      }
-      if (tfData.vp) normalizeVpObj(tfData.vp);
-      if (tfData.volume_profile) normalizeVpObj(tfData.volume_profile);
-      if (!tfData.vp && tfData.volume_profile) tfData.vp = tfData.volume_profile;
-      const rawBars = tfData.bars;
-      if (!Array.isArray(rawBars)) continue;
-
+    const rawBars = tfData.bars;
+    if (Array.isArray(rawBars)) {
       let objBars = rawBars;
       if (rawBars.length > 0 && Array.isArray(rawBars[0])) {
         objBars = rawBars.map((b) => ({
@@ -370,6 +358,48 @@
       if (window.PALabelRegistry && window.PALabelRegistry.prepareBarsIndex) {
         window.PALabelRegistry.prepareBarsIndex(objBars);
       }
+    }
+
+    tfData._unpacked = true;
+  }
+
+  function unpackSymbolDetail(raw, targetTf) {
+    if (!raw || typeof raw !== 'object') return raw;
+    if (!targetTf && raw._unpacked) return raw;
+
+    const tfs = raw.timeframes;
+    if (!tfs || typeof tfs !== 'object') {
+      raw._metaUnpacked = true;
+      raw._unpacked = true;
+      return raw;
+    }
+
+    if (!raw._metaUnpacked) {
+      const sharedVp = raw.shared_vp;
+      if (sharedVp && typeof sharedVp === 'object') {
+        if (Array.isArray(sharedVp.bins)) {
+          normalizeVpObj(sharedVp);
+        } else {
+          for (const v of Object.values(sharedVp)) {
+            normalizeVpObj(v);
+          }
+        }
+      }
+      raw.skip_candle_patterns = Boolean(raw.skip_candle_patterns);
+      raw.underlying_benchmark = raw.underlying_benchmark || null;
+      raw._metaUnpacked = true;
+    }
+
+    const sharedVp = raw.shared_vp;
+    if (targetTf) {
+      if (tfs[targetTf]) {
+        unpackSingleTimeframe(targetTf, tfs[targetTf], sharedVp);
+      }
+      return raw;
+    }
+
+    for (const [tfKey, tfData] of Object.entries(tfs)) {
+      unpackSingleTimeframe(tfKey, tfData, sharedVp);
     }
 
     raw._unpacked = true;
@@ -626,6 +656,9 @@
     currentBars: [],
     resizeObserver: null,
     primRafPending: false,
+    focusRafPending: false,
+    _overlayCache: new Map(),
+    preloadDelayTimer: null,
     portraitHintDismissed: false,
     lastLayoutMode: null,
     userCollapsedInLandscape: false,
@@ -659,6 +692,7 @@
     layersBar: document.getElementById('layersBar'),
     indicatorBtn: document.getElementById('indicatorBtn'),
     indicatorMenu: document.getElementById('indicatorMenu'),
+    snapshotStatusBadge: document.getElementById('snapshotStatusBadge'),
     cacheStatusPill: document.getElementById('cacheStatusPill'),
     landscapeFullscreenBtn: document.getElementById('landscapeFullscreenBtn'),
     refreshBtn: document.getElementById('refreshBtn'),
@@ -1496,7 +1530,7 @@
         els.chartContainer.style.cursor = nextSet ? 'pointer' : 'default';
         if (!setsEqual(state.hoverFocusIds, nextSet)) {
           state.hoverFocusIds = nextSet;
-          refreshPrimitivesOnly();
+          updatePrimitivesFocusOnly();
         }
       });
     });
@@ -1505,7 +1539,7 @@
       if (els.ohlcHud) els.ohlcHud.classList.add('hidden');
       if (state.hoverFocusIds) {
         state.hoverFocusIds = null;
-        refreshPrimitivesOnly();
+        updatePrimitivesFocusOnly();
       }
       if (isPointerMode()) {
         els.chartContainer.style.cursor = 'default';
@@ -1965,47 +1999,128 @@
     els.cacheStatusPill.classList.remove('hidden');
   }
 
+  const CacheWorkerClient = (() => {
+    let worker = null;
+    let disabled = false;
+    const versionWaiters = [];
+    const boardWaiters = new Map();
+
+    function getWorker() {
+      if (disabled || typeof Worker === 'undefined') return null;
+      if (worker) return worker;
+      try {
+        worker = new Worker('./cache_worker.js');
+        worker.onmessage = (e) => {
+          const msg = e && e.data;
+          if (!msg || typeof msg !== 'object') return;
+          if (msg.type === 'versionSynced') {
+            while (versionWaiters.length > 0) {
+              const resolve = versionWaiters.shift();
+              resolve(msg);
+            }
+          } else if (msg.type === 'boardDone') {
+            const list = boardWaiters.get(msg.board);
+            if (list && list.length > 0) {
+              boardWaiters.delete(msg.board);
+              for (const resolve of list) resolve(msg);
+            }
+          }
+        };
+        worker.onerror = () => {
+          disabled = true;
+          worker = null;
+          while (versionWaiters.length > 0) {
+            const resolve = versionWaiters.shift();
+            resolve(null);
+          }
+          for (const [, list] of boardWaiters.entries()) {
+            for (const resolve of list) resolve(null);
+          }
+          boardWaiters.clear();
+        };
+        return worker;
+      } catch (_) {
+        disabled = true;
+        worker = null;
+        return null;
+      }
+    }
+
+    function syncVersion(versionKey) {
+      const w = getWorker();
+      if (!w) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        versionWaiters.push(resolve);
+        try {
+          w.postMessage({ type: 'syncVersion', versionKey });
+        } catch (_) {
+          const idx = versionWaiters.indexOf(resolve);
+          if (idx >= 0) versionWaiters.splice(idx, 1);
+          resolve(null);
+        }
+      });
+    }
+
+    function preloadBoard(board, url) {
+      const w = getWorker();
+      if (!w) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        const list = boardWaiters.get(board) || [];
+        list.push(resolve);
+        boardWaiters.set(board, list);
+        try {
+          w.postMessage({ type: 'preloadBoard', board, url });
+        } catch (_) {
+          const cur = boardWaiters.get(board) || [];
+          const idx = cur.indexOf(resolve);
+          if (idx >= 0) cur.splice(idx, 1);
+          resolve(null);
+        }
+      });
+    }
+
+    return {
+      isSupported: () => !disabled && typeof Worker !== 'undefined',
+      syncVersion,
+      preloadBoard,
+    };
+  })();
+
   function scheduleAllBoardsPreload(priorityBoard) {
     const ordered = priorityBoard && BOARD_PRELOAD_ORDER.includes(priorityBoard)
       ? [priorityBoard, ...BOARD_PRELOAD_ORDER.filter((b) => b !== priorityBoard)]
       : [...BOARD_PRELOAD_ORDER];
     state.preloadQueue = ordered.filter((b) => !state.loadedBoards.has(b));
     updateCacheStatusPill();
-    if (!state.preloadRunning && state.preloadQueue.length > 0) {
-      runPreloadQueue();
+    if (state.preloadRunning || state.preloadQueue.length === 0) return;
+
+    if (state.preloadDelayTimer) {
+      clearTimeout(state.preloadDelayTimer);
+      state.preloadDelayTimer = null;
     }
+    state.preloadDelayTimer = setTimeout(() => {
+      state.preloadDelayTimer = null;
+      const idleFn = window.requestIdleCallback
+        ? (cb) => window.requestIdleCallback(cb, { timeout: 1000 })
+        : (cb) => cb();
+      idleFn(() => {
+        if (!state.preloadRunning && state.preloadQueue.length > 0) {
+          runPreloadQueue();
+        }
+      });
+    }, 1500);
   }
 
   async function runPreloadQueue() {
     if (state.preloadRunning) return;
     state.preloadRunning = true;
-    const diskPromises = [];
     try {
       while (state.preloadQueue.length > 0) {
-        const firstBoard = state.preloadQueue.shift();
-        if (firstBoard && !state.loadedBoards.has(firstBoard)) {
-          state.activePreloadBoard = firstBoard;
-          updateCacheStatusPill();
-          await preloadBoardBundle(firstBoard, diskPromises);
-        }
-
-        const remaining = [];
-        while (state.preloadQueue.length > 0) {
-          const b = state.preloadQueue.shift();
-          if (b && !state.loadedBoards.has(b) && !remaining.includes(b)) {
-            remaining.push(b);
-          }
-        }
-        if (remaining.length > 0) {
-          state.activePreloadBoard = remaining[0];
-          updateCacheStatusPill();
-          await Promise.all(
-            remaining.map((b) => preloadBoardBundle(b, diskPromises))
-          );
-        }
-      }
-      if (diskPromises.length > 0) {
-        await Promise.all(diskPromises);
+        const board = state.preloadQueue.shift();
+        if (!board || state.loadedBoards.has(board)) continue;
+        state.activePreloadBoard = board;
+        updateCacheStatusPill();
+        await preloadBoardBundle(board);
       }
     } finally {
       state.activePreloadBoard = null;
@@ -2059,7 +2174,7 @@
     scheduleAllBoardsPreload(board);
   }
 
-  async function preloadBoardBundle(board, diskPromises) {
+  async function preloadBoardBundle(board) {
     if (!board || state.loadedBoards.has(board) || state.preloadingBoards.has(board)) return;
     state.preloadingBoards.add(board);
     try {
@@ -2071,7 +2186,19 @@
       }
 
       const ver = encodeURIComponent(state.cacheVersion || '');
-      const resp = await fetch(`./data/bundle_${board}.json?v=${ver}`, { cache: 'force-cache' });
+      const url = `./data/bundle_${board}.json?v=${ver}`;
+
+      if (CacheWorkerClient.isSupported()) {
+        const res = await CacheWorkerClient.preloadBoard(board, url);
+        if (res && !res.error) {
+          state.loadedBoards.add(board);
+          updateCacheStatusPill();
+          return;
+        }
+      }
+
+      // 降级方案：浏览器不支持 Worker 时在主线程分片入库（不常驻 rawDetailCache）
+      const resp = await fetch(url, { cache: 'force-cache' });
       if (!resp.ok) return;
       const bundle = await resp.json();
       const rawContainer = (bundle && bundle.items !== undefined)
@@ -2085,34 +2212,21 @@
       if (Array.isArray(rawContainer)) {
         for (const raw of rawContainer) {
           const id = raw && getItemId(raw);
-          if (id) {
-            entries.push([id, raw]);
-            if (!state.rawDetailCache.has(id)) {
-              state.rawDetailCache.set(id, raw);
-            }
-          }
+          if (id) entries.push([id, raw]);
         }
       } else {
         for (const [id, raw] of Object.entries(rawContainer)) {
           if (!id || !raw || typeof raw !== 'object') continue;
           entries.push([id, raw]);
-          if (!state.rawDetailCache.has(id)) {
-            state.rawDetailCache.set(id, raw);
-          }
         }
       }
-
-      state.loadedBoards.add(board);
-      updateCacheStatusPill();
 
       if (entries.length > 0) {
-        const writePromise = DiskCache.putSymbolsBatch(entries)
-          .then((ok) => (ok ? DiskCache.markBoardLoaded(board) : false))
-          .catch(() => false);
-        if (Array.isArray(diskPromises)) {
-          diskPromises.push(writePromise);
-        }
+        const ok = await DiskCache.putSymbolsBatch(entries);
+        if (ok) await DiskCache.markBoardLoaded(board);
       }
+      state.loadedBoards.add(board);
+      updateCacheStatusPill();
     } catch (_) {
       // 网络/缓存异常静默降级为单标的按需拉取
     } finally {
@@ -2160,14 +2274,40 @@
 
   function getReportVersion(data) {
     if (!data || typeof data !== 'object') return '';
-    return `${data.trading_date || ''}|${data.generated_at || ''}`;
+    if (data.data_version) return String(data.data_version);
+    return `${data.trading_date || ''}|${data.update_mode || 'post_close'}|${data.snapshot_slot || 'close'}|${data.generated_at || ''}`;
+  }
+
+  function renderSnapshotStatusBadge(report) {
+    const badge = els.snapshotStatusBadge;
+    if (!badge) return;
+    if (!report || typeof report !== 'object') {
+      badge.classList.add('hidden');
+      badge.classList.remove('is-intraday', 'is-postclose');
+      badge.textContent = '';
+      return;
+    }
+    if (report.update_mode === 'intraday') {
+      badge.textContent = `盘中快照 · ${report.snapshot_slot || ''}`;
+      badge.classList.remove('hidden', 'is-postclose');
+      badge.classList.add('is-intraday');
+    } else {
+      badge.textContent = `收盘定稿 · ${report.trading_date || ''}`;
+      badge.classList.remove('hidden', 'is-intraday');
+      badge.classList.add('is-postclose');
+    }
   }
 
   async function applyReportData(data, forceSymbolReload) {
     state.report = data;
+    state._overlayCache.clear();
+    renderSnapshotStatusBadge(data);
     const cacheVersion = getReportVersion(data);
     state.cacheVersion = cacheVersion;
-    await DiskCache.syncVersion(cacheVersion);
+    const workerRes = await CacheWorkerClient.syncVersion(cacheVersion);
+    if (!workerRes) {
+      await DiskCache.syncVersion(cacheVersion);
+    }
     DiskCache.putMeta('latest_report', data);
 
     state.items = getBoardItems(data, state.board);
@@ -2485,11 +2625,14 @@
 
     let showedLoading = false;
     try {
+      if (forceReload) {
+        state._overlayCache.clear();
+      }
       let detail = !forceReload ? state.symbolDetailCache.get(symbol) : null;
       if (!detail && !forceReload) {
         const rawMem = state.rawDetailCache.get(symbol);
         if (rawMem) {
-          detail = unpackSymbolDetail(rawMem);
+          detail = unpackSymbolDetail(rawMem, state.timeframe);
           state.symbolDetailCache.set(symbol, detail);
         }
       }
@@ -2497,8 +2640,7 @@
         const rawDisk = await DiskCache.getSymbol(symbol);
         if (seq !== state.selectSeq) return;
         if (rawDisk) {
-          state.rawDetailCache.set(symbol, rawDisk);
-          detail = unpackSymbolDetail(rawDisk);
+          detail = unpackSymbolDetail(rawDisk, state.timeframe);
           state.symbolDetailCache.set(symbol, detail);
         }
       }
@@ -2521,8 +2663,7 @@
         const rawNet = await resp.json();
         if (seq !== state.selectSeq) return;
         DiskCache.putSymbol(symbol, rawNet);
-        state.rawDetailCache.set(symbol, rawNet);
-        detail = unpackSymbolDetail(rawNet);
+        detail = unpackSymbolDetail(rawNet, state.timeframe);
         state.symbolDetailCache.set(symbol, detail);
       }
       if (seq !== state.selectSeq) return;
@@ -2531,15 +2672,15 @@
       renderCatalogDrawer();
       renderChartForTimeframe(detail, state.timeframe);
       const idleFn = window.requestIdleCallback || ((cb) => setTimeout(cb, 30));
-      idleFn(() => {
+      idleFn(async () => {
         if (seq !== state.selectSeq) return;
         const idx = state.filteredItems.findIndex((it) => getItemId(it) === symbol);
         if (idx >= 0 && idx + 1 < state.filteredItems.length) {
           const nextId = getItemId(state.filteredItems[idx + 1]);
           if (nextId && !state.symbolDetailCache.has(nextId)) {
-            const nextRaw = state.rawDetailCache.get(nextId);
-            if (nextRaw) {
-              state.symbolDetailCache.set(nextId, unpackSymbolDetail(nextRaw));
+            const nextRaw = state.rawDetailCache.get(nextId) || (await DiskCache.getSymbol(nextId));
+            if (nextRaw && seq === state.selectSeq && !state.symbolDetailCache.has(nextId)) {
+              state.symbolDetailCache.set(nextId, unpackSymbolDetail(nextRaw, state.timeframe));
             }
           }
         }
@@ -2820,6 +2961,9 @@
     const tfs = detail && detail.timeframes ? detail.timeframes : {};
     const curData = tfs[currentTf];
     if (!curData) return null;
+    if (!curData._unpacked) {
+      unpackSymbolDetail(detail, currentTf);
+    }
 
     const activeCatItem = getActiveCatalogItem();
     const catTf = activeCatItem && activeCatItem.timeframe ? activeCatItem.timeframe : null;
@@ -2840,6 +2984,7 @@
     for (const tfKey of allowedTfs) {
       const td = tfs[tfKey];
       if (!td) continue;
+      if (!td._unpacked) unpackSymbolDetail(detail, tfKey);
       for (const lv of td.key_levels || []) {
         combinedLevels.push(normLevelTimes(lv));
       }
@@ -2863,11 +3008,16 @@
     );
     for (const tfKey of zigzagTfs) {
       const td = tfs[tfKey];
+      if (td && !td._unpacked) unpackSymbolDetail(detail, tfKey);
       if (td && Array.isArray(td.zigzag) && td.zigzag.length > 0) {
         combinedZigzags.push({ tf: tfKey, points: td.zigzag.map(normPointTimes) });
       }
     }
 
+    const needClimax1d = state.overlays['1d'] || currentTf === '1d' || catTf === '1d';
+    if (needClimax1d && tfs['1d'] && !tfs['1d']._unpacked) {
+      unpackSymbolDetail(detail, '1d');
+    }
     const climaxData = (tfs['1d'] && tfs['1d'].climax_bars) || [];
     const candlePatternsRaw = Array.isArray(curData.candle_patterns) ? curData.candle_patterns : [];
     const skipCandlePatterns = Boolean(detail && detail.skip_candle_patterns);
@@ -2880,19 +3030,32 @@
       catTf !== currentTf &&
       activeCatItem &&
       activeCatItem.type === 'candle_pattern' &&
-      tfs[catTf] &&
-      Array.isArray(tfs[catTf].candle_patterns)
+      tfs[catTf]
     ) {
-      const extraCp = tfs[catTf].candle_patterns.map((cp) =>
-        normLevelTimes(Object.assign({}, cp, { timeframe: cp.timeframe || catTf }))
-      );
-      candlePatterns = candlePatterns.concat(extraCp);
+      if (!tfs[catTf]._unpacked) unpackSymbolDetail(detail, catTf);
+      if (Array.isArray(tfs[catTf].candle_patterns)) {
+        const extraCp = tfs[catTf].candle_patterns.map((cp) =>
+          normLevelTimes(Object.assign({}, cp, { timeframe: cp.timeframe || catTf }))
+        );
+        candlePatterns = candlePatterns.concat(extraCp);
+      }
     }
+
+    if (tfs['1w'] && tfs['1w'].vp) normalizeVpObj(tfs['1w'].vp);
+    if (tfs['1d'] && tfs['1d'].vp) normalizeVpObj(tfs['1d'].vp);
     const weeklyVp = (tfs['1w'] && tfs['1w'].vp) || (tfs['1d'] && tfs['1d'].vp) || curData.vp || null;
-    const monthlyBars = (tfs['1M'] && tfs['1M'].bars) || [];
-    const weeklyBars = (tfs['1w'] && tfs['1w'].bars) || [];
-    const dailyBars = (tfs['1d'] && tfs['1d'].bars) || [];
-    const hourlyBars = (tfs['1h'] && tfs['1h'].bars) || [];
+
+    if (state.selectedLeg) {
+      for (const tfKey of allTfKeys) {
+        if (tfs[tfKey] && !tfs[tfKey]._unpacked) {
+          unpackSymbolDetail(detail, tfKey);
+        }
+      }
+    }
+    const monthlyBars = (tfs['1M'] && tfs['1M']._unpacked && tfs['1M'].bars) || [];
+    const weeklyBars = (tfs['1w'] && tfs['1w']._unpacked && tfs['1w'].bars) || [];
+    const dailyBars = (tfs['1d'] && tfs['1d']._unpacked && tfs['1d'].bars) || [];
+    const hourlyBars = (tfs['1h'] && tfs['1h']._unpacked && tfs['1h'].bars) || [];
 
     return {
       currentTf,
@@ -3026,8 +3189,8 @@
       });
     }
 
-    if (!tfData._candles) {
-      unpackSymbolDetail(detail);
+    if (!tfData._unpacked || !tfData._candles) {
+      unpackSymbolDetail(detail, tf);
     }
     const bars = tfData.bars;
     state.currentBars = bars;
@@ -3062,19 +3225,7 @@
     refreshPrimitivesOnly();
   }
 
-  function refreshPrimitivesOnly() {
-    if (state.primRafPending) return;
-    state.primRafPending = true;
-    window.requestAnimationFrame(() => {
-      state.primRafPending = false;
-      const detail = state.symbolDetailCache.get(state.selectedSymbol);
-      if (!detail) return;
-      const payload = buildOverlayPayload(detail, state.timeframe);
-      updatePrimitives(payload);
-    });
-  }
-
-  function updatePrimitives(payload) {
+  function buildPrimitiveOptions() {
     const activeCatItem = getActiveCatalogItem();
     const opts = {
       showZigzag: state.layers.zigzag,
@@ -3111,6 +3262,54 @@
         opts.showPatterns = true;
       }
     }
+
+    return opts;
+  }
+
+  function updatePrimitivesFocusOnly() {
+    if (state.focusRafPending) return;
+    state.focusRafPending = true;
+    window.requestAnimationFrame(() => {
+      state.focusRafPending = false;
+      const opts = buildPrimitiveOptions();
+      if (state.primitives.zones && state.primitives.zones.setOptions) state.primitives.zones.setOptions(opts);
+      if (state.primitives.vp && state.primitives.vp.setOptions) state.primitives.vp.setOptions(opts);
+      if (state.primitives.trendlinePattern && state.primitives.trendlinePattern.setOptions) state.primitives.trendlinePattern.setOptions(opts);
+      if (state.primitives.climax && state.primitives.climax.setOptions) state.primitives.climax.setOptions(opts);
+    });
+  }
+
+  function refreshPrimitivesOnly() {
+    if (state.primRafPending) return;
+    state.primRafPending = true;
+    window.requestAnimationFrame(() => {
+      state.primRafPending = false;
+      const detail = state.symbolDetailCache.get(state.selectedSymbol);
+      if (!detail) return;
+      const activeCatItem = getActiveCatalogItem();
+      const catTf = activeCatItem && activeCatItem.timeframe
+        ? `${activeCatItem.timeframe}:${activeCatItem.type === 'candle_pattern' ? 'cp' : ''}`
+        : '';
+      const overlaysKey = ['1M', '1w', '1d', '1h'].map((k) => (state.overlays[k] ? '1' : '0')).join('');
+      const selectedLegKey = state.selectedLeg ? state.selectedLeg.id : '';
+      const cacheKey = `${state.selectedSymbol}|${state.timeframe}|${overlaysKey}|${catTf}|${selectedLegKey}`;
+      let payload = state._overlayCache.get(cacheKey);
+      if (!payload) {
+        payload = buildOverlayPayload(detail, state.timeframe);
+        if (payload) {
+          if (state._overlayCache.size >= 12) {
+            const firstKey = state._overlayCache.keys().next().value;
+            state._overlayCache.delete(firstKey);
+          }
+          state._overlayCache.set(cacheKey, payload);
+        }
+      }
+      updatePrimitives(payload);
+    });
+  }
+
+  function updatePrimitives(payload) {
+    const opts = buildPrimitiveOptions();
 
     const bars = (payload && payload.bars) || [];
     const keyLevels = (payload && payload.key_levels) || [];
@@ -3394,13 +3593,13 @@
         const item = Number.isFinite(idx) ? state._catalogItems[idx] : null;
         if (!item || isSameCatalogItem(item, state.catalogHoverItem)) return;
         state.catalogHoverItem = item;
-        refreshPrimitivesOnly();
+        updatePrimitivesFocusOnly();
       });
 
       els.catalogList.addEventListener('mouseleave', () => {
         if (!state.catalogHoverItem) return;
         state.catalogHoverItem = null;
-        refreshPrimitivesOnly();
+        updatePrimitivesFocusOnly();
       });
 
       els.catalogList.addEventListener('click', (e) => {

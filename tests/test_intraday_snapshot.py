@@ -1,0 +1,327 @@
+"""Tests for intraday 1h->1d/1w/1M snapshot synthesis, hfq alignment, fund-flow isolation, and workflows."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pandas as pd
+import pytest
+import yaml
+
+from scripts import check_postclose_ready
+from src.data import fetcher
+from src.data.cleaner import CANONICAL_COLUMNS, resample_monthly
+from src.pipeline import run_daily
+
+ROOT_DIR = Path(__file__).resolve().parents[1]
+
+
+def _make_1d_df(rows: list[tuple[str, float, float, float, float, float]], symbol: str = "510300") -> pd.DataFrame:
+    return pd.DataFrame(
+        [
+            {
+                "timestamp": pd.Timestamp(dt),
+                "symbol": symbol,
+                "open": o,
+                "high": h,
+                "low": l,
+                "close": c,
+                "volume": v,
+            }
+            for dt, o, h, l, c, v in rows
+        ],
+        columns=CANONICAL_COLUMNS,
+    )
+
+
+def _make_1h_df(rows: list[tuple[str, float, float, float, float, float]], symbol: str = "510300") -> pd.DataFrame:
+    return _make_1d_df(rows, symbol=symbol)
+
+
+def test_synthesize_intraday_daily_bar_ohlcv_conservation() -> None:
+    df_1h = _make_1h_df(
+        [
+            ("2026-12-11 14:00:00", 3.90, 3.95, 3.88, 3.92, 1000.0),
+            ("2026-12-14 10:30:00", 4.00, 4.10, 3.98, 4.05, 1200.0),
+            ("2026-12-14 11:30:00", 4.05, 4.15, 4.02, 4.12, 800.0),
+            ("2026-12-14 14:00:00", 4.12, 4.14, 3.95, 4.08, 1500.0),
+        ]
+    )
+    bar = fetcher.synthesize_intraday_daily_bar(df_1h, "2026-12-14", "510300")
+    assert len(bar) == 1
+    row = bar.iloc[0]
+    assert row["timestamp"] == pd.Timestamp("2026-12-14")
+    assert row["symbol"] == "510300"
+    assert row["open"] == pytest.approx(4.00)
+    assert row["high"] == pytest.approx(4.15)
+    assert row["low"] == pytest.approx(3.95)
+    assert row["close"] == pytest.approx(4.08)
+    assert row["volume"] == pytest.approx(3500.0)
+
+    empty_bar = fetcher.synthesize_intraday_daily_bar(df_1h, "2026-12-15", "510300")
+    assert empty_bar.empty
+    assert list(empty_bar.columns) == CANONICAL_COLUMNS
+
+
+def test_upsert_intraday_daily_snapshot_idempotent_and_resamples() -> None:
+    df_1d = _make_1d_df(
+        [
+            ("2026-12-10", 3.80, 3.86, 3.78, 3.85, 5000.0),
+            ("2026-12-11", 3.85, 3.92, 3.84, 3.90, 6000.0),
+        ]
+    )
+
+    # First intraday snapshot (10:30)
+    df_1h_1030 = _make_1h_df(
+        [
+            ("2026-12-14 10:30:00", 3.91, 3.96, 3.90, 3.95, 1000.0),
+        ]
+    )
+    snap1 = fetcher.upsert_intraday_daily_snapshot(df_1d, df_1h_1030, "510300")
+    assert len(snap1) == 3
+    assert snap1["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
+    assert snap1["close"].iloc[-1] == pytest.approx(3.95)
+
+    # Second intraday snapshot (11:30) on same date: idempotent replacement, no duplicate row
+    df_1h_1130 = _make_1h_df(
+        [
+            ("2026-12-14 10:30:00", 3.91, 3.96, 3.90, 3.95, 1000.0),
+            ("2026-12-14 11:30:00", 3.95, 4.02, 3.94, 4.01, 1500.0),
+        ]
+    )
+    snap2 = fetcher.upsert_intraday_daily_snapshot(snap1, df_1h_1130, "510300")
+    assert len(snap2) == 3
+    assert snap2["timestamp"].is_unique
+    assert snap2["open"].iloc[-1] == pytest.approx(3.91)
+    assert snap2["high"].iloc[-1] == pytest.approx(4.02)
+    assert snap2["low"].iloc[-1] == pytest.approx(3.90)
+    assert snap2["close"].iloc[-1] == pytest.approx(4.01)
+    assert snap2["volume"].iloc[-1] == pytest.approx(2500.0)
+
+    # Resample 1w and 1M from updated 1d
+    df_1w = fetcher._resample_daily_to_weekly(snap2, "510300")
+    assert df_1w["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
+    assert df_1w["close"].iloc[-1] == pytest.approx(4.01)
+
+    df_1M = resample_monthly(snap2)
+    assert df_1M["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
+    assert df_1M["open"].iloc[-1] == pytest.approx(3.80)
+    assert df_1M["high"].iloc[-1] == pytest.approx(4.02)
+    assert df_1M["low"].iloc[-1] == pytest.approx(3.78)
+    assert df_1M["close"].iloc[-1] == pytest.approx(4.01)
+    assert df_1M["volume"].iloc[-1] == pytest.approx(5000.0 + 6000.0 + 2500.0)
+
+
+def test_tencent_hourly_hfq_ffill_no_gap_on_today(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    # adj_series only knows up to 2026-12-11 (no 2026-12-14 yet)
+    adj_series = pd.Series(
+        [2.45, 2.50],
+        index=pd.DatetimeIndex(["2026-12-10", "2026-12-11"]),
+        dtype="float64",
+    )
+
+    fake_payload = {
+        "data": {
+            "sh510300": {
+                "m60": [
+                    ["202612141030", "4.00", "4.02", "4.04", "3.98", "1000"],
+                    ["202612141130", "4.02", "4.05", "4.06", "4.01", "1200"],
+                ]
+            }
+        }
+    }
+    monkeypatch.setattr(fetcher, "_request_json", lambda *args, **kwargs: fake_payload)
+
+    df_1h = fetcher._fetch_tencent_hourly_incremental(
+        "sh510300",
+        "510300",
+        adj_series,
+        cache_dir=tmp_path,
+    )
+    assert len(df_1h) == 2
+    # Must be multiplied by 2.50 (ffill), NOT 1.0 or NaN
+    assert df_1h["open"].iloc[0] == pytest.approx(4.00 * 2.50)
+    assert df_1h["close"].iloc[-1] == pytest.approx(4.05 * 2.50)
+
+    df_1d_hist = _make_1d_df([("2026-12-11", 9.80, 10.10, 9.75, 10.00, 5000.0)])
+    merged_1d = fetcher.upsert_intraday_daily_snapshot(df_1d_hist, df_1h, "510300")
+    assert merged_1d["close"].iloc[-1] == pytest.approx(4.05 * 2.50)
+
+
+def test_fetch_ths_industry_intraday_fallback_and_merge(monkeypatch: pytest.MonkeyPatch) -> None:
+    existing_1d = _make_1d_df(
+        [("2026-12-11", 1000.0, 1020.0, 990.0, 1010.0, 100000.0)],
+        symbol="sec_ths881121",
+    )
+
+    def fake_jsonp(url: str, timeout: int = 15, retries: int = 3) -> dict:
+        if "today.js" in url:
+            raise RuntimeError("today.js unavailable")
+        return {"data": "20261211,1000,1020,990,1010,100000,500;20261214,1012,1030,1008,1025,60000,300"}
+
+    monkeypatch.setattr(fetcher, "_request_ths_jsonp", fake_jsonp)
+    out = fetcher.fetch_ths_industry_intraday("881121", "sec_ths881121", existing_1d=existing_1d)
+    assert len(out) == 2
+    assert out["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
+    assert out["close"].iloc[-1] == pytest.approx(1025.0)
+
+    # Also test when today.js succeeds and overrides last.js for same date
+    def fake_jsonp_with_today(url: str, timeout: int = 15, retries: int = 3) -> dict:
+        if "today.js" in url:
+            return {"bk_881121": {"1": "20261214", "7": "1012", "8": "1035", "9": "1008", "11": "1032", "13": "75000"}}
+        return {"data": "20261214,1012,1030,1008,1025,60000,300"}
+
+    monkeypatch.setattr(fetcher, "_request_ths_jsonp", fake_jsonp_with_today)
+    out2 = fetcher.fetch_ths_industry_intraday("881121", "sec_ths881121", existing_1d=existing_1d)
+    assert len(out2) == 2
+    assert out2["close"].iloc[-1] == pytest.approx(1032.0)
+    assert out2["volume"].iloc[-1] == pytest.approx(75000.0)
+
+
+def test_detect_snapshot_slot() -> None:
+    tz_bj = timezone(timedelta(hours=8))
+    assert run_daily._detect_snapshot_slot(intraday=False) == "close"
+    assert run_daily._detect_snapshot_slot(intraday=True, explicit_slot="14:00") == "14:00"
+    assert run_daily._detect_snapshot_slot(intraday=True, now=datetime(2026, 12, 14, 10, 33, tzinfo=tz_bj)) == "10:30"
+    assert run_daily._detect_snapshot_slot(intraday=True, now=datetime(2026, 12, 14, 11, 33, tzinfo=tz_bj)) == "11:30"
+    assert run_daily._detect_snapshot_slot(intraday=True, now=datetime(2026, 12, 14, 14, 3, tzinfo=tz_bj)) == "14:00"
+    assert run_daily._detect_snapshot_slot(intraday=True, now=datetime(2026, 12, 14, 15, 3, tzinfo=tz_bj)) == "15:00"
+
+
+def test_attach_sector_fund_flow_persist_history_false_zero_file_change(tmp_path: Path) -> None:
+    history_path = tmp_path / "ths_fund_flow_history.json"
+    initial_payload = {
+        "updated_at": "2026-12-11 15:00:00",
+        "days": [
+            {
+                "date": "2026-12-11",
+                "items": [
+                    {
+                        "code": "881121",
+                        "name": "半导体",
+                        "net_1d": 12.5,
+                        "inflow_rank": 1,
+                        "outflow_rank": 1,
+                        "change_pct": 1.2,
+                        "norm_flow": 0.1,
+                        "norm_inflow_rank": 1,
+                        "norm_outflow_rank": 1,
+                        "sigma_60d": 1.5,
+                        "norm_ret_1d": 0.8,
+                        "norm_chg_rank": 1,
+                    }
+                ],
+            }
+        ],
+    }
+    history_path.write_text(json.dumps(initial_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    before_bytes = history_path.read_bytes()
+
+    sector_ranked = [
+        {
+            "id": "sec_ths881121",
+            "code": "881121",
+            "name": "半导体",
+            "latest_date": "2026-12-14",
+            "change_pct": 2.34,
+            "timeframes": {},
+        }
+    ]
+    fund_flow_payload = {
+        "updated_at": "2026-12-14 11:30:00",
+        "by_code": {
+            "881121": {
+                "net_1d": 18.0,
+                "inflow_1d": 50.0,
+                "outflow_1d": 32.0,
+                "lead_stock": "中芯国际",
+                "lead_pct": 4.5,
+            }
+        },
+        "by_name": {},
+    }
+
+    updated_at, hist_days = run_daily._attach_sector_fund_flow_and_signals(
+        sector_ranked,
+        fund_flow_payload,
+        history_path=history_path,
+        persist_history=False,
+    )
+    after_bytes = history_path.read_bytes()
+
+    assert before_bytes == after_bytes
+    assert updated_at == "2026-12-14 11:30:00"
+    assert hist_days == 2
+    assert sector_ranked[0]["fund_flow"]["net_1d"] == pytest.approx(18.0)
+    assert sector_ranked[0]["fund_flow"]["inflow_rank"] == 1
+
+
+def test_check_postclose_ready_cli(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    report_path = tmp_path / "latest_report.json"
+
+    report_path.write_text(
+        json.dumps(
+            {
+                "trading_date": "2026-12-14",
+                "update_mode": "intraday",
+                "snapshot_slot": "14:00",
+                "generated_at": "2026-12-14T14:05:00+08:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_intraday = check_postclose_ready.main(["--path", str(report_path), "--date", "2026-12-14"])
+    out_intraday = json.loads(capsys.readouterr().out)
+    assert rc_intraday == 1
+    assert out_intraday["ready"] is False
+
+    report_path.write_text(
+        json.dumps(
+            {
+                "trading_date": "2026-12-14",
+                "update_mode": "post_close",
+                "snapshot_slot": "close",
+                "generated_at": "2026-12-14T15:35:00+08:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    rc_ok = check_postclose_ready.main(["--path", str(report_path), "--date", "2026-12-14"])
+    out_ok = json.loads(capsys.readouterr().out)
+    assert rc_ok == 0
+    assert out_ok["ready"] is True
+
+    rc_wrong_date = check_postclose_ready.main(["--path", str(report_path), "--date", "2026-12-15"])
+    out_wrong_date = json.loads(capsys.readouterr().out)
+    assert rc_wrong_date == 1
+    assert out_wrong_date["ready"] is False
+
+
+def test_workflows_yaml_syntax_and_config() -> None:
+    daily_wf = yaml.safe_load((ROOT_DIR / ".github" / "workflows" / "daily_1530.yml").read_text(encoding="utf-8"))
+    intraday_text = (ROOT_DIR / ".github" / "workflows" / "intraday_1h.yml").read_text(encoding="utf-8")
+    intraday_wf = yaml.safe_load(intraday_text)
+
+    # daily_1530.yml saves extra-etfs-published-${{ github.run_id }} before Pages upload
+    merge_steps = daily_wf["jobs"]["merge-and-deploy"]["steps"]
+    save_steps = [s for s in merge_steps if s.get("uses") == "actions/cache/save@v4"]
+    assert len(save_steps) == 1
+    assert save_steps[0]["with"]["key"] == "extra-etfs-published-${{ github.run_id }}"
+    save_idx = merge_steps.index(save_steps[0])
+    upload_idx = next(i for i, s in enumerate(merge_steps) if s.get("uses") == "actions/upload-pages-artifact@v3")
+    assert save_idx < upload_idx
+
+    # intraday_1h.yml crons, permissions, concurrency, cache restore, no fund flow commit
+    on_block = intraday_wf.get(True) or intraday_wf.get("on")
+    crons = [c["cron"] for c in on_block["schedule"]]
+    assert crons == ["33 2 * * 1-5", "33 3 * * 1-5", "3 6 * * 1-5", "3 7 * * 1-5"]
+    assert "workflow_dispatch" in on_block
+    assert intraday_wf["concurrency"] == {"group": "pages", "cancel-in-progress": False}
+    assert intraday_wf["permissions"] == {"contents": "read", "pages": "write", "id-token": "write"}
+
+    intraday_steps = intraday_wf["jobs"]["intraday-update"]["steps"]
+    restore_steps = [s for s in intraday_steps if s.get("uses") == "actions/cache/restore@v4"]
+    assert len(restore_steps) == 2
+    assert "ths_fund_flow_history.json" not in intraday_text

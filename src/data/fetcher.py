@@ -37,6 +37,7 @@ FQKLINE_PROXY_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkl
 MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 THS_KLINE_LAST_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/last.js"
+THS_KLINE_TODAY_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/today.js"
 THS_KLINE_YEAR_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/{year}.js"
 DEFAULT_HISTORY_START = "1990-01-01"
 
@@ -447,6 +448,75 @@ def fetch_weekly(
     return pd.DataFrame(columns=CANONICAL_COLUMNS)
 
 
+def synthesize_intraday_daily_bar(
+    df_1h: pd.DataFrame,
+    target_date: pd.Timestamp | str,
+    symbol: str,
+) -> pd.DataFrame:
+    """Synthesize a single canonical 1d OHLCV bar from 1h bars on target_date."""
+    if df_1h is None or df_1h.empty:
+        return pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    target_ts = pd.Timestamp(target_date).normalize()
+    if pd.isna(target_ts):
+        return pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    work = df_1h.copy()
+    work["timestamp"] = pd.to_datetime(work["timestamp"], errors="coerce")
+    work = work.dropna(subset=["timestamp"])
+    day_df = work.loc[work["timestamp"].dt.normalize() == target_ts].sort_values("timestamp", kind="mergesort")
+    if day_df.empty:
+        return pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    bar = {
+        "timestamp": target_ts,
+        "symbol": str(symbol),
+        "open": float(day_df["open"].iloc[0]),
+        "high": float(day_df["high"].max()),
+        "low": float(day_df["low"].min()),
+        "close": float(day_df["close"].iloc[-1]),
+        "volume": float(day_df["volume"].sum()),
+    }
+    return pd.DataFrame([bar], columns=CANONICAL_COLUMNS)
+
+
+def upsert_intraday_daily_snapshot(
+    df_1d: pd.DataFrame,
+    df_1h: pd.DataFrame,
+    symbol: str,
+) -> pd.DataFrame:
+    """Upsert today's 1d bar synthesized from 1h bars into df_1d and return cleaned 1d DataFrame."""
+    if df_1h is None or df_1h.empty:
+        return df_1d if df_1d is not None else pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    ts_1h = pd.to_datetime(df_1h["timestamp"], errors="coerce").dropna()
+    if ts_1h.empty:
+        return df_1d if df_1d is not None else pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    latest_1h_date = ts_1h.max().normalize()
+    base_1d = df_1d.copy() if df_1d is not None and not df_1d.empty else pd.DataFrame(columns=CANONICAL_COLUMNS)
+    if not base_1d.empty:
+        base_1d["timestamp"] = pd.to_datetime(base_1d["timestamp"], errors="coerce")
+        base_1d = base_1d.dropna(subset=["timestamp"])
+
+    if not base_1d.empty:
+        latest_1d_date = base_1d["timestamp"].max().normalize()
+        if latest_1h_date < latest_1d_date:
+            return df_1d
+
+    snap_bar = synthesize_intraday_daily_bar(df_1h, latest_1h_date, symbol)
+    if snap_bar.empty:
+        return df_1d if df_1d is not None else pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+    if not base_1d.empty:
+        base_1d = base_1d.loc[base_1d["timestamp"].dt.normalize() != latest_1h_date]
+        combined = pd.concat([base_1d[CANONICAL_COLUMNS], snap_bar], ignore_index=True)
+    else:
+        combined = snap_bar
+
+    return clean_ohlcv(combined, symbol, timeframe="1d")
+
+
 def _fetch_tencent_hourly_incremental(
     query_symbol: str,
     cache_id: str,
@@ -468,13 +538,18 @@ def _fetch_tencent_hourly_incremental(
     clean_new = clean_ohlcv(raw_h, cache_id, timeframe="1h")
 
     if not clean_new.empty and not adj_series.empty:
-        bar_dates = pd.DatetimeIndex(clean_new["timestamp"].dt.normalize())
-        aligned_factors = adj_series.reindex(bar_dates, method="ffill")
-        if aligned_factors.isna().any():
-            aligned_factors = aligned_factors.bfill().fillna(1.0)
-        factors = aligned_factors.to_numpy(dtype="float64")
-        for col in ("open", "high", "low", "close"):
-            clean_new[col] = (clean_new[col].to_numpy(dtype="float64") * factors).astype("float64")
+        adj_clean = adj_series.dropna().copy()
+        adj_clean.index = pd.DatetimeIndex(adj_clean.index).normalize()
+        adj_clean = adj_clean.sort_index()
+        adj_clean = adj_clean[~adj_clean.index.duplicated(keep="last")]
+        if not adj_clean.empty:
+            bar_dates = pd.DatetimeIndex(clean_new["timestamp"].dt.normalize())
+            aligned_factors = adj_clean.reindex(bar_dates, method="ffill")
+            if aligned_factors.isna().any():
+                aligned_factors = aligned_factors.bfill().fillna(1.0)
+            factors = aligned_factors.to_numpy(dtype="float64")
+            for col in ("open", "high", "low", "close"):
+                clean_new[col] = (clean_new[col].to_numpy(dtype="float64") * factors).astype("float64")
 
     existing = load_ohlcv(cache_id, "1h", cache_dir=cache_dir)
     if existing is not None and not existing.empty:
@@ -632,6 +707,90 @@ def fetch_ths_industry_daily(
     merged = pd.merge(clean_df, amt_df, on="timestamp", how="left")
     merged["amount"] = merged["amount"].fillna(0.0).astype("float64")
     return merged[cols_with_amt].reset_index(drop=True)
+
+
+def _parse_ths_today_payload(payload: dict[str, Any], ths_code: str, cache_id: str) -> list[dict[str, Any]]:
+    """Best-effort parse of THS today.js JSONP payload into kline records."""
+    if not isinstance(payload, dict) or not payload:
+        return []
+    if payload.get("data"):
+        return _parse_ths_kline_data(str(payload["data"]), cache_id)
+
+    candidate = payload.get(f"bk_{ths_code}") or payload.get(ths_code)
+    if not isinstance(candidate, dict):
+        for val in payload.values():
+            if isinstance(val, dict) and "1" in val and "11" in val:
+                candidate = val
+                break
+    if not isinstance(candidate, dict):
+        return []
+
+    dt_str = str(candidate.get("1") or "").strip()
+    ts = pd.to_datetime(dt_str, format="%Y%m%d", errors="coerce")
+    if pd.isna(ts):
+        ts = pd.to_datetime(dt_str, errors="coerce")
+    if pd.isna(ts):
+        return []
+
+    o = candidate.get("7")
+    h = candidate.get("8")
+    l_val = candidate.get("9")
+    c = candidate.get("11")
+    v = candidate.get("13")
+    if any(x is None or str(x).strip() == "" for x in (o, h, l_val, c, v)):
+        return []
+
+    return [
+        {
+            "timestamp": ts,
+            "symbol": cache_id,
+            "open": o,
+            "high": h,
+            "low": l_val,
+            "close": c,
+            "volume": v,
+        }
+    ]
+
+
+def fetch_ths_industry_intraday(
+    ths_code: str,
+    cache_id: str,
+    existing_1d: pd.DataFrame | None,
+    timeout: int = 15,
+    retries: int = 3,
+) -> pd.DataFrame:
+    """Fetch intraday THS industry daily bar (last.js + optional today.js) and merge with existing_1d."""
+    if existing_1d is None or existing_1d.empty:
+        return fetch_ths_industry_daily(ths_code, cache_id, timeout=timeout, retries=retries)
+
+    records: list[dict[str, Any]] = []
+    last_payload = _request_ths_jsonp(
+        THS_KLINE_LAST_URL.format(ths_code=ths_code),
+        timeout=timeout,
+        retries=retries,
+    )
+    if last_payload.get("data"):
+        records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
+
+    try:
+        today_payload = _request_ths_jsonp(
+            THS_KLINE_TODAY_URL.format(ths_code=ths_code),
+            timeout=timeout,
+            retries=1,
+        )
+        today_records = _parse_ths_today_payload(today_payload, ths_code, cache_id)
+        if today_records:
+            records.extend(today_records)
+    except Exception as exc:
+        logger.debug("THS today.js fallback to last.js for %s (%s): %s", cache_id, ths_code, exc)
+
+    if not records:
+        return clean_ohlcv(existing_1d[CANONICAL_COLUMNS], cache_id, timeframe="1d")
+
+    new_df = pd.DataFrame(records)[CANONICAL_COLUMNS]
+    combined = pd.concat([existing_1d[CANONICAL_COLUMNS], new_df], ignore_index=True)
+    return clean_ohlcv(combined, cache_id, timeframe="1d")
 
 
 def _parse_cn_amount_yi(val: Any) -> float | None:
@@ -1102,6 +1261,90 @@ def fetch_ths_industry_daily(
     return merged[cols_with_amt].reset_index(drop=True)
 
 
+def _parse_ths_today_payload(payload: dict[str, Any], ths_code: str, cache_id: str) -> list[dict[str, Any]]:
+    """Best-effort parse of THS today.js JSONP payload into kline records."""
+    if not isinstance(payload, dict) or not payload:
+        return []
+    if payload.get("data"):
+        return _parse_ths_kline_data(str(payload["data"]), cache_id)
+
+    candidate = payload.get(f"bk_{ths_code}") or payload.get(ths_code)
+    if not isinstance(candidate, dict):
+        for val in payload.values():
+            if isinstance(val, dict) and "1" in val and "11" in val:
+                candidate = val
+                break
+    if not isinstance(candidate, dict):
+        return []
+
+    dt_str = str(candidate.get("1") or "").strip()
+    ts = pd.to_datetime(dt_str, format="%Y%m%d", errors="coerce")
+    if pd.isna(ts):
+        ts = pd.to_datetime(dt_str, errors="coerce")
+    if pd.isna(ts):
+        return []
+
+    o = candidate.get("7")
+    h = candidate.get("8")
+    l_val = candidate.get("9")
+    c = candidate.get("11")
+    v = candidate.get("13")
+    if any(x is None or str(x).strip() == "" for x in (o, h, l_val, c, v)):
+        return []
+
+    return [
+        {
+            "timestamp": ts,
+            "symbol": cache_id,
+            "open": o,
+            "high": h,
+            "low": l_val,
+            "close": c,
+            "volume": v,
+        }
+    ]
+
+
+def fetch_ths_industry_intraday(
+    ths_code: str,
+    cache_id: str,
+    existing_1d: pd.DataFrame | None,
+    timeout: int = 15,
+    retries: int = 3,
+) -> pd.DataFrame:
+    """Fetch intraday THS industry daily bar (last.js + optional today.js) and merge with existing_1d."""
+    if existing_1d is None or existing_1d.empty:
+        return fetch_ths_industry_daily(ths_code, cache_id, timeout=timeout, retries=retries)
+
+    records: list[dict[str, Any]] = []
+    last_payload = _request_ths_jsonp(
+        THS_KLINE_LAST_URL.format(ths_code=ths_code),
+        timeout=timeout,
+        retries=retries,
+    )
+    if last_payload.get("data"):
+        records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
+
+    try:
+        today_payload = _request_ths_jsonp(
+            THS_KLINE_TODAY_URL.format(ths_code=ths_code),
+            timeout=timeout,
+            retries=1,
+        )
+        today_records = _parse_ths_today_payload(today_payload, ths_code, cache_id)
+        if today_records:
+            records.extend(today_records)
+    except Exception as exc:
+        logger.debug("THS today.js fallback to last.js for %s (%s): %s", cache_id, ths_code, exc)
+
+    if not records:
+        return clean_ohlcv(existing_1d[CANONICAL_COLUMNS], cache_id, timeframe="1d")
+
+    new_df = pd.DataFrame(records)[CANONICAL_COLUMNS]
+    combined = pd.concat([existing_1d[CANONICAL_COLUMNS], new_df], ignore_index=True)
+    return clean_ohlcv(combined, cache_id, timeframe="1d")
+
+
 def _parse_cn_amount_yi(val: Any) -> float | None:
     """Convert Chinese monetary string (e.g. '12.34亿', '-5600万') or number into float in 亿元."""
     if val is None:
@@ -1278,6 +1521,7 @@ def process_one_item(
     timeout: int = 15,
     retries: int = 3,
     full_history: bool = False,
+    intraday: bool = False,
 ) -> dict[str, Any]:
     """Fetch, clean, validate, and cache 1d, 1w, and 1h data for an ETF, sector, or index item."""
     cache_id = str(item.get("id") or item["symbol"])
@@ -1302,6 +1546,7 @@ def process_one_item(
         "error": None,
     }
     try:
+        existing_1d: pd.DataFrame | None = None
         if not full_history:
             existing_1d = load_ohlcv(cache_id, "1d", cache_dir=cache_dir)
             if existing_1d is not None and len(existing_1d) >= 2:
@@ -1319,6 +1564,7 @@ def process_one_item(
                     ):
                         if candidate.exists():
                             candidate.unlink()
+                    existing_1d = None
                     full_history = True
 
         df_1d = pd.DataFrame(columns=CANONICAL_COLUMNS)
@@ -1331,12 +1577,21 @@ def process_one_item(
                 or item.get("ths_code")
                 or str(cache_id).removeprefix("sec_ths")
             )
-            df_1d_full = fetch_ths_industry_daily(
-                ths_code,
-                cache_id,
-                timeout=timeout,
-                retries=retries,
-            )
+            if intraday:
+                df_1d_full = fetch_ths_industry_intraday(
+                    ths_code,
+                    cache_id,
+                    existing_1d=existing_1d,
+                    timeout=timeout,
+                    retries=retries,
+                )
+            else:
+                df_1d_full = fetch_ths_industry_daily(
+                    ths_code,
+                    cache_id,
+                    timeout=timeout,
+                    retries=retries,
+                )
             df_1d = df_1d_full[CANONICAL_COLUMNS].copy()
             save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
             df_1M = resample_monthly(df_1d)
@@ -1366,13 +1621,6 @@ def process_one_item(
                     retries=retries,
                 )
 
-            save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
-            df_1M = resample_monthly(df_1d)
-            if not df_1M.empty:
-                save_ohlcv(df_1M, cache_id, "1M", cache_dir=cache_dir)
-            df_1w = _resample_daily_to_weekly(df_1d, cache_id)
-            save_ohlcv(df_1w, cache_id, "1w", cache_dir=cache_dir)
-
             try:
                 df_1h = fetch_yahoo_hourly_incremental(
                     yahoo_sym, cache_id, cache_dir=cache_dir, range_str="3mo", timeout=timeout, retries=retries
@@ -1387,6 +1635,16 @@ def process_one_item(
                 save_ohlcv(df_1h, cache_id, "1h", cache_dir=cache_dir)
             elif not allow_empty_1h:
                 raise ValueError(f"{cache_id} [1h]: empty OHLCV DataFrame")
+
+            if intraday and not df_1h.empty:
+                df_1d = upsert_intraday_daily_snapshot(df_1d, df_1h, cache_id)
+
+            save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
+            df_1M = resample_monthly(df_1d)
+            if not df_1M.empty:
+                save_ohlcv(df_1M, cache_id, "1M", cache_dir=cache_dir)
+            df_1w = _resample_daily_to_weekly(df_1d, cache_id)
+            save_ohlcv(df_1w, cache_id, "1w", cache_dir=cache_dir)
         else:
             query_sym = str(
                 item.get("query_symbol")
@@ -1402,13 +1660,6 @@ def process_one_item(
                 timeout=timeout,
                 retries=retries,
             )
-            save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
-            df_1M = resample_monthly(df_1d)
-            if not df_1M.empty:
-                save_ohlcv(df_1M, cache_id, "1M", cache_dir=cache_dir)
-
-            df_1w = _resample_daily_to_weekly(df_1d, cache_id)
-            save_ohlcv(df_1w, cache_id, "1w", cache_dir=cache_dir)
 
             df_1h = _fetch_tencent_hourly_incremental(
                 query_sym,
@@ -1438,6 +1689,17 @@ def process_one_item(
                 save_ohlcv(df_1h, cache_id, "1h", cache_dir=cache_dir)
             elif not allow_empty_1h:
                 raise ValueError(f"{cache_id} [1h]: empty OHLCV DataFrame")
+
+            if intraday and not df_1h.empty:
+                df_1d = upsert_intraday_daily_snapshot(df_1d, df_1h, cache_id)
+
+            save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
+            df_1M = resample_monthly(df_1d)
+            if not df_1M.empty:
+                save_ohlcv(df_1M, cache_id, "1M", cache_dir=cache_dir)
+
+            df_1w = _resample_daily_to_weekly(df_1d, cache_id)
+            save_ohlcv(df_1w, cache_id, "1w", cache_dir=cache_dir)
 
         result["ok"] = True
         result["1M_bars"] = len(df_1M)
@@ -1484,6 +1746,7 @@ def _fetch_items_concurrently(
     full_history: bool = False,
     max_workers: int | None = None,
     cache_dir: Path | str | None = None,
+    intraday: bool = False,
 ) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache a list of normalized board items."""
     settings = _load_settings()
@@ -1509,6 +1772,7 @@ def _fetch_items_concurrently(
                 timeout,
                 retries,
                 full_history,
+                intraday,
             ): item
             for item in items
         }
@@ -1524,6 +1788,7 @@ def fetch_board(
     board: str,
     symbols: list[str] | None = None,
     full_history: bool = False,
+    intraday: bool = False,
 ) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache all items in a given board ('etf', 'sector', 'index')."""
     items = load_board_universe(board)
@@ -1533,22 +1798,24 @@ def fetch_board(
             it for it in items
             if it.get("id") in sym_set or it.get("symbol") in sym_set or it.get("code") in sym_set
         ]
-    return _fetch_items_concurrently(items, full_history=full_history)
+    return _fetch_items_concurrently(items, full_history=full_history, intraday=intraday)
 
 
 def fetch_all_boards(
     boards: list[str] | None = None,
     full_history: bool = False,
+    intraday: bool = False,
 ) -> dict[str, list[dict[str, Any]]]:
     """Fetch all requested boards (defaults to etf, sector, index)."""
     selected = boards if boards is not None else get_board_names()
-    return {b: fetch_board(b, full_history=full_history) for b in selected}
+    return {b: fetch_board(b, full_history=full_history, intraday=intraday) for b in selected}
 
 
 def fetch_all(
     universe_path: Path | str = DEFAULT_UNIVERSE_PATH,
     symbols: list[str] | None = None,
     full_history: bool = False,
+    intraday: bool = False,
 ) -> list[dict[str, Any]]:
     """Concurrently fetch, clean, and cache all ETFs in the universe."""
     etfs = load_universe(universe_path)
@@ -1564,7 +1831,7 @@ def fetch_all(
     if symbols:
         sym_set = set(symbols)
         items = [e for e in items if e["symbol"] in sym_set or e["id"] in sym_set]
-    return _fetch_items_concurrently(items, full_history=full_history)
+    return _fetch_items_concurrently(items, full_history=full_history, intraday=intraday)
 
 
 def fetch_extra_etfs(

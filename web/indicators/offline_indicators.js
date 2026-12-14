@@ -225,6 +225,15 @@
         kdj: false,
       };
       this._seriesMap = new Map(); // indicatorKey -> series[]
+      this._builtSignature = null;
+    }
+
+    _computeSignature(bars) {
+      if (!bars || bars.length === 0) return null;
+      const timeKind = typeof bars[0].time === 'number' ? 'num' : 'str';
+      const keys = ['ma', 'boll', 'vwap', 'supertrend', 'vol', 'macd', 'rsi', 'kdj'];
+      const flags = keys.map((k) => (this._enabled[k] ? '1' : '0')).join('');
+      return `${timeKind}|${flags}`;
     }
 
     getEnabled() {
@@ -253,7 +262,111 @@
 
     setBars(bars) {
       this._bars = bars || [];
+      const sig = this._computeSignature(this._bars);
+      if (this._bars.length > 0 && this._seriesMap.size > 0 && sig && sig === this._builtSignature) {
+        this._updateSeriesInPlace(this._bars);
+        return;
+      }
       this.rebuild();
+    }
+
+    _updateSeriesInPlace(bars) {
+      const closes = bars.map((b) => Number(b.close));
+
+      if (this._enabled.ma) {
+        const list = this._seriesMap.get('ma');
+        const periods = [5, 10, 20, 60, 120];
+        if (list && list.length === periods.length) {
+          for (let i = 0; i < periods.length; i++) {
+            list[i].setData(toSeriesData(bars, calcSMA(closes, periods[i])));
+          }
+        }
+      }
+
+      if (this._enabled.boll) {
+        const list = this._seriesMap.get('boll');
+        if (list && list.length === 3) {
+          const b = calcBOLL(closes, 20, 2);
+          list[0].setData(toSeriesData(bars, b.upper));
+          list[1].setData(toSeriesData(bars, b.mid));
+          list[2].setData(toSeriesData(bars, b.lower));
+        }
+      }
+
+      if (this._enabled.vwap) {
+        const list = this._seriesMap.get('vwap');
+        if (list && list.length === 1) {
+          list[0].setData(toSeriesData(bars, calcVWAP(bars)));
+        }
+      }
+
+      if (this._enabled.supertrend) {
+        const list = this._seriesMap.get('supertrend');
+        if (list && list.length === 1) {
+          const st = calcSuperTrend(bars, 10, 3);
+          const stData = [];
+          for (let i = 0; i < bars.length; i++) {
+            if (st.values[i] !== null) {
+              stData.push({
+                time: bars[i].time,
+                value: st.values[i],
+                color: st.dir[i] === 1 ? '#26a69a' : '#ef5350',
+              });
+            }
+          }
+          list[0].setData(stData);
+        }
+      }
+
+      if (this._enabled.vol) {
+        const list = this._seriesMap.get('vol');
+        if (list && list.length === 1) {
+          list[0].setData(
+            bars.map((b) => ({
+              time: b.time,
+              value: Number(b.volume || 0),
+              color: Number(b.close) >= Number(b.open) ? 'rgba(239, 83, 80, 0.42)' : 'rgba(38, 166, 154, 0.42)',
+            }))
+          );
+        }
+      }
+
+      if (this._enabled.macd) {
+        const list = this._seriesMap.get('macd');
+        if (list && list.length === 3) {
+          const m = calcMACD(closes, 12, 26, 9);
+          const histData = [];
+          for (let i = 0; i < bars.length; i++) {
+            if (m.hist[i] !== null) {
+              histData.push({
+                time: bars[i].time,
+                value: m.hist[i],
+                color: m.hist[i] >= 0 ? 'rgba(239, 83, 80, 0.7)' : 'rgba(38, 166, 154, 0.7)',
+              });
+            }
+          }
+          list[0].setData(histData);
+          list[1].setData(toSeriesData(bars, m.dif));
+          list[2].setData(toSeriesData(bars, m.dea));
+        }
+      }
+
+      if (this._enabled.rsi) {
+        const list = this._seriesMap.get('rsi');
+        if (list && list.length === 1) {
+          list[0].setData(toSeriesData(bars, calcRSI(closes, 14)));
+        }
+      }
+
+      if (this._enabled.kdj) {
+        const list = this._seriesMap.get('kdj');
+        if (list && list.length === 3) {
+          const kdj = calcKDJ(bars, 9, 3, 3);
+          list[0].setData(toSeriesData(bars, kdj.k));
+          list[1].setData(toSeriesData(bars, kdj.d));
+          list[2].setData(toSeriesData(bars, kdj.j));
+        }
+      }
     }
 
     clearAllSeries() {
@@ -285,7 +398,10 @@
       this.clearAllSeries();
 
       const bars = this._bars;
-      if (!bars || bars.length === 0) return;
+      if (!bars || bars.length === 0) {
+        this._builtSignature = null;
+        return;
+      }
 
       const closes = bars.map((b) => Number(b.close));
       const LWC = this._LWC;
@@ -469,6 +585,8 @@
         jS.setData(toSeriesData(bars, kdj.j));
         this._seriesMap.set('kdj', [kS, dS, jS]);
       }
+
+      this._builtSignature = this._computeSignature(bars);
     }
   }
 

@@ -564,7 +564,16 @@ def _build_schema_dict() -> dict[str, Any]:
         "board_roles": {
             "etf": "objective PA analysis target",
             "sector": "objective PA and fund-flow analysis target",
-            "index": "raw objective market data only (no subjective market regime judgment)",
+            "index": "raw objective market data only for human traders; AI must NOT analyze broad market/index, assign defensive/neutral/offensive labels, or give position-sizing advice",
+        },
+        "snapshot_metadata": {
+            "cadence": "4 intraday 1h snapshots (10:33/11:33/14:03/15:03 BJT via intraday_1h.yml, synthesizes 1d/1w/1M without touching ths_fund_flow_history.json) + 1 post-close full run (15:30 BJT via daily_1530.yml, verified by scripts/check_postclose_ready.py)",
+            "locations": ["data/latest_report.json", "data/bundle_{board}.json"],
+            "fields": {
+                "update_mode": "intraday | post_close",
+                "snapshot_slot": "10:30 | 11:30 | 14:00 | 15:00 | close",
+                "data_version": "monotonic/timestamp version string used by frontend #snapshotStatusBadge, web/cache_worker.js, and web/sw.js cache invalidation",
+            },
         },
         "endpoints": {
             "llms_txt": "llms.txt",
@@ -709,9 +718,10 @@ def _build_pa_guide_md() -> str:
 - **半空中剔除 (`mid_air`)**：`primary_interaction == "none"` 且最近支撑与阻力均较远时，盈亏比差，应剔除等待。
 - **跨境/商品 ETF 规则**：当 `skip_candle_patterns == true` 时，A 股 ETF 本身的 K 线形态与跳空缺口受汇率、溢价率与交易时段错位干扰，**必须转看 `underlying_benchmark` 对应的原生指数**做形态与缺口判断。
 
-## 4. 分析范围与客观原则
-- **分析范围**：AI 仅客观分析 **ETF (`etf`)** 与 **同花顺细分行业板块 (`sector`)**；全部 31 只 **主要指数 (`index`)** 仅作为原始行情与结构数据展示，不做主观大盘环境研判。
-- **无主观风格标签**：所有标的均基于客观结构、关键度、量价与资金流数据筛选，不使用“防御/中性/进攻”等主观风格标签进行预分类。
+## 4. 分析范围与客观原则（AI 红线）
+- **分析范围**：AI 仅客观分析 **ETF (`etf`)** 与 **同花顺细分行业板块 (`sector`)**；全部 31 只 **大盘/主要指数 (`index`)** 仅作客观原始数据供人类交易员研判，**AI 严禁分析大盘**。
+- **禁止主观标签与仓位建议**：所有标的均基于客观结构、关键度、量价与资金流数据筛选，**AI 严禁贴“防御/中性/进攻”等主观风格标签，严禁给出任何仓位配置或买卖建议**。
+- **盘中与盘后快照校验**：系统每日执行 `4+1` 次自动更新（盘中 `10:33` / `11:33` / `14:03` / `15:03` 共 4 次 `intraday` 1h 快照，与 `15:30` `post_close` 全量归档）。`latest_report.json` 与 `bundle_{b}.json` 均带有 `update_mode`、`snapshot_slot` 与 `data_version`；盘后复盘前可通过 `scripts/check_postclose_ready.py` 校验 `update_mode == "post_close"`。
 """
 
 
@@ -722,25 +732,27 @@ def _build_llms_txt() -> str:
 > 三层无损 + 空间感 + 完整筛选排序的 Price Action 看盘数据层（覆盖 120 核心 ETF + 90 同花顺行业 + 31 核心指数，共 241 只标的）。
 
 ## Layer 1: 全市场客观索引
-- [Agent Universe Map](data/agent/universe_map.json): 241 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流与相似走势聚类（AI 仅客观分析 ETF 与同花顺行业板块，31 只指数仅作原始数据展示）。
-- [Agent Schema](data/agent/schema.json): 全部字段、4 类交互、6 档关键度打分、`shared_vp` `tuple3` 解包公式、双归一化资金流背离公式的机器可读词典。
-- [PA Decision Guide](data/agent/pa_guide.md): 主信号 vs 辅助信号、左右侧买点、R:R 估算、顺大顺小与剔除规则。
+- [Agent Universe Map](data/agent/universe_map.json): 241 只标的的无损空间位置、多周期趋势、6 档关键度、动量/反转因子、资金流与相似走势聚类（**AI 边界红线**：大盘/指数仅作客观原始数据供人类交易员研判，AI 严禁分析大盘、严禁贴防御/中性/进攻标签或给仓位建议，仅客观分析 ETF 与同花顺行业板块）。
+- [Agent Schema](data/agent/schema.json): 全部字段、4 类交互、6 档关键度打分、`shared_vp` `tuple3` 解包公式、双归一化资金流背离公式及 `update_mode` / `snapshot_slot` / `data_version` 元数据的机器可读词典。
+- [PA Decision Guide](data/agent/pa_guide.md): 主信号 vs 辅助信号、左右侧买点、R:R 估算、顺大顺小、剔除规则与 AI 客观边界红线。
 - [Visual Legend](data/agent/visual_legend.md): 与 Web 前端 `web/primitives/*.js` 完全对齐的像素级视觉图例。
 
 ## Layer 2: 单标的紧凑全景空间视图
 - [Single Symbol Chart MD](data/agent/charts/{id}.md): 241 份单标的 Markdown 全景图，包含概览、上下价位阶梯 (R3~R1 / S1~S3)、4 周期 ZigZag 结构链、VP、最近 `20日/12周/8月/16小时` OHLCV+量比+影线表。
 
 ## Layer 3: 全量无损原始数据与资金流
-- [Latest Report](data/latest_report.json): 每日全量榜单摘要。
+- [Latest Report](data/latest_report.json): 每日 `4+1` 次更新（盘中 4 次 1h 快照 + `15:30` 盘后全量）全量榜单摘要，含 `update_mode`（`intraday`/`post_close`）、`snapshot_slot`（`10:30`/`11:30`/`14:00`/`15:00`/`close`）与 `data_version`（`bundle_{b}.json` 同步携带）。
 - [Symbol Detail JSON](data/symbols/{id}.json): 单标的全量 `1M/1w/1d(近400根)/1h` K线、完整 `key_levels`、`patterns`、`zigzag`、`shared_vp`。
 - [Older 1d History](data/history_1d/{id}.json): 超过 400 根的更早期日线紧凑元组 `[time, open, high, low, close, volume]`。
-- [THS Fund Flow History](data/ths_fund_flow_history.json): 同花顺 90 行业近 30 日资金流与双归一化背离历史。
+- [THS Fund Flow History](data/ths_fund_flow_history.json): 同花顺 90 行业近 30 日资金流与双归一化背离历史（仅 `15:30` 盘后写入，盘中 1h 快照绝不污染）。
 - [Active Watchlist](data/watchlist.json): 今日推荐与重点跟踪池（含有效期与多空计划，收盘空档期由前端自动清空展示）。
 
-## Web 干净直达 URL 参数
+## Web 干净直达 URL 参数与零阻塞架构
 - `?board={etf|sector|index}&symbol={id}&tf={1M|1w|1d|1h}&higher_tf=1&clean=1`
+- 前端通过 `web/cache_worker.js`（Web Worker 后台分片写入 IndexedDB）、`web/indicators/offline_indicators.js`（副图/Series 原地复用）、`#snapshotStatusBadge` 与 `data_version` 实现主线程零阻塞与版本一致。
 
 ## CLI 工具
+- `E:\\Python\\python.exe scripts/check_postclose_ready.py` — 校验 `latest_report.json` 是否已就绪为 `update_mode == "post_close"`（供本机 `15:30` 复盘使用）
 - `E:\\Python\\python.exe scripts/agent_radar.py --board index --limit 31` — 查看 31 只指数原始客观数据列表
 - `E:\\Python\\python.exe scripts/agent_radar.py --board etf --sort score --limit 10` — 多维筛选与排序
 - `E:\\Python\\python.exe scripts/agent_radar.py --chart 159930` — 输出单标的 Layer 2 Markdown 全景图

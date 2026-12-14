@@ -268,6 +268,12 @@
       this._paneView = new VolumeProfilePaneView(this);
       this._binsRaw = [];
       this._pocLevel = null;
+      this._cachedLegId = null;
+      this._cachedLegBins = null;
+      this._cachedLegPocLevel = null;
+      this._cachedVpRef = null;
+      this._cachedVpBins = null;
+      this._cachedVpPocLevel = null;
       this._opts = {
         showVp: true,
         farMode: 'dim',
@@ -298,63 +304,90 @@
       const selectedLeg = this._opts.selectedLeg || null;
 
       if (selectedLeg && Number.isFinite(selectedLeg.startTs) && Number.isFinite(selectedLeg.endTs)) {
-        let legBars = buildLegRangeBars(
-          (payload && payload.dailyBars) || [],
-          (payload && payload.hourlyBars) || [],
-          selectedLeg.startTs,
-          selectedLeg.endTs
-        );
-        if (legBars.length === 0) {
-          legBars = filterBarsByRange(weeklyBars, selectedLeg.startTs, selectedLeg.endTs);
-        }
-        if (legBars.length === 0) {
-          legBars = filterBarsByRange((payload && payload.monthlyBars) || [], selectedLeg.startTs, selectedLeg.endTs);
-        }
-        if (legBars.length === 0) {
-          legBars = filterBarsByRange(bars, selectedLeg.startTs, selectedLeg.endTs);
-        }
-        this._binsRaw = computeBinsFromBars(legBars, 144, true) || [];
-        const pocBin = this._binsRaw.find((b) => b.isPoc);
-        if (pocBin) {
-          const pocPrice = Number(((pocBin.pLow + pocBin.pHigh) / 2).toFixed(4));
-          this._pocLevel = {
-            id: `leg_vp_poc_${selectedLeg.id}`,
-            timeframe: selectedLeg.timeframe || '1d',
-            label: '波段VP · POC',
-            kind: 'line',
-            price_ref: pocPrice,
-            interaction: 'none',
-            interaction_label: '',
-          };
+        if (this._cachedLegId === selectedLeg.id && this._cachedLegBins) {
+          this._binsRaw = this._cachedLegBins;
+          this._pocLevel = this._cachedLegPocLevel;
         } else {
-          this._pocLevel = null;
+          let legBars = buildLegRangeBars(
+            (payload && payload.dailyBars) || [],
+            (payload && payload.hourlyBars) || [],
+            selectedLeg.startTs,
+            selectedLeg.endTs
+          );
+          if (legBars.length === 0) {
+            legBars = filterBarsByRange(weeklyBars, selectedLeg.startTs, selectedLeg.endTs);
+          }
+          if (legBars.length === 0) {
+            legBars = filterBarsByRange((payload && payload.monthlyBars) || [], selectedLeg.startTs, selectedLeg.endTs);
+          }
+          if (legBars.length === 0) {
+            legBars = filterBarsByRange(bars, selectedLeg.startTs, selectedLeg.endTs);
+          }
+          this._binsRaw = computeBinsFromBars(legBars, 144, true) || [];
+          const pocBin = this._binsRaw.find((b) => b.isPoc);
+          if (pocBin) {
+            const pocPrice = Number(((pocBin.pLow + pocBin.pHigh) / 2).toFixed(4));
+            this._pocLevel = {
+              id: `leg_vp_poc_${selectedLeg.id}`,
+              timeframe: selectedLeg.timeframe || '1d',
+              label: '波段VP · POC',
+              kind: 'line',
+              price_ref: pocPrice,
+              interaction: 'none',
+              interaction_label: '',
+            };
+          } else {
+            this._pocLevel = null;
+          }
+          this._cachedLegId = selectedLeg.id;
+          this._cachedLegBins = this._binsRaw;
+          this._cachedLegPocLevel = this._pocLevel;
         }
       } else {
-        const backendBins = normalizeBackendBins(payload && payload.vp);
-        this._binsRaw = backendBins || computeBinsFromBars(weeklyBars.length > 0 ? weeklyBars : bars, 144, false) || [];
-
-        const pocBin = this._binsRaw.find((b) => b.isPoc);
-        const keyLevels = (payload && payload.key_levels) || [];
-        const matchedPoc = keyLevels.find((lv) => lv.type === 'vp_poc' && lv.timeframe === '1w')
-          || keyLevels.find((lv) => lv.type === 'vp_poc')
-          || null;
-
-        if (pocBin) {
-          const pocPrice = Number(((pocBin.pLow + pocBin.pHigh) / 2).toFixed(4));
-          this._pocLevel = {
-            id: (matchedPoc && matchedPoc.id) || '1w_vp_poc_bar',
-            timeframe: '1w',
-            label: '周线趋势VP · POC',
-            kind: 'line',
-            price_ref: pocPrice,
-            interaction: matchedPoc ? matchedPoc.interaction : 'none',
-            interaction_label: matchedPoc ? matchedPoc.interaction_label : '',
-          };
+        const vpRef = payload && payload.vp ? payload.vp : null;
+        if (vpRef && vpRef === this._cachedVpRef && this._cachedVpBins) {
+          this._binsRaw = this._cachedVpBins;
+          this._pocLevel = this._cachedVpPocLevel;
         } else {
-          this._pocLevel = null;
+          const backendBins = normalizeBackendBins(vpRef);
+          this._binsRaw = backendBins || computeBinsFromBars(weeklyBars.length > 0 ? weeklyBars : bars, 144, false) || [];
+
+          const pocBin = this._binsRaw.find((b) => b.isPoc);
+          const keyLevels = (payload && payload.key_levels) || [];
+          const matchedPoc = keyLevels.find((lv) => lv.type === 'vp_poc' && lv.timeframe === '1w')
+            || keyLevels.find((lv) => lv.type === 'vp_poc')
+            || null;
+
+          if (pocBin) {
+            const pocPrice = Number(((pocBin.pLow + pocBin.pHigh) / 2).toFixed(4));
+            this._pocLevel = {
+              id: (matchedPoc && matchedPoc.id) || '1w_vp_poc_bar',
+              timeframe: '1w',
+              label: '周线趋势VP · POC',
+              kind: 'line',
+              price_ref: pocPrice,
+              interaction: matchedPoc ? matchedPoc.interaction : 'none',
+              interaction_label: matchedPoc ? matchedPoc.interaction_label : '',
+            };
+          } else {
+            this._pocLevel = null;
+          }
+
+          if (vpRef) {
+            this._cachedVpRef = vpRef;
+            this._cachedVpBins = this._binsRaw;
+            this._cachedVpPocLevel = this._pocLevel;
+          }
         }
       }
 
+      if (this._requestUpdate) this._requestUpdate();
+    }
+
+    setOptions(options) {
+      if (options) {
+        this._opts = Object.assign({}, this._opts, options);
+      }
       if (this._requestUpdate) this._requestUpdate();
     }
 

@@ -11,7 +11,7 @@ import shutil
 import sys
 import time
 from concurrent.futures import ProcessPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -832,10 +832,33 @@ def _load_or_fetch_ths_fund_flow(cache_dir: Path, skip_fetch: bool) -> dict[str,
     return {}
 
 
+def _detect_snapshot_slot(
+    intraday: bool,
+    explicit_slot: str | None = None,
+    now: datetime | None = None,
+) -> str:
+    """Resolve snapshot slot label ('close', '10:30', '11:30', '14:00', '15:00')."""
+    if explicit_slot is not None and str(explicit_slot).strip():
+        return str(explicit_slot).strip()
+    if not intraday:
+        return "close"
+    tz_bj = timezone(timedelta(hours=8))
+    bj_now = now.astimezone(tz_bj) if now is not None else datetime.now(tz_bj)
+    hm = (bj_now.hour, bj_now.minute)
+    if hm < (11, 0):
+        return "10:30"
+    if hm < (13, 0):
+        return "11:30"
+    if hm < (14, 35):
+        return "14:00"
+    return "15:00"
+
+
 def _attach_sector_fund_flow_and_signals(
     sector_ranked: list[dict[str, Any]],
     fund_flow_payload: dict[str, Any],
     history_path: Path = DEFAULT_THS_FLOW_HISTORY_PATH,
+    persist_history: bool = True,
 ) -> tuple[str | None, int]:
     """Rank THS fund flow, persist 30-day snapshot, compute signals, and attach to sector items."""
     by_code_raw = fund_flow_payload.get("by_code") or {}
@@ -936,7 +959,8 @@ def _attach_sector_fund_flow_and_signals(
         days_list.sort(key=lambda d: str(d["date"]))
         days_list = days_list[-MAX_THS_FLOW_HISTORY_DAYS:]
         history_obj = {"updated_at": updated_at, "days": days_list}
-        _atomic_write_json(history_path, history_obj)
+        if persist_history:
+            _atomic_write_json(history_path, history_obj)
 
     signals = compute_sector_flow_signals(days_list, latest_by_code)
 
@@ -1213,9 +1237,13 @@ def run_pipeline(
     settings_path: Path | str | None = None,
     universe_path: Path | str | None = None,
     boards: list[str] | None = None,
+    intraday: bool = False,
+    snapshot_slot: str | None = None,
 ) -> dict[str, Any]:
     """Execute the end-to-end daily Price Action pipeline across all boards and overwrite web/data JSONs."""
     t0 = time.perf_counter()
+    resolved_slot = _detect_snapshot_slot(intraday=intraday, explicit_slot=snapshot_slot)
+    update_mode = "intraday" if intraday else "post_close"
     settings = load_settings(settings_path or DEFAULT_SETTINGS_PATH)
     if enable_ai:
         settings.setdefault("ai_review", {})["enabled"] = True
@@ -1255,18 +1283,22 @@ def run_pipeline(
             board_items_meta[b] = items
 
     total_targets = sum(len(v) for v in board_items_meta.values())
-    fetch_stats = {"mode": "skip_fetch" if skip_fetch else "full", "ok": total_targets, "failed": 0}
+    fetch_stats = {
+        "mode": "skip_fetch" if skip_fetch else ("intraday" if intraday else "full"),
+        "ok": total_targets,
+        "failed": 0,
+    }
     if not skip_fetch:
-        logger.info("Fetching latest OHLCV data for %d symbols across %s...", total_targets, selected_boards)
+        logger.info("Fetching latest OHLCV data for %d symbols across %s (intraday=%s)...", total_targets, selected_boards, intraday)
         if universe_path is not None:
-            fetch_results = fetch_all(universe_path=Path(universe_path), symbols=symbols)
+            fetch_results = fetch_all(universe_path=Path(universe_path), symbols=symbols, intraday=intraday)
         elif sym_set:
             fetch_results = []
             for b in selected_boards:
                 if board_items_meta[b]:
-                    fetch_results.extend(fetch_board(b, symbols=symbols))
+                    fetch_results.extend(fetch_board(b, symbols=symbols, intraday=intraday))
         else:
-            all_board_res = fetch_all_boards(selected_boards)
+            all_board_res = fetch_all_boards(selected_boards, intraday=intraday)
             fetch_results = [r for res_list in all_board_res.values() for r in res_list]
 
         ok_cnt = sum(1 for r in fetch_results if r.get("ok"))
@@ -1316,6 +1348,7 @@ def run_pipeline(
             ranked_by_board["sector"],
             flow_payload,
             history_path=DEFAULT_THS_FLOW_HISTORY_PATH,
+            persist_history=not intraday,
         )
 
     for b in selected_boards:
@@ -1339,6 +1372,7 @@ def run_pipeline(
         bundles_by_board[b] = bundle_items
 
     trading_date = max(all_trading_dates) if all_trading_dates else None
+    data_version = f"{trading_date}|{update_mode}|{resolved_slot}"
 
     for b in selected_boards:
         bundle_items = bundles_by_board.get(b, {})
@@ -1347,6 +1381,9 @@ def run_pipeline(
             "board": b,
             "trading_date": trading_date,
             "generated_at": generated_at,
+            "update_mode": update_mode,
+            "snapshot_slot": resolved_slot,
+            "data_version": data_version,
             "count": len(bundle_items),
             "symbols": bundle_items,
         }
@@ -1368,6 +1405,9 @@ def run_pipeline(
     report_payload = {
         "generated_at": generated_at,
         "trading_date": trading_date,
+        "update_mode": update_mode,
+        "snapshot_slot": resolved_slot,
+        "data_version": data_version,
         "universe_count": total_exported,
         "board_counts": board_counts,
         "fetch_mode": fetch_stats["mode"],
@@ -1398,6 +1438,9 @@ def run_pipeline(
     return {
         "generated_at": generated_at,
         "trading_date": trading_date,
+        "update_mode": update_mode,
+        "snapshot_slot": resolved_slot,
+        "data_version": data_version,
         "universe_count": total_exported,
         "board_counts": board_counts,
         "elapsed_seconds": elapsed,
@@ -1434,6 +1477,8 @@ def main() -> int:
     parser.add_argument("--merge-extra", action="store_true", help="Merge extra_shards/shard_*.json into etf_extra_index.json")
     parser.add_argument("--shard", type=str, default=None, help="Shard spec '<idx>/<total>' for --extra-only")
     parser.add_argument("--extra-limit", type=int, default=None, help="Optional limit on extra ETFs count (for local sampling)")
+    parser.add_argument("--intraday", action="store_true", help="Run intraday 1h snapshot synthesis mode")
+    parser.add_argument("--snapshot-slot", type=str, default=None, help="Explicit snapshot slot label (e.g. 10:30, 11:30, 14:00, 15:00, close)")
     args = parser.parse_args()
 
     if args.merge_extra:
@@ -1463,6 +1508,8 @@ def main() -> int:
         enable_ai=bool(args.ai),
         symbols=args.symbols,
         boards=args.boards,
+        intraday=bool(args.intraday),
+        snapshot_slot=args.snapshot_slot,
     )
 
     print(
