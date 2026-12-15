@@ -1,0 +1,9 @@
+{
+  "name": "etf-pa-cron-dispatcher",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "cf": "latest",
+    "wrangler": "^4.173.1"
+  }
+}

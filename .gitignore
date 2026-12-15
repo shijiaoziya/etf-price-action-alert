@@ -10,3 +10,5 @@ tmp/
 .DS_Store
 Thumbs.db
 docs/reviews/charts/
+node_modules/
+.cloudflare/
