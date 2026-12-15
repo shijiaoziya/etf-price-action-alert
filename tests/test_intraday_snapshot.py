@@ -410,10 +410,10 @@ def test_workflows_yaml_syntax_and_config() -> None:
     on_block = intraday_wf.get(True) or intraday_wf.get("on")
     crons = [c["cron"] for c in on_block["schedule"]]
     assert crons == [
-        "32,47 2 * * 1-5",
-        "32,47 3 * * 1-5",
-        "2,17,32 6 * * 1-5",
-        "2,17 7 * * 1-5",
+        "32,41,51 2 * * 1-5",
+        "32,41,51 3 * * 1-5",
+        "2,11,21,32 6 * * 1-5",
+        "2,11,21 7 * * 1-5",
     ]
     assert "workflow_dispatch" in on_block
     dispatch_inputs = on_block["workflow_dispatch"]["inputs"]
