@@ -36,6 +36,7 @@ FQKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/fqkline/get"
 FQKLINE_FALLBACK_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
 FQKLINE_PROXY_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
 MKLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
+QT_QUOTE_URL = "https://qt.gtimg.cn/q={symbols}"
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
 THS_KLINE_LAST_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/last.js"
 THS_KLINE_TODAY_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/today.js"
@@ -286,6 +287,57 @@ def _backfill_missing_hfq_from_bfq(
     return merged_hfq, merged_adj
 
 
+def fetch_tencent_realtime_quotes(
+    query_symbols: list[str],
+    timeout: int = 10,
+) -> dict[str, dict[str, Any]]:
+    """Batch-fetch realtime quotes from qt.gtimg.cn (prev_close = exchange ex-dividend reference)."""
+    unique_syms = list(dict.fromkeys(str(s).strip() for s in query_symbols if str(s).strip()))
+    if not unique_syms:
+        return {}
+
+    quotes: dict[str, dict[str, Any]] = {}
+    sess = _get_session()
+    batch_size = 50
+    for i in range(0, len(unique_syms), batch_size):
+        batch = unique_syms[i : i + batch_size]
+        url = QT_QUOTE_URL.format(symbols=",".join(batch))
+        try:
+            resp = sess.get(url, timeout=timeout)
+            resp.raise_for_status()
+            for raw_line in resp.text.splitlines():
+                line = raw_line.strip()
+                if not line.startswith("v_") or '="' not in line:
+                    continue
+                sym_part, _, rest = line.partition('="')
+                sym = sym_part[2:].strip()
+                payload = rest.rstrip('";').strip()
+                parts = payload.split("~")
+                if len(parts) <= 30:
+                    continue
+                try:
+                    now_val = float(parts[3]) if parts[3] else 0.0
+                    prev_close_val = float(parts[4]) if parts[4] else 0.0
+                    open_val = float(parts[5]) if parts[5] else 0.0
+                except ValueError:
+                    continue
+                raw_dt = str(parts[30]).strip()
+                quote_date = ""
+                if len(raw_dt) >= 8 and raw_dt[:8].isdigit():
+                    quote_date = f"{raw_dt[:4]}-{raw_dt[4:6]}-{raw_dt[6:8]}"
+                elif len(raw_dt) >= 10 and raw_dt[4] == "-" and raw_dt[7] == "-":
+                    quote_date = raw_dt[:10]
+                quotes[sym] = {
+                    "now": now_val,
+                    "prev_close": prev_close_val,
+                    "open": open_val,
+                    "quote_date": quote_date,
+                }
+        except Exception as exc:
+            logger.warning("Failed to fetch qt.gtimg.cn realtime quotes for batch %d: %s", i // batch_size, exc)
+    return quotes
+
+
 def _compute_adj_series(clean_hfq: pd.DataFrame, clean_bfq: pd.DataFrame) -> pd.Series:
     """Compute daily adj_factor = hfq_close / bfq_close indexed by normalized date."""
     if not clean_hfq.empty and not clean_bfq.empty:
@@ -307,6 +359,49 @@ def _compute_adj_series(clean_hfq: pd.DataFrame, clean_bfq: pd.DataFrame) -> pd.
     if not clean_hfq.empty:
         return pd.Series(1.0, index=pd.DatetimeIndex(clean_hfq["timestamp"]), dtype="float64")
     return pd.Series(dtype="float64")
+
+
+def _compute_proportional_qfq_scale(
+    clean_hfq: pd.DataFrame,
+    clean_bfq: pd.DataFrame,
+    qt_quote: dict[str, Any] | None = None,
+    is_etf: bool = False,
+) -> tuple[float, pd.Timestamp | None]:
+    """Compute proportional QFQ scale anchored to ex-dividend prev_close (when newer) or latest bfq/hfq."""
+    if clean_hfq.empty:
+        return 1.0, None
+
+    hfq_max_ts = clean_hfq["timestamp"].max()
+    h_rows = clean_hfq.loc[clean_hfq["timestamp"] == hfq_max_ts, "close"]
+    h_last = float(h_rows.iloc[-1]) if not h_rows.empty else 0.0
+
+    b_last = 0.0
+    if not clean_bfq.empty:
+        b_rows = clean_bfq.loc[clean_bfq["timestamp"] == hfq_max_ts, "close"]
+        if not b_rows.empty:
+            b_last = float(b_rows.iloc[-1])
+
+    if not is_etf:
+        return 1.0, hfq_max_ts
+
+    if qt_quote and h_last > 0:
+        q_date_str = str(qt_quote.get("quote_date") or "").strip()
+        try:
+            prev_close = float(qt_quote.get("prev_close") or 0.0)
+        except (TypeError, ValueError):
+            prev_close = 0.0
+        if q_date_str and prev_close > 0:
+            try:
+                q_date = pd.Timestamp(q_date_str).normalize()
+                if q_date > hfq_max_ts.normalize():
+                    return prev_close / h_last, hfq_max_ts
+            except Exception:
+                pass
+
+    if h_last > 0 and b_last > 0:
+        return b_last / h_last, hfq_max_ts
+
+    return 1.0, hfq_max_ts
 
 
 def _fetch_tencent_reverse_slices(
@@ -349,8 +444,54 @@ def _fetch_tencent_daily_and_adj(
     full_history: bool = False,
     timeout: int = 15,
     retries: int = 3,
+    qt_quote: dict[str, Any] | None = None,
+    is_etf: bool = False,
 ) -> tuple[pd.DataFrame, pd.Series]:
-    """Fetch hfq & bfq daily bars with smart incremental cache + split detection + listing backfill."""
+    """Fetch hfq & bfq daily bars, apply proportional QFQ for ETFs, with smart incremental cache."""
+
+    def _apply_proportional_qfq(
+        clean_hfq: pd.DataFrame,
+        clean_bfq: pd.DataFrame,
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        raw_adj = _compute_adj_series(clean_hfq, clean_bfq)
+        if clean_hfq.empty:
+            raw_adj.attrs["hfq_max_date"] = None
+            raw_adj.attrs["is_qfq"] = bool(is_etf)
+            return clean_hfq, raw_adj
+
+        scale, hfq_max_ts = _compute_proportional_qfq_scale(
+            clean_hfq,
+            clean_bfq,
+            qt_quote=qt_quote,
+            is_etf=is_etf,
+        )
+        clean_qfq = clean_hfq.copy()
+        if scale != 1.0:
+            for col in ("open", "high", "low", "close"):
+                clean_qfq[col] = (clean_qfq[col].astype("float64") * scale).astype("float64")
+            clean_qfq = clean_ohlcv(clean_qfq, cache_id, timeframe="1d")
+        qfq_adj = (raw_adj * scale).astype("float64")
+
+        if not clean_bfq.empty and hfq_max_ts is not None:
+            tail_bfq = clean_bfq.loc[clean_bfq["timestamp"] > hfq_max_ts].tail(5).copy()
+            if not tail_bfq.empty:
+                clean_qfq = clean_ohlcv(
+                    pd.concat([clean_qfq, tail_bfq], ignore_index=True),
+                    cache_id,
+                    timeframe="1d",
+                )
+                extra_adj = pd.Series(
+                    1.0,
+                    index=pd.DatetimeIndex(tail_bfq["timestamp"]),
+                    dtype="float64",
+                )
+                qfq_adj = pd.concat([qfq_adj, extra_adj])
+                qfq_adj = qfq_adj[~qfq_adj.index.duplicated(keep="last")].sort_index()
+
+        qfq_adj.attrs["hfq_max_date"] = hfq_max_ts.normalize() if hfq_max_ts is not None else None
+        qfq_adj.attrs["is_qfq"] = bool(is_etf)
+        return clean_qfq, qfq_adj
+
     if not full_history and cache_dir is not None:
         existing_1d = load_ohlcv(cache_id, "1d", cache_dir=cache_dir)
         if existing_1d is not None and not existing_1d.empty:
@@ -362,10 +503,11 @@ def _fetch_tencent_daily_and_adj(
                 )
                 clean_new_hfq = clean_ohlcv(new_hfq_raw, cache_id, timeframe="1d")
                 clean_new_bfq = clean_ohlcv(new_bfq_raw, cache_id, timeframe="1d")
+                clean_new_qfq, qfq_adj = _apply_proportional_qfq(clean_new_hfq, clean_new_bfq)
 
                 ov = pd.merge(
                     existing_1d[["timestamp", "close"]].rename(columns={"close": "old_close"}),
-                    clean_new_hfq[["timestamp", "close"]].rename(columns={"close": "new_close"}),
+                    clean_new_qfq[["timestamp", "close"]].rename(columns={"close": "new_close"}),
                     on="timestamp",
                     how="inner",
                 )
@@ -374,16 +516,9 @@ def _fetch_tencent_daily_and_adj(
                 if not ov.empty:
                     rel_diff = np.abs(ov["new_close"] - ov["old_close"]) / np.maximum(ov["old_close"], 1e-12)
                     max_rel_diff = float(rel_diff.max())
-                    if max_rel_diff < 1e-3:
-                        adj_series = _compute_adj_series(clean_new_hfq, clean_new_bfq)
-                        clean_new_hfq, adj_series = _backfill_missing_hfq_from_bfq(
-                            clean_new_hfq,
-                            clean_new_bfq,
-                            adj_series,
-                            cache_id,
-                        )
+                    if max_rel_diff < 1e-4:
                         merged_1d = clean_ohlcv(
-                            pd.concat([existing_1d, clean_new_hfq], ignore_index=True),
+                            pd.concat([existing_1d, clean_new_qfq], ignore_index=True),
                             cache_id,
                             timeframe="1d",
                         )
@@ -392,7 +527,7 @@ def _fetch_tencent_daily_and_adj(
                         if earliest_cached >= pd.Timestamp("2019-01-01") and not _is_backfill_done(cache_id, cache_dir):
                             probe_end = (earliest_cached.date() - timedelta(days=1)).strftime("%Y-%m-%d")
                             if probe_end >= start_date:
-                                older_hfq, _ = _fetch_tencent_reverse_slices(
+                                older_hfq, older_bfq = _fetch_tencent_reverse_slices(
                                     query_symbol,
                                     cache_id,
                                     start_date=start_date,
@@ -401,7 +536,20 @@ def _fetch_tencent_daily_and_adj(
                                     retries=retries,
                                 )
                                 if older_hfq:
-                                    older_raw = pd.concat(older_hfq, ignore_index=True)
+                                    older_raw = clean_ohlcv(
+                                        pd.concat(older_hfq, ignore_index=True),
+                                        cache_id,
+                                        timeframe="1d",
+                                    )
+                                    scale, _ = _compute_proportional_qfq_scale(
+                                        clean_new_hfq,
+                                        clean_new_bfq,
+                                        qt_quote=qt_quote,
+                                        is_etf=is_etf,
+                                    )
+                                    if scale != 1.0 and not older_raw.empty:
+                                        for col in ("open", "high", "low", "close"):
+                                            older_raw[col] = (older_raw[col].astype("float64") * scale).astype("float64")
                                     merged_1d = clean_ohlcv(
                                         pd.concat([older_raw, merged_1d], ignore_index=True),
                                         cache_id,
@@ -409,9 +557,9 @@ def _fetch_tencent_daily_and_adj(
                                     )
                             _mark_backfill_done(cache_id, cache_dir)
 
-                        return merged_1d, adj_series
+                        return merged_1d, qfq_adj
                     logger.info(
-                        "Split/adj change detected for %s (max_rel_diff=%.6f >= 1e-3); re-fetching full history",
+                        "Split/adj change detected for %s (max_rel_diff=%.6f >= 1e-4); re-fetching full history",
                         cache_id,
                         max_rel_diff,
                     )
@@ -429,16 +577,10 @@ def _fetch_tencent_daily_and_adj(
 
     clean_hfq = clean_ohlcv(raw_hfq, cache_id, timeframe="1d")
     clean_bfq = clean_ohlcv(raw_bfq, cache_id, timeframe="1d")
-    adj_series = _compute_adj_series(clean_hfq, clean_bfq)
-    clean_hfq, adj_series = _backfill_missing_hfq_from_bfq(
-        clean_hfq,
-        clean_bfq,
-        adj_series,
-        cache_id,
-    )
-    if cache_dir is not None and not clean_hfq.empty:
+    clean_qfq, qfq_adj = _apply_proportional_qfq(clean_hfq, clean_bfq)
+    if cache_dir is not None and not clean_qfq.empty:
         _mark_backfill_done(cache_id, cache_dir)
-    return clean_hfq, adj_series
+    return clean_qfq, qfq_adj
 
 
 def fetch_daily_and_adj_factor(
@@ -661,18 +803,51 @@ def _fetch_tencent_hourly_incremental(
         adj_clean.index = pd.DatetimeIndex(adj_clean.index).normalize()
         adj_clean = adj_clean.sort_index()
         adj_clean = adj_clean[~adj_clean.index.duplicated(keep="last")]
+        is_qfq = bool(adj_series.attrs.get("is_qfq", False))
+        hfq_max_date = adj_series.attrs.get("hfq_max_date")
         if not adj_clean.empty:
             bar_dates = pd.DatetimeIndex(clean_new["timestamp"].dt.normalize())
             aligned_factors = adj_clean.reindex(bar_dates, method="ffill")
             if aligned_factors.isna().any():
                 aligned_factors = aligned_factors.bfill().fillna(1.0)
             factors = aligned_factors.to_numpy(dtype="float64")
+            if is_qfq:
+                cutoff_date = (
+                    pd.Timestamp(hfq_max_date).normalize()
+                    if hfq_max_date is not None
+                    else adj_clean.index.max()
+                )
+                factors = np.where(bar_dates > cutoff_date, 1.0, factors)
             for col in ("open", "high", "low", "close"):
                 clean_new[col] = (clean_new[col].to_numpy(dtype="float64") * factors).astype("float64")
 
     existing = load_ohlcv(cache_id, "1h", cache_dir=cache_dir)
-    if existing is not None and not existing.empty:
+    if existing is not None and not existing.empty and not clean_new.empty:
+        ov_1h = pd.merge(
+            existing[["timestamp", "close"]].rename(columns={"close": "old_close"}),
+            clean_new[["timestamp", "close"]].rename(columns={"close": "new_close"}),
+            on="timestamp",
+            how="inner",
+        )
+        if not ov_1h.empty:
+            rel_diff_1h = np.abs(ov_1h["new_close"] - ov_1h["old_close"]) / np.maximum(ov_1h["old_close"], 1e-12)
+            if float(rel_diff_1h.max()) >= 1e-4:
+                valid_ratio = (ov_1h["old_close"] > 0) & (ov_1h["new_close"] > 0)
+                if valid_ratio.any():
+                    scale_1h = float(
+                        np.median(ov_1h.loc[valid_ratio, "new_close"] / ov_1h.loc[valid_ratio, "old_close"])
+                    )
+                    min_new_ts = clean_new["timestamp"].min()
+                    older_mask = existing["timestamp"] < min_new_ts
+                    if older_mask.any() and scale_1h > 0:
+                        existing = existing.copy()
+                        for col in ("open", "high", "low", "close"):
+                            existing.loc[older_mask, col] = (
+                                existing.loc[older_mask, col].astype("float64") * scale_1h
+                            )
         combined = pd.concat([existing, clean_new], ignore_index=True)
+    elif existing is not None and not existing.empty:
+        combined = existing
     else:
         combined = clean_new
 
@@ -1270,12 +1445,14 @@ def process_one_item(
     full_history: bool = False,
     intraday: bool = False,
     snapshot_slot: str | None = None,
+    qt_quote: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Fetch, clean, validate, and cache 1d, 1w, and 1h data for an ETF, sector, or index item."""
     cache_id = str(item.get("id") or item["symbol"])
     board = str(item.get("board", "etf"))
     source = str(item.get("source", "tencent"))
     allow_empty_1h = bool(item.get("allow_empty_1h", False))
+    is_etf = board in ("etf", "etf_extra")
 
     result: dict[str, Any] = {
         "id": cache_id,
@@ -1367,6 +1544,8 @@ def process_one_item(
                     full_history=full_history,
                     timeout=timeout,
                     retries=retries,
+                    qt_quote=qt_quote,
+                    is_etf=is_etf,
                 )
 
             try:
@@ -1420,6 +1599,8 @@ def process_one_item(
                 full_history=full_history,
                 timeout=timeout,
                 retries=retries,
+                qt_quote=qt_quote,
+                is_etf=is_etf,
             )
 
             df_1h = _fetch_tencent_hourly_incremental(
@@ -1535,6 +1716,13 @@ def _fetch_items_concurrently(
     timeout = int(ds_cfg.get("timeout_seconds", 15))
     retries = int(ds_cfg.get("retry_count", 3))
 
+    etf_query_symbols = [
+        str(item.get("query_symbol") or item.get("tencent_symbol") or f"{item.get('exchange', '')}{item['symbol']}")
+        for item in items
+        if str(item.get("board", "etf")) in ("etf", "etf_extra") and str(item.get("source", "tencent")) == "tencent"
+    ]
+    qt_quotes = fetch_tencent_realtime_quotes(etf_query_symbols, timeout=min(timeout, 10)) if etf_query_symbols else {}
+
     results: list[dict[str, Any]] = []
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
         futs = {
@@ -1549,6 +1737,13 @@ def _fetch_items_concurrently(
                 full_history,
                 intraday,
                 snapshot_slot,
+                qt_quotes.get(
+                    str(
+                        item.get("query_symbol")
+                        or item.get("tencent_symbol")
+                        or f"{item.get('exchange', '')}{item['symbol']}"
+                    )
+                ),
             ): item
             for item in items
         }

@@ -778,8 +778,8 @@ def test_tencent_hfq_lagging_backfilled_from_bfq_adj(
 ) -> None:
     existing_1d = _make_1d_df(
         [
-            ("2026-12-10", 5.90, 6.00, 5.88, 5.96, 4000.0),
-            ("2026-12-11", 5.96, 6.05, 5.92, 6.00, 5000.0),
+            ("2026-12-10", 1.475, 1.500, 1.470, 1.490, 4000.0),
+            ("2026-12-11", 1.490, 1.5125, 1.480, 1.500, 5000.0),
         ],
         symbol="159941",
     )
@@ -803,11 +803,14 @@ def test_tencent_hfq_lagging_backfilled_from_bfq_adj(
     monkeypatch.setattr(fetcher, "_fetch_tencent_slice", lambda *args, **kwargs: (new_hfq, new_bfq))
     monkeypatch.setattr(fetcher, "_is_backfill_done", lambda *args, **kwargs: True)
 
-    merged_1d, adj_series = fetcher._fetch_tencent_daily_and_adj("sz159941", "159941", cache_dir=tmp_path)
+    merged_1d, adj_series = fetcher._fetch_tencent_daily_and_adj(
+        "sz159941", "159941", cache_dir=tmp_path, is_etf=True
+    )
     assert merged_1d["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
-    assert merged_1d["close"].iloc[-1] == pytest.approx(6.168, rel=1e-4)
+    assert merged_1d["close"].iloc[-1] == pytest.approx(1.542, rel=1e-4)
     assert pd.Timestamp("2026-12-14") in adj_series.index
-    assert adj_series.loc[pd.Timestamp("2026-12-14")] == pytest.approx(4.0, rel=1e-4)
+    assert adj_series.loc[pd.Timestamp("2026-12-14")] == pytest.approx(1.0, rel=1e-4)
+    assert adj_series.attrs.get("is_qfq") is True
 
 
 def test_postclose_1h_fallback_when_1d_lags(
@@ -879,5 +882,125 @@ def test_ths_industry_daily_merges_today_js_when_last_js_lags(
     assert df_fresh["timestamp"].iloc[-1] == pd.Timestamp("2026-12-14")
     assert df_fresh["close"].iloc[-1] == pytest.approx(1025.0)
     assert df_fresh["amount"].iloc[-1] == pytest.approx(123456.0)
+
+
+def test_ex_dividend_day_159691_proportional_qfq_zero_gap(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Reproduce 159691 2026-12-21 ex-dividend day: prev_close=1.125, today=1.118 (-0.62%, not -1.58%)."""
+    new_hfq = _make_1d_df(
+        [
+            ("2026-12-17", 1.132, 1.142, 1.128, 1.140, 4000.0),
+            ("2026-12-18", 1.140, 1.155, 1.138, 1.150, 5000.0),
+        ],
+        symbol="159691",
+    )
+    new_bfq = _make_1d_df(
+        [
+            ("2026-12-17", 1.118, 1.128, 1.114, 1.126, 4000.0),
+            ("2026-12-18", 1.126, 1.141, 1.124, 1.136, 5000.0),
+        ],
+        symbol="159691",
+    )
+    qt_quote = {"now": 1.118, "prev_close": 1.125, "open": 1.124, "quote_date": "2026-12-21"}
+
+    monkeypatch.setattr(fetcher, "_fetch_tencent_reverse_slices", lambda *args, **kwargs: ([new_hfq], [new_bfq]))
+
+    df_1d, qfq_adj = fetcher._fetch_tencent_daily_and_adj(
+        "sz159691",
+        "159691",
+        cache_dir=tmp_path,
+        full_history=True,
+        qt_quote=qt_quote,
+        is_etf=True,
+    )
+    assert df_1d["close"].iloc[-1] == pytest.approx(1.125, abs=1e-6)
+    assert qfq_adj.attrs["hfq_max_date"] == pd.Timestamp("2026-12-18")
+    assert qfq_adj.attrs["is_qfq"] is True
+
+    # Old 1h cache (pre-dividend bfq scale) has 12-17 15:00 and 12-18 15:00
+    old_1h_cache = _make_1h_df(
+        [
+            ("2026-12-17 15:00:00", 1.120, 1.128, 1.118, 1.126, 1000.0),
+            ("2026-12-18 15:00:00", 1.130, 1.138, 1.128, 1.136, 1200.0),
+        ],
+        symbol="159691",
+    )
+    fetcher.save_ohlcv(old_1h_cache, "159691", "1h", cache_dir=tmp_path)
+
+    fake_m60 = {
+        "data": {
+            "sz159691": {
+                "m60": [
+                    ["202612181500", "1.130", "1.136", "1.138", "1.128", "1200"],
+                    ["202612211030", "1.124", "1.120", "1.126", "1.119", "1500"],
+                    ["202612211130", "1.120", "1.118", "1.122", "1.117", "1600"],
+                ]
+            }
+        }
+    }
+    monkeypatch.setattr(fetcher, "_request_json", lambda *args, **kwargs: fake_m60)
+
+    df_1h = fetcher._fetch_tencent_hourly_incremental(
+        "sz159691",
+        "159691",
+        qfq_adj,
+        cache_dir=tmp_path,
+    )
+    expected_scale = 1.125 / 1.136
+    assert df_1h.loc[df_1h["timestamp"] == pd.Timestamp("2026-12-17 15:00:00"), "close"].iloc[0] == pytest.approx(
+        1.126 * expected_scale, rel=1e-5
+    )
+    assert df_1h.loc[df_1h["timestamp"] == pd.Timestamp("2026-12-18 15:00:00"), "close"].iloc[0] == pytest.approx(
+        1.125, rel=1e-5
+    )
+    assert df_1h.loc[df_1h["timestamp"] == pd.Timestamp("2026-12-21 11:30:00"), "close"].iloc[0] == pytest.approx(
+        1.118, rel=1e-6
+    )
+
+    merged_1d = fetcher.upsert_intraday_daily_snapshot(df_1d, df_1h, "159691")
+    assert merged_1d["close"].iloc[-2] == pytest.approx(1.125, abs=1e-6)
+    assert merged_1d["close"].iloc[-1] == pytest.approx(1.118, abs=1e-6)
+    pct_chg = (merged_1d["close"].iloc[-1] - merged_1d["close"].iloc[-2]) / merged_1d["close"].iloc[-2]
+    assert pct_chg == pytest.approx((1.118 - 1.125) / 1.125, abs=1e-4)
+
+
+def test_proportional_qfq_strictly_positive_deep_history(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """High-dividend old ETF (e.g. 510880) remains strictly > 0 across deep history under proportional QFQ."""
+    new_hfq = _make_1d_df(
+        [
+            ("2010-01-04", 1.00, 1.05, 0.98, 1.02, 10000.0),
+            ("2018-01-02", 3.50, 3.60, 3.45, 3.55, 20000.0),
+            ("2026-12-18", 9.80, 9.95, 9.75, 9.90, 30000.0),
+        ],
+        symbol="510880",
+    )
+    new_bfq = _make_1d_df(
+        [
+            ("2010-01-04", 2.10, 2.20, 2.05, 2.15, 10000.0),
+            ("2018-01-02", 2.80, 2.88, 2.76, 2.84, 20000.0),
+            ("2026-12-18", 3.27, 3.32, 3.25, 3.30, 30000.0),
+        ],
+        symbol="510880",
+    )
+
+    monkeypatch.setattr(fetcher, "_fetch_tencent_reverse_slices", lambda *args, **kwargs: ([new_hfq], [new_bfq]))
+
+    df_1d, _ = fetcher._fetch_tencent_daily_and_adj(
+        "sh510880",
+        "510880",
+        cache_dir=tmp_path,
+        full_history=True,
+        qt_quote=None,
+        is_etf=True,
+    )
+    assert len(df_1d) == 3
+    assert (df_1d[["open", "high", "low", "close"]] > 0.0).all().all()
+    assert df_1d["close"].iloc[-1] == pytest.approx(3.30, rel=1e-6)
+    assert df_1d["close"].iloc[0] == pytest.approx(1.02 * (3.30 / 9.90), rel=1e-6)
 
 
