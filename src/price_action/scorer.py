@@ -455,6 +455,7 @@ def analyze_timeframe(
         "zigzag": [
             {"time": p.time, "ts": p.ts, "price": round(float(p.price), 4), "type": p.kind}
             for p in pivots
+            if p.confirmed
         ],
         "swings": {
             "highs": [s.to_dict() for s in extract_recent_k_swings(swing_highs, recent_k)],
@@ -561,18 +562,30 @@ def _classify_interaction(
 
     band_low = float(level.get("price_low", level["price_ref"]))
     band_high = float(level.get("price_high", level["price_ref"]))
+    line_low = np.full(win_len, band_low, dtype=np.float64)
+    line_high = np.full(win_len, band_high, dtype=np.float64)
+    if level.get("type") == "trendline":
+        pts = level.get("points") or []
+        if len(pts) >= 2 and "ts" in pts[0] and "ts" in pts[-1]:
+            ts_a, ts_b = int(pts[0]["ts"]), int(pts[-1]["ts"])
+            if ts_b != ts_a:
+                slope_ts = (float(pts[-1]["price"]) - float(pts[0]["price"])) / (ts_b - ts_a)
+                recent_ts = np.array([to_unix_ts(ts) for ts in recent["timestamp"]], dtype=np.float64)
+                vals = float(pts[0]["price"]) + slope_ts * (recent_ts - ts_a)
+                line_low = vals
+                line_high = vals
 
     # 1. Fakeout (Spring / Upthrust) on the latest bar (or immediate prior bar)
     # Require meaningful wick penetration (> 0.22 * ATR) and decisive close back inside
     k = win_len - 1
     prev_c = closes[k - 1]
-    wick_pen_up = highs[k] - band_high
-    wick_pen_dn = band_low - lows[k]
-    if wick_pen_up > 0.22 * local_atr and closes[k] < band_high - 0.05 * local_atr:
-        if prev_c <= band_high + 0.15 * local_atr:
+    wick_pen_up = highs[k] - line_high[k]
+    wick_pen_dn = line_low[k] - lows[k]
+    if wick_pen_up > 0.22 * local_atr and closes[k] < line_high[k] - 0.05 * local_atr:
+        if prev_c <= line_high[k - 1] + 0.15 * local_atr:
             return "fakeout"
-    if wick_pen_dn > 0.22 * local_atr and closes[k] > band_low + 0.05 * local_atr:
-        if prev_c >= band_low - 0.15 * local_atr:
+    if wick_pen_dn > 0.22 * local_atr and closes[k] > line_low[k] + 0.05 * local_atr:
+        if prev_c >= line_low[k - 1] - 0.15 * local_atr:
             return "fakeout"
 
     # 2. Breakout & Retest within last 3~5 bars
@@ -581,22 +594,28 @@ def _classify_interaction(
     last_high = highs[-1]
     if win_len >= 3:
         # Bullish breakout earlier in window, now pulling back to test band_high
-        broke_up_idx = next((idx for idx in range(1, win_len - 1) if closes[idx] > band_high and closes[idx - 1] <= band_high), None)
+        broke_up_idx = next(
+            (idx for idx in range(1, win_len - 1) if closes[idx] > line_high[idx] and closes[idx - 1] <= line_high[idx - 1]),
+            None,
+        )
         if broke_up_idx is not None:
-            if last_low <= band_high + 0.55 * prox and last_close >= band_high - 0.15 * local_atr:
+            if last_low <= line_high[k] + 0.55 * prox and last_close >= line_high[k] - 0.15 * local_atr:
                 return "breakout_retest"
 
         # Bearish breakdown earlier in window, now bouncing to retest band_low
-        broke_dn_idx = next((idx for idx in range(1, win_len - 1) if closes[idx] < band_low and closes[idx - 1] >= band_low), None)
+        broke_dn_idx = next(
+            (idx for idx in range(1, win_len - 1) if closes[idx] < line_low[idx] and closes[idx - 1] >= line_low[idx - 1]),
+            None,
+        )
         if broke_dn_idx is not None:
-            if last_high >= band_low - 0.55 * prox and last_close <= band_low + 0.15 * local_atr:
+            if last_high >= line_low[k] - 0.55 * prox and last_close <= line_low[k] + 0.15 * local_atr:
                 return "breakout_retest"
 
     # 3. Breakout in the last 1~3 bars
     look_start = max(0, win_len - 3)
-    if last_close > band_high and np.any(closes[look_start:-1] <= band_high):
+    if last_close > line_high[k] and np.any(closes[look_start:-1] <= line_high[look_start:-1]):
         return "breakout"
-    if last_close < band_low and np.any(closes[look_start:-1] >= band_low):
+    if last_close < line_low[k] and np.any(closes[look_start:-1] >= line_low[look_start:-1]):
         return "breakout"
 
     # 4. Approaching (default for near-latest levels)

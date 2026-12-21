@@ -12,6 +12,8 @@ from src.price_action.volume_profile import compute_leg_vp_poc
 
 # 2026-12-12: every reversal pattern (M/W, triple, H&S) must be >= 2.0 * ATR tall to be drawn.
 CLASSIC_MIN_HEIGHT_ATR = 2.0
+# 2026-12-21: 因果去迎合定案——所有趋势线、水平多触位与几何轨道斜率 100% 由严格早于最新一根 K 线 (n-1)
+# 的历史已确认拐点锁定，绝不迎合最新收盘价，也不因最新一根破位而删除历史斜线。
 
 
 def detect_horizontal_sr(
@@ -48,9 +50,11 @@ def detect_horizontal_sr(
     ts_arr = [to_unix_ts(ts) for ts in df["timestamp"]]
     latest_ts = ts_arr[-1]
 
-    # Deduplicate all swing points by bar index, keeping highest prominence
+    # Deduplicate all confirmed historical swing points (< n - 1) by bar index, keeping highest prominence
     by_idx: dict[int, SwingPoint] = {}
     for pt in swing_highs + swing_lows + pivots:
+        if not pt.confirmed or pt.index >= n - 1:
+            continue
         prev = by_idx.get(pt.index)
         if prev is None or pt.prominence_atr > prev.prominence_atr:
             by_idx[pt.index] = pt
@@ -79,7 +83,7 @@ def detect_horizontal_sr(
         cl_indices = {p.index for p in cl}
 
         raw_touches: list[tuple[int, float, str, float, bool, bool]] = []
-        for i in range(n):
+        for i in range(n - 1):
             loc_atr = float(atr_arr[i]) if np.isfinite(atr_arr[i]) and atr_arr[i] > 0 else mean_atr
             loc_atr = max(loc_atr, 1e-6)
 
@@ -360,8 +364,8 @@ def detect_trendlines(
     last_time = times[-1]
     last_ts = ts_arr[-1]
 
-    piv_highs = [p for p in (pivots or []) if p.kind == "high"]
-    piv_lows = [p for p in (pivots or []) if p.kind == "low"]
+    piv_highs = [p for p in (pivots or []) if p.kind == "high" and p.confirmed and p.index <= last_idx - 2]
+    piv_lows = [p for p in (pivots or []) if p.kind == "low" and p.confirmed and p.index <= last_idx - 2]
 
     def _merge_swings(a: list[SwingPoint], b: list[SwingPoint]) -> list[SwingPoint]:
         by_idx: dict[int, SwingPoint] = {}
@@ -370,7 +374,9 @@ def detect_trendlines(
         return [by_idx[k] for k in sorted(by_idx.keys())]
 
     def _fit_side(swings_minor: list[SwingPoint], swings_major: list[SwingPoint], is_resistance: bool) -> list[dict]:
-        pts = _merge_swings(extract_recent_k_swings(swings_minor, max(recent_k, 8)), swings_major[-8:])
+        minor_hist = [p for p in swings_minor if p.confirmed and p.index <= last_idx - 2]
+        major_hist = [p for p in swings_major if p.confirmed and p.index <= last_idx - 2]
+        pts = _merge_swings(extract_recent_k_swings(minor_hist, max(recent_k, 8)), major_hist[-8:])
         if len(pts) < 2:
             return []
 
@@ -391,13 +397,13 @@ def detect_trendlines(
                 if proj <= 0:
                     continue
 
-                # Strict body non-penetration across ALL bars from p1.index to n - 1:
-                # Zero violations allowed on [p1.index, n - 2], and at most a fresh 1-bar breakout on n - 1.
+                # 2026-12-21: Strict body non-penetration across historical bars [p1.index, n - 2] ONLY.
+                # Never drop a historical trendline just because the latest bar (n - 1) broke through it.
                 violated = False
-                for b in range(p1.index, n):
+                for b in range(p1.index, last_idx):
                     y_b = p1.price + slope * (b - p1.index)
                     local_atr = max(float(atr_arr[b]), 1e-6)
-                    tol = (0.45 * local_atr) if b == last_idx else (0.12 * local_atr)
+                    tol = 0.12 * local_atr
                     if is_resistance:
                         if max(opens[b], closes[b]) > y_b + tol:
                             violated = True
@@ -409,10 +415,10 @@ def detect_trendlines(
                 if violated:
                     continue
 
-                # Count touches within 0.45 * ATR separated by >= 4 bars
+                # Count historical touches within 0.45 * ATR separated by >= 4 bars on [p1.index + 4, n - 2]
                 touch_points: list[tuple[int, float]] = [(p1.index, p1.price)]
                 last_t = p1.index
-                for b in range(p1.index + 4, n):
+                for b in range(p1.index + 4, last_idx):
                     if b - last_t < 4:
                         continue
                     y_b = p1.price + slope * (b - p1.index)
@@ -536,7 +542,9 @@ def detect_triangles_wedges_channels(
 ) -> list[dict]:
     """Detect strictly validated triangles, wedges, and parallel channels (same-timeframe candidates)."""
     n = len(df)
-    if n < 20 or len(pivots) < 4:
+    last_idx = n - 1
+    conf_pivots = [p for p in pivots if p.confirmed and p.index < last_idx]
+    if n < 20 or len(conf_pivots) < 4:
         return []
 
     highs = df["high"].to_numpy(dtype=np.float64)
@@ -545,23 +553,22 @@ def detect_triangles_wedges_channels(
     atr_arr = atr.to_numpy(dtype=np.float64)
     times = [format_bar_time(ts, timeframe) for ts in df["timestamp"]]
     ts_arr = [to_unix_ts(ts) for ts in df["timestamp"]]
-    last_idx = n - 1
     recency_limit = max(0, n - 90)
     min_span = TWC_MIN_SPAN.get(timeframe, 15)
     max_span = 120
 
     windows: list[tuple[list[SwingPoint], bool, SwingPoint | None]] = []
     # Confirmed ZigZag windows (5 to 8 pivots) with the preceding pivot as entry anchor
-    for i in range(max(1, len(pivots) - 10), len(pivots) - 4):
-        for j in range(i + 5, min(len(pivots), i + 8) + 1):
-            win = pivots[i:j]
+    for i in range(max(1, len(conf_pivots) - 10), len(conf_pivots) - 4):
+        for j in range(i + 5, min(len(conf_pivots), i + 8) + 1):
+            win = conf_pivots[i:j]
             span = win[-1].index - win[0].index
             if min_span <= span <= max_span and win[-1].index >= recency_limit:
-                windows.append((list(win), False, pivots[i - 1]))
+                windows.append((list(win), False, conf_pivots[i - 1]))
 
-    # Live forming boundary touch in the last 1~6 bars
-    if len(pivots) >= 5 and pivots[-1].index < last_idx:
-        last_piv = pivots[-1]
+    # Live forming boundary touch in the last 1~6 bars (confirmed=False, never tilts OLS rails)
+    if len(conf_pivots) >= 5 and conf_pivots[-1].index < last_idx:
+        last_piv = conf_pivots[-1]
         next_kind = "low" if last_piv.kind == "high" else "high"
         if next_kind == "high":
             idx_live = last_piv.index + 1 + int(np.argmax(highs[last_piv.index + 1 :]))
@@ -577,18 +584,21 @@ def detect_triangles_wedges_channels(
                 price=price_live,
                 kind=next_kind,
                 prominence_atr=1.0,
+                confirmed=False,
             )
-            for i in range(max(1, len(pivots) - 7), len(pivots) - 3):
-                win = list(pivots[i:]) + [live_pt]
+            for i in range(max(1, len(conf_pivots) - 7), len(conf_pivots) - 3):
+                win = list(conf_pivots[i:]) + [live_pt]
                 span = win[-1].index - win[0].index
                 if min_span <= span <= max_span:
-                    windows.append((win, True, pivots[i - 1]))
+                    windows.append((win, True, conf_pivots[i - 1]))
 
     candidates: list[dict] = []
     for win, is_live, entry_pt in windows:
         u_pts = [p for p in win if p.kind == "high"]
         d_pts = [p for p in win if p.kind == "low"]
-        if len(u_pts) < 2 or len(d_pts) < 2 or len(win) < 5:
+        u_conf = [p for p in u_pts if p.confirmed]
+        d_conf = [p for p in d_pts if p.confirmed]
+        if len(u_pts) < 2 or len(d_pts) < 2 or len(u_conf) < 2 or len(d_conf) < 2 or len(win) < 5:
             continue
         if max(len(u_pts), len(d_pts)) < 3:
             continue
@@ -605,8 +615,8 @@ def detect_triangles_wedges_channels(
         if any(b.index - a.index < min_gap for a, b in zip(d_pts, d_pts[1:])):
             continue
 
-        a_u, b_u = _fit_line_ols(u_pts)
-        a_d, b_d = _fit_line_ols(d_pts)
+        a_u, b_u = _fit_line_ols(u_conf)
+        a_d, b_d = _fit_line_ols(d_conf)
         fit_tol = TWC_FIT_TOL_ATR * local_atr
         if any(abs(p.price - (a_u * p.index + b_u)) > fit_tol for p in u_pts):
             continue
@@ -1195,6 +1205,7 @@ def detect_classic_patterns(
     n = len(df)
     if n < 15:
         return [], []
+    conf_pivots = [p for p in pivots if p.confirmed]
     min_height_mult = CLASSIC_MIN_HEIGHT_ATR
     min_sep = 4 if timeframe in ("1w", "1M") else 6
 
@@ -1235,7 +1246,7 @@ def detect_classic_patterns(
             bias,
             highs=highs,
             lows=lows,
-            pivots=pivots,
+            pivots=conf_pivots,
         )
 
     def _origin_point(origin_idx: int, origin_price: float, bias: str, height: float, local_atr: float) -> SwingPoint:
@@ -1274,9 +1285,9 @@ def detect_classic_patterns(
 
     detected: list[dict] = []
 
-    # 1. Head & Shoulders Top / Bottom & Triple Top / Bottom (5 consecutive pivots)
-    for i in range(len(pivots) - 4):
-        p1, p2, p3, p4, p5 = pivots[i : i + 5]
+    # 1. Head & Shoulders Top / Bottom & Triple Top / Bottom (5 consecutive confirmed pivots)
+    for i in range(len(conf_pivots) - 4):
+        p1, p2, p3, p4, p5 = conf_pivots[i : i + 5]
         if p5.index < recency_limit:
             continue
         local_atr = max(float(atr_arr[p5.index]), 1e-6)
@@ -1497,13 +1508,13 @@ def detect_classic_patterns(
                             }
                         detected.append(pat_dict)
 
-    # 2. Confirmed M-Top / W-Bottom (3 pivots + preceding P0 anchor when available)
-    for i in range(len(pivots) - 2):
-        p1, p2, p3 = pivots[i : i + 3]
+    # 2. Confirmed M-Top / W-Bottom (3 confirmed pivots + preceding P0 anchor when available)
+    for i in range(len(conf_pivots) - 2):
+        p1, p2, p3 = conf_pivots[i : i + 3]
         if p3.index < recency_limit:
             continue
         local_atr = max(float(atr_arr[p3.index]), 1e-6)
-        pts_seq = (pivots[i - 1], p1, p2, p3) if i >= 1 else (p1, p2, p3)
+        pts_seq = (conf_pivots[i - 1], p1, p2, p3) if i >= 1 else (p1, p2, p3)
 
         if p1.kind == "high" and p2.kind == "low" and p3.kind == "high":
             max_h = max(p1.price, p3.price)
@@ -1629,7 +1640,7 @@ def detect_classic_patterns(
                     detected.append(pat_dict)
 
     # 3. Live forming M-Top / W-Bottom on the 3rd leg (P0 -> P1 -> P2 -> P3_live)
-    p0, p1, p2 = (pivots[-3], pivots[-2], pivots[-1]) if len(pivots) >= 3 else (None, None, None)
+    p0, p1, p2 = (conf_pivots[-3], conf_pivots[-2], conf_pivots[-1]) if len(conf_pivots) >= 3 else (None, None, None)
     if p2 is not None and p2.index < n - 1:
         if p0.kind == "low" and p1.kind == "high" and p2.kind == "low":
             rel_h2 = int(np.argmax(highs[p2.index + 1 :]))
@@ -1737,8 +1748,8 @@ def detect_classic_patterns(
                     )
 
     # 4. Live forming Triple Top / Triple Bottom (P0 -> H1 -> L1 -> H2 -> L2 -> H3_live or mirror)
-    if len(pivots) >= 5:
-        tp0, tp1, tp2, tp3, tp4 = pivots[-5], pivots[-4], pivots[-3], pivots[-2], pivots[-1]
+    if len(conf_pivots) >= 5:
+        tp0, tp1, tp2, tp3, tp4 = conf_pivots[-5], conf_pivots[-4], conf_pivots[-3], conf_pivots[-2], conf_pivots[-1]
         if tp4.index < n - 1:
             if tp0.kind == "low" and tp1.kind == "high" and tp2.kind == "low" and tp3.kind == "high" and tp4.kind == "low":
                 rel_h3 = int(np.argmax(highs[tp4.index + 1 :]))
@@ -1850,12 +1861,14 @@ def detect_classic_patterns(
                         )
 
     # 5. Merge strict triangles, wedges, parallel channels, and rounding tops / bottoms (same timeframe only)
-    detected.extend(detect_triangles_wedges_channels(df, atr, pivots, timeframe))
-    detected.extend(detect_rounding_top_bottom(df, atr, pivots, timeframe))
+    detected.extend(detect_triangles_wedges_channels(df, atr, conf_pivots, timeframe))
+    detected.extend(detect_rounding_top_bottom(df, atr, conf_pivots, timeframe))
 
     if not detected:
         return [], []
 
+    # 2026-12-21: last_confirmed_pivot_idx 仅用于判定经典形态 ongoing vs previous 生命周期状态，
+    # 不影响任何斜率/几何/ZigZag 输出；保留 pivots[-1].index 以兼容右端未反转大波段（如 513120 1w）。
     last_confirmed_pivot_idx = pivots[-1].index if pivots else last_idx
     for pat in detected:
         pat["invalidated"] = bool(pat.get("invalidated", False))

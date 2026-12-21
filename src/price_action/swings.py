@@ -23,6 +23,7 @@ class SwingPoint:
     price: float
     kind: Literal["high", "low"]
     prominence_atr: float = 0.0
+    confirmed: bool = True
 
     def to_dict(self) -> dict:
         return {
@@ -33,6 +34,7 @@ class SwingPoint:
             "kind": self.kind,
             "type": self.kind,
             "prominence_atr": round(float(self.prominence_atr), 3),
+            "confirmed": bool(self.confirmed),
         }
 
 
@@ -172,7 +174,11 @@ def find_zigzag_pivots(
     atr_mult: float = 1.6,
     min_bars: int = 3,
 ) -> list[SwingPoint]:
-    """Detect strictly alternating major ZigZag pivots using ATR-adaptive reversal threshold."""
+    """Detect strictly alternating major ZigZag pivots using ATR-adaptive reversal threshold.
+
+    2026-12-21: 禁止把未确认右端/最新K线作为已确认 ZigZag 拐点。主循环反转确认的拐点
+    confirmed=True；末尾未反转确认的右端极值若落在 n-1 则绝不输出，否则标记 confirmed=False。
+    """
     n = len(df)
     if n < 5 or (timeframe == "1M" and n < MIN_BARS_1M):
         return []
@@ -284,10 +290,11 @@ def find_zigzag_pivots(
                 candidate_idx = sub_start + rel_max
                 candidate_price = float(highs[candidate_idx])
 
-    # Include final trailing extreme if it moved significantly from last pivot
+    # 2026-12-21: Trailing unreversed extreme must never land on the latest bar (n - 1),
+    # and even when strictly earlier (< n - 1), it must be marked confirmed=False.
     if pivots:
         last_p = pivots[-1]
-        if (candidate_idx - last_p.index) >= min_bars:
+        if candidate_idx < n - 1 and (candidate_idx - last_p.index) >= min_bars:
             final_price = float(highs[candidate_idx]) if direction == 1 else float(lows[candidate_idx])
             move = abs(final_price - last_p.price)
             if move >= 0.8 * atr_mult * max(float(atr_arr[candidate_idx]), 1e-6):
@@ -299,6 +306,7 @@ def find_zigzag_pivots(
                         price=final_price,
                         kind="high" if direction == 1 else "low",
                         prominence_atr=move / max(float(atr_arr[candidate_idx]), 1e-6),
+                        confirmed=False,
                     )
                 )
 

@@ -1573,6 +1573,149 @@ def test_six_tier_scoring_core_rules() -> None:
     assert latest_clx[0]["score"] > max(a["score"] for a in anchor_clx)
 
 
+def test_trendline_never_uses_latest_bar_as_anchor() -> None:
+    """With only 1 historical swing low and a low on the latest bar (n - 1), emit 0 rising support trendlines."""
+    n = 45
+    closes = np.full(n, 11.5)
+    opens = np.full(n, 11.48)
+    highs = np.full(n, 11.55)
+    lows = np.full(n, 11.40)
+
+    # Single historical V-bottom at idx=15 (price 10.0)
+    for k in range(10, 21):
+        dist = abs(k - 15)
+        base = 10.0 + 0.30 * dist
+        closes[k] = base + 0.05
+        opens[k] = base + 0.02
+        lows[k] = base
+        highs[k] = base + 0.10
+
+    # Latest bar (n - 1) makes a higher low at 10.60 — must NOT be used as a 2nd anchor
+    opens[-1] = 10.75
+    closes[-1] = 10.70
+    lows[-1] = 10.60
+    highs[-1] = 10.80
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, np.full(n, 1_000_000.0), timeframe="1d")
+    atr = compute_atr(df)
+    sh, sl = find_minor_swings(df, "1d", order=3, atr=atr)
+    pivots = find_zigzag_pivots(df, "1d", atr=atr, atr_mult=1.5, min_bars=3)
+
+    tlines = detect_trendlines(df, atr, sh, sl, pivots=pivots, timeframe="1d")
+    up_lines = [t for t in tlines if t["direction"] == "up"]
+    assert len(up_lines) == 0, f"Latest bar must never serve as 2nd anchor, got {up_lines}"
+
+
+def test_trendline_slope_invariant_to_latest_bar_and_keeps_breakdown() -> None:
+    """Historical rising support slope/price_ref must be 100% invariant to latest bar (far above / retest / -2.5*ATR breakdown)."""
+    n = 60
+
+    def _build_df(last_open: float, last_high: float, last_low: float, last_close: float) -> pd.DataFrame:
+        closes = np.zeros(n)
+        for i in range(n):
+            base = 10.0 + 0.05 * i
+            phase = abs(((i - 10) % 15) - 7.5)
+            closes[i] = base + 0.08 * (7.5 - abs(phase - 7.5))
+        lows = closes - 0.03
+        highs = closes + 0.03
+        opens = closes - 0.01
+        for idx in (10, 25, 40):
+            lows[idx] = 10.0 + 0.05 * idx
+            closes[idx] = lows[idx] + 0.04
+            opens[idx] = lows[idx] + 0.02
+            highs[idx] = closes[idx] + 0.02
+        opens[-1] = last_open
+        highs[-1] = last_high
+        lows[-1] = last_low
+        closes[-1] = last_close
+        return _make_ohlcv_df(opens, highs, lows, closes, np.full(n, 1_000_000.0), timeframe="1d")
+
+    expected_proj = 10.0 + 0.05 * (n - 1)  # 12.95
+    # 3 paths for bar n-1: far above, exact retest, big breakdown (-2.5 * ATR)
+    df_base = _build_df(expected_proj + 0.8, expected_proj + 0.9, expected_proj + 0.7, expected_proj + 0.85)
+    atr_val = float(compute_atr(df_base).iloc[-1])
+
+    paths = {
+        "above": df_base,
+        "retest": _build_df(expected_proj + 0.08, expected_proj + 0.12, expected_proj - 0.01, expected_proj + 0.04),
+        "breakdown": _build_df(
+            expected_proj - 0.2 * atr_val,
+            expected_proj - 0.1 * atr_val,
+            expected_proj - 2.6 * atr_val,
+            expected_proj - 2.5 * atr_val,
+        ),
+    }
+
+    results: dict[str, dict] = {}
+    for name, df_p in paths.items():
+        atr_p = compute_atr(df_p)
+        sh_p, sl_p = find_minor_swings(df_p, "1d", order=3, atr=atr_p)
+        piv_p = find_zigzag_pivots(df_p, "1d", atr=atr_p, atr_mult=1.5, min_bars=3)
+        tlines = detect_trendlines(df_p, atr_p, sh_p, sl_p, pivots=piv_p, timeframe="1d")
+        up_lines = [t for t in tlines if t["direction"] == "up"]
+        assert len(up_lines) >= 1, f"{name}: expected rising support trendline to be preserved"
+        results[name] = up_lines[0]
+
+    def _slope_of(tl: dict) -> float:
+        pts = tl["points"]
+        return (pts[-1]["price"] - pts[0]["price"]) / max(1, pts[-1]["ts"] - pts[0]["ts"])
+
+    ref_price = results["above"]["price_ref"]
+    ref_slope = _slope_of(results["above"])
+    for name in ("retest", "breakdown"):
+        assert results[name]["price_ref"] == pytest.approx(ref_price, abs=1e-9), f"{name} price_ref drifted"
+        assert _slope_of(results[name]) == pytest.approx(ref_slope, abs=1e-12), f"{name} slope drifted"
+        assert results[name]["points"][:-1] == results["above"]["points"][:-1], f"{name} historical anchors drifted"
+
+    # Also verify _classify_interaction detects breakout on a fresh close below rising support
+    proj_line = float(results["above"]["price_ref"])
+    df_brk_near = _build_df(
+        proj_line + 0.05,
+        proj_line + 0.06,
+        proj_line - 0.15 * atr_val,
+        proj_line - 0.12 * atr_val,
+    )
+    atr_near = compute_atr(df_brk_near)
+    inter = _classify_interaction(df_brk_near, atr_near, results["above"], True, prox=max(0.3, atr_val))
+    assert inter == "breakout"
+
+
+def test_zigzag_never_marks_latest_bar_as_confirmed_pivot() -> None:
+    """Sharp rally or drop on the latest bar (n - 1) must never produce a confirmed ZigZag pivot at n - 1."""
+    n = 40
+    # Up-down-up base, then a huge rally on n-1; and mirror with a huge drop on n-1
+    t = np.arange(n, dtype=np.float64)
+    base_c = 10.0 + 0.6 * np.sin(t / 4.0)
+
+    for sign in (1.0, -1.0):
+        closes = base_c.copy()
+        opens = closes - 0.02
+        highs = closes + 0.05
+        lows = closes - 0.05
+        if sign > 0:
+            opens[-1] = closes[-2]
+            lows[-1] = closes[-2] - 0.02
+            closes[-1] = closes[-2] + 3.0
+            highs[-1] = closes[-1] + 0.1
+        else:
+            opens[-1] = closes[-2]
+            highs[-1] = closes[-2] + 0.02
+            closes[-1] = closes[-2] - 3.0
+            lows[-1] = closes[-1] - 0.1
+
+        df = _make_ohlcv_df(opens, highs, lows, closes, np.full(n, 1_000_000.0), timeframe="1d")
+        atr = compute_atr(df)
+        pivots = find_zigzag_pivots(df, "1d", atr=atr, atr_mult=1.6, min_bars=3)
+        confirmed = [p for p in pivots if p.confirmed]
+        assert all(p.index < n - 1 for p in confirmed), f"Confirmed pivot landed on n-1: {confirmed}"
+        assert all(p.index < n - 1 for p in pivots), f"Trailing pivot must not land on n-1: {pivots}"
+
+        res = analyze_timeframe(df, "1d", load_settings())
+        latest_time = res["latest_time"]
+        assert all(z["time"] != latest_time for z in res["zigzag"]), "Exported zigzag must not land on latest bar"
+
+
+
 
 
 
