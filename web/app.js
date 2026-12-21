@@ -2548,6 +2548,51 @@
     }
   }
 
+  // 2026-12-21: 保持开启时自动无感刷新机制（前台 2 分钟轮询 + 切回标签页/恢复联网检测，30s 防抖）
+  const AUTO_POLL_INTERVAL_MS = 120 * 1000;
+  const AUTO_POLL_MIN_GAP_MS = 30 * 1000;
+  let autoCheckInFlight = false;
+  let lastAutoCheckAt = 0;
+
+  async function checkForRemoteDataUpdate(forceCheck = false) {
+    if (location.protocol === 'file:') return false;
+    if (autoCheckInFlight || !state.report || document.hidden) return false;
+    const now = Date.now();
+    if (!forceCheck && now - lastAutoCheckAt < AUTO_POLL_MIN_GAP_MS) return false;
+
+    autoCheckInFlight = true;
+    lastAutoCheckAt = now;
+    try {
+      const resp = await fetch(`./data/latest_report.json?t=${Date.now()}`, { cache: 'no-store' });
+      if (!resp.ok) return false;
+      const remoteData = await resp.json();
+      const remoteVer = getReportVersion(remoteData);
+      const currentVer = state.cacheVersion || getReportVersion(state.report);
+      if (!remoteVer || remoteVer === currentVer) return false;
+
+      state.rawDetailCache.clear();
+      state.symbolDetailCache.clear();
+      state.loadedBoards.clear();
+      state.extraEtfsLoaded = false;
+      if (CacheWorkerClient && typeof CacheWorkerClient.syncVersion === 'function') {
+        await CacheWorkerClient.syncVersion(remoteVer);
+      }
+      await loadReport(true);
+      const slotLabel = remoteData.update_mode === 'intraday'
+        ? (remoteData.snapshot_slot || remoteData.trading_date || '盘中')
+        : `${remoteData.trading_date || ''} 收盘`.trim();
+      showToast(`已自动同步最新数据（${slotLabel}）`, 3500);
+      return true;
+    } catch (_) {
+      // 后台静默轮询异常不打扰用户
+      return false;
+    } finally {
+      autoCheckInFlight = false;
+    }
+  }
+
+  window.__paCheckRemoteUpdate = () => checkForRemoteDataUpdate(true);
+
   function applyFilters() {
     const q = state.searchQuery.trim().toLowerCase();
 
@@ -4008,7 +4053,7 @@
       els.refreshBtnText.textContent = '刷新中';
 
       const isStaticHost = window.location.hostname.endsWith('github.io') || window.location.protocol === 'file:';
-      const staticHint = '云端静态版每日 15:30 自动更新；如需立即重跑请在 GitHub Actions 点击 Run workflow';
+      const staticHint = '云端盘中 10:30/11:30/14:00/15:00 及 15:30 收盘自动更新，网页保持开启会自动同步最新数据';
 
       try {
         if (isStaticHost) {
@@ -4070,4 +4115,15 @@
   applyMobileLayoutState();
   syncFullscreenBtn();
   loadReport(false);
+
+  // 2026-12-21: 启动前台自动轮询与切回/恢复联网检测
+  setInterval(() => {
+    checkForRemoteDataUpdate(false);
+  }, AUTO_POLL_INTERVAL_MS);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) checkForRemoteDataUpdate(false);
+  });
+  window.addEventListener('online', () => {
+    if (!document.hidden) checkForRemoteDataUpdate(false);
+  });
 })();

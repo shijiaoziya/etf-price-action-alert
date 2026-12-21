@@ -2762,6 +2762,64 @@ def run_audit() -> dict[str, Any]:
             ):
                 fail("StarFavorites", metrics["star_favorites"])
 
+            # ---------- 14. Silent Auto-Refresh Poller ----------
+            ctx_auto = browser.new_context(viewport={"width": 1600, "height": 1000})
+            auto_page = ctx_auto.new_page()
+            auto_page.add_init_script(AUDIT_INIT_SCRIPT)
+            attach_error_listeners(auto_page)
+            auto_page.goto(BASE_URL, wait_until="load", timeout=30000)
+            auto_page.locator(".etf-item").first.wait_for(state="visible", timeout=15000)
+            auto_page.locator("#chartLoading").wait_for(state="hidden", timeout=15000)
+            two_raf(auto_page)
+
+            before_badge = auto_page.locator("#snapshotStatusBadge").inner_text().strip()
+            updated_report = dict(report)
+            updated_report["data_version"] = f"{report.get('data_version') or 'v'}-auto-1500"
+            updated_report["update_mode"] = "intraday"
+            updated_report["snapshot_slot"] = "15:00"
+            updated_body = json.dumps(updated_report, ensure_ascii=False)
+
+            auto_page.route(
+                "**/data/latest_report.json*",
+                lambda route: route.fulfill(
+                    status=200,
+                    content_type="application/json",
+                    body=updated_body,
+                ),
+            )
+            err_snap_auto = (len(console_errors), len(page_errors), len(request_failures), len(http_errors))
+            auto_triggered = auto_page.evaluate("() => window.__paCheckRemoteUpdate()")
+            auto_page.wait_for_function(
+                "() => (document.getElementById('snapshotStatusBadge')?.textContent || '').includes('15:00')",
+                timeout=10000,
+            )
+            two_raf(auto_page)
+            after_badge = auto_page.locator("#snapshotStatusBadge").inner_text().strip()
+            toast_text = auto_page.locator("#toast").inner_text().strip()
+            auto_page.unroute("**/data/latest_report.json*")
+            ctx_auto.close()
+
+            auto_err_delta = (
+                len(console_errors) - err_snap_auto[0],
+                len(page_errors) - err_snap_auto[1],
+                len(request_failures) - err_snap_auto[2],
+                len(http_errors) - err_snap_auto[3],
+            )
+            metrics["auto_refresh"] = {
+                "triggered": bool(auto_triggered),
+                "beforeBadge": before_badge,
+                "afterBadge": after_badge,
+                "toastText": toast_text,
+                "errorDelta": auto_err_delta,
+            }
+            if (
+                not auto_triggered
+                or "15:00" not in after_badge
+                or "已自动同步最新数据" not in toast_text
+                or any(x > 0 for x in auto_err_delta)
+            ):
+                fail("AutoRefresh", metrics["auto_refresh"])
+
             browser.close()
     finally:
         proc.terminate()
