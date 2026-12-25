@@ -202,8 +202,13 @@ def detect_horizontal_sr(
         )
 
     multi_touch_cands.sort(key=lambda c: c["score"], reverse=True)
-    # Keep cleanest 2~3 multi-touch bands (deduplicated within 0.6 * mean_atr)
-    dedup_tol = 0.6 * mean_atr
+    # 2026-12-25: 定案——使用 min(mean_atr, latest_atr) 作为水平位去重容差基准，防止历史高波动拉大容差吞掉当前低位附近的真实前低
+    latest_atr = max(
+        float(atr_arr[-1]) if len(atr_arr) and np.isfinite(atr_arr[-1]) and atr_arr[-1] > 0 else mean_atr,
+        1e-6,
+    )
+    # Keep cleanest 2~3 multi-touch bands (deduplicated within 0.6 * min(mean_atr, latest_atr))
+    dedup_tol = 0.6 * min(mean_atr, latest_atr)
     selected: list[dict] = []
     for cand in multi_touch_cands:
         if len(selected) >= 3:
@@ -261,7 +266,7 @@ def detect_horizontal_sr(
 
     recent_prior_cands: list[dict] = []
     if recent_high_swings:
-        rh = max(recent_high_swings, key=lambda p: (float(p.prominence_atr), float(p.price)))
+        rh = max(recent_high_swings, key=lambda p: (float(p.price), float(p.prominence_atr), int(p.index)))
     else:
         rh_idx = min_idx + int(np.argmax(highs[min_idx:]))
         rh = SwingPoint(rh_idx, times[rh_idx], ts_arr[rh_idx], float(highs[rh_idx]), "high", 1.0)
@@ -284,7 +289,8 @@ def detect_horizontal_sr(
     )
 
     if recent_low_swings:
-        rl = max(recent_low_swings, key=lambda p: (float(p.prominence_atr), -float(p.price)))
+        # 2026-12-25: 定案——近期前高/近期前低按真实极值优先选取（同价再比 prominence_atr 与 bar index），确保 515880 日线与周线均选出真正的 0.354 前低
+        rl = max(recent_low_swings, key=lambda p: (-float(p.price), float(p.prominence_atr), int(p.index)))
     else:
         rl_idx = min_idx + int(np.argmin(lows[min_idx:]))
         rl = SwingPoint(rl_idx, times[rl_idx], ts_arr[rl_idx], float(lows[rl_idx]), "low", 1.0)

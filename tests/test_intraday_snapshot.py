@@ -1004,3 +1004,69 @@ def test_proportional_qfq_strictly_positive_deep_history(
     assert df_1d["close"].iloc[0] == pytest.approx(1.02 * (3.30 / 9.90), rel=1e-6)
 
 
+def test_ths_industry_daily_incremental_skip_self_heal_and_preserve_on_502(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify THS daily fetcher skips complete historical years, self-heals incomplete years, and preserves cache on 502."""
+    monkeypatch.setattr(fetcher.time, "sleep", lambda *_: None)
+
+    dates_2022 = list(pd.bdate_range("2022-01-04", "2022-12-30"))[:100]
+    dates_2023 = list(pd.bdate_range("2023-01-03", "2023-12-29"))[:242]
+    dates_2024_full = list(pd.bdate_range("2024-01-02", "2024-12-31"))[:242]
+    dates_2024_partial = dates_2024_full[:30]
+    cur_year = datetime.now(ZoneInfo("Asia/Shanghai")).year
+    dates_cur = list(pd.bdate_range(f"{cur_year}-01-02", periods=10))
+
+    existing_rows: list[tuple[str, float, float, float, float, float]] = []
+    for dt in dates_2022 + dates_2023 + dates_2024_partial:
+        existing_rows.append((dt.strftime("%Y-%m-%d"), 1000.0, 1010.0, 990.0, 1005.0, 50000.0))
+    existing_1d = _make_1d_df(existing_rows, symbol="sec_ths881273")
+
+    def _fmt_data(dts: list[pd.Timestamp], close_val: float) -> str:
+        return ";".join(
+            f"{dt.strftime('%Y%m%d')},1000,1010,990,{close_val},50000,100000" for dt in dts
+        )
+
+    requested_urls: list[str] = []
+
+    def fake_jsonp(url: str, timeout: int = 15, retries: int = 5) -> dict:
+        requested_urls.append(url)
+        if "last.js" in url:
+            return {
+                "year": {
+                    "2022": 242,
+                    "2023": len(dates_2023),
+                    "2024": len(dates_2024_full),
+                    str(cur_year): len(dates_cur),
+                },
+                "data": _fmt_data(dates_cur, 1200.0),
+            }
+        if "/2022.js" in url:
+            raise RuntimeError("502 Bad Gateway")
+        if "/2024.js" in url:
+            return {"data": _fmt_data(dates_2024_full, 1100.0)}
+        if f"/{cur_year}.js" in url:
+            return {"data": _fmt_data(dates_cur, 1200.0)}
+        if "today.js" in url:
+            return {}
+        raise AssertionError(f"Unexpected URL requested: {url}")
+
+    monkeypatch.setattr(fetcher, "_request_ths_jsonp", fake_jsonp)
+
+    df = fetcher.fetch_ths_industry_daily("881273", "sec_ths881273", existing_1d=existing_1d)
+
+    # 2023 is complete -> skipped
+    assert not any("/2023.js" in u for u in requested_urls)
+    # 2024 is incomplete -> fetched and self-healed to full 242 bars
+    assert any("/2024.js" in u for u in requested_urls)
+    assert len(df[df["timestamp"].dt.year == 2024]) == len(dates_2024_full)
+    # 2022 hit 502 -> existing 100 cached bars preserved
+    assert len(df[df["timestamp"].dt.year == 2022]) == len(dates_2022)
+    # 2023 complete cache preserved
+    assert len(df[df["timestamp"].dt.year == 2023]) == len(dates_2023)
+    # Current year fetched
+    assert any(f"/{cur_year}.js" in u for u in requested_urls)
+    assert len(df[df["timestamp"].dt.year == cur_year]) == len(dates_cur)
+
+
+

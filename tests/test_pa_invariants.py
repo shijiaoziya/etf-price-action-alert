@@ -1752,6 +1752,56 @@ def test_zigzag_never_marks_latest_bar_as_confirmed_pivot() -> None:
         assert all(z["time"] != latest_time for z in res["zigzag"]), "Exported zigzag must not land on latest bar"
 
 
+def test_recent_prior_low_picks_true_lowest_over_higher_prominence_515880() -> None:
+    """515880 regression: recent_prior_low must pick true lowest (0.354) over higher-prominence higher swing low and score > 0 on 1d."""
+    n = 120
+    closes = np.full(n, 0.430, dtype=np.float64)
+    # Early high-volatility regime (bars 0..59) so mean_atr >> latest_atr
+    for i in range(60):
+        closes[i] = 0.65 + 0.12 * np.sin(i / 2.5)
+    opens = closes - 0.01
+    highs = closes + 0.03
+    lows = closes - 0.03
+
+    # Recent 60 bars (60..119):
+    # 1) Higher-prominence swing low around bar 72 at 0.395 with sharp rally to 0.490
+    seg1 = np.linspace(0.55, 0.395, 13)
+    seg2 = np.linspace(0.395, 0.490, 12)
+    seg3 = np.linspace(0.490, 0.375, 10)
+    # 2) True lowest swing low around bar 105 at 0.354 with milder bounce to 0.375, then pullback to 0.360
+    seg4 = np.linspace(0.375, 0.354, 11)
+    seg5 = np.linspace(0.354, 0.376, 8)
+    seg6 = np.linspace(0.376, 0.360, 6)
+    recent_c = np.concatenate([seg1, seg2, seg3, seg4, seg5, seg6])
+    assert len(recent_c) == 60
+    closes[60:] = recent_c
+    opens[60:] = closes[60:] + 0.002
+    highs[60:] = np.maximum(opens[60:], closes[60:]) + 0.004
+    lows[60:] = np.minimum(opens[60:], closes[60:]) - 0.004
+    # Pin exact swing lows (ensure no neighboring bar dips below 0.354)
+    lows[60:] = np.maximum(lows[60:], 0.358)
+    lows[72] = 0.395
+    lows[105] = 0.354
+    closes[119] = 0.360
+    lows[119] = 0.356
+    highs[119] = 0.364
+
+    df = _make_ohlcv_df(opens, highs, lows, closes, np.full(n, 2_000_000.0), timeframe="1d", symbol="515880")
+    settings = load_settings()
+    res_1d = analyze_timeframe(df, "1d", settings)
+    rpl = [
+        x
+        for x in res_1d["key_levels"]
+        if x.get("type") == "horizontal_sr" and x.get("subtype") == "recent_prior_low"
+    ]
+    assert len(rpl) == 1
+    assert rpl[0]["price_ref"] == pytest.approx(0.354, abs=1e-4)
+
+    sym_res = analyze_symbol({"symbol": "515880", "name": "通信ETF", "board": "etf"}, {"1d": df}, settings)
+    assert sym_res["scores"]["1d"] > 0.0
+
+
+
 
 
 

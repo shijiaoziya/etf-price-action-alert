@@ -88,7 +88,7 @@ def _request_json(
         except Exception as exc:
             last_exc = exc
             if attempt < retries - 1:
-                time.sleep(0.5 * (2**attempt))
+                time.sleep(min(10.0, 1.0 * (2**attempt)))
     raise RuntimeError(f"Request failed after {retries} attempts: {url} {params} -> {last_exc}")
 
 
@@ -1060,7 +1060,7 @@ def _request_ths_jsonp(url: str, timeout: int = 15, retries: int = 3) -> dict[st
         except Exception as exc:
             last_exc = exc
             if attempt < retries - 1:
-                time.sleep(0.5 * (2**attempt))
+                time.sleep(min(10.0, 1.0 * (2**attempt)))
     raise RuntimeError(f"THS request failed after {retries} attempts: {url} -> {last_exc}")
 
 
@@ -1101,25 +1101,90 @@ def _parse_ths_kline_data(data_str: str, cache_id: str) -> list[dict[str, Any]]:
 def fetch_ths_industry_daily(
     ths_code: str,
     cache_id: str,
+    existing_1d: pd.DataFrame | None = None,
     timeout: int = 15,
-    retries: int = 3,
+    retries: int = 5,
 ) -> pd.DataFrame:
-    """Fetch full-history daily OHLCV + amount for a THS industry index from d.10jqka.com.cn."""
-    last_payload = _request_ths_jsonp(
-        THS_KLINE_LAST_URL.format(ths_code=ths_code),
-        timeout=timeout,
-        retries=retries,
-    )
+    """Fetch daily OHLCV + amount for a THS industry index with incremental year skipping & 502 preservation."""
+    # 2026-12-25: 定案——同花顺行业日线增量跳过完整历史年、残缺年自愈、502 保留旧缓存并集去重，防止断年跳空与历史被抹除
+    cols_with_amt = CANONICAL_COLUMNS + ["amount"]
+
+    try:
+        last_payload = _request_ths_jsonp(
+            THS_KLINE_LAST_URL.format(ths_code=ths_code),
+            timeout=timeout,
+            retries=retries,
+        )
+    except Exception as exc:
+        logger.warning("THS last.js failed for %s (%s): %s", cache_id, ths_code, exc)
+        if existing_1d is not None and not existing_1d.empty:
+            preserved = clean_ohlcv(existing_1d[CANONICAL_COLUMNS], cache_id, timeframe="1d")
+            if not preserved.empty:
+                preserved["amount"] = (
+                    pd.to_numeric(existing_1d["amount"], errors="coerce").fillna(0.0).astype("float64")
+                    if "amount" in existing_1d.columns
+                    else 0.0
+                )
+                return preserved[cols_with_amt].reset_index(drop=True)
+        raise
+
     years_raw = last_payload.get("year")
+    expected_by_year: dict[str, int | None] = {}
     if isinstance(years_raw, dict):
-        years = sorted(str(y) for y in years_raw.keys())
+        for k, v in years_raw.items():
+            try:
+                expected_by_year[str(k)] = int(v) if v is not None else None
+            except (TypeError, ValueError):
+                expected_by_year[str(k)] = None
+        years = sorted(expected_by_year.keys())
     elif isinstance(years_raw, list):
-        years = sorted(str(y) for y in years_raw)
+        expected_by_year = {str(y): None for y in years_raw}
+        years = sorted(expected_by_year.keys())
     else:
         years = []
 
-    records: list[dict[str, Any]] = []
+    cached_by_year: dict[str, tuple[int, int]] = {}
+    existing_records: list[dict[str, Any]] = []
+    if existing_1d is not None and not existing_1d.empty:
+        ex_df = existing_1d.copy()
+        ex_df["timestamp"] = pd.to_datetime(ex_df["timestamp"], errors="coerce")
+        ex_df = ex_df.dropna(subset=["timestamp"]).sort_values("timestamp", kind="mergesort")
+        if not ex_df.empty:
+            for yr_val, grp in ex_df.groupby(ex_df["timestamp"].dt.year.astype(str)):
+                ts_vals = grp["timestamp"].drop_duplicates().sort_values()
+                cnt = int(len(ts_vals))
+                max_gap = int(ts_vals.diff().dt.days.max()) if cnt >= 2 else 999
+                cached_by_year[str(yr_val)] = (cnt, max_gap)
+            has_amt = "amount" in ex_df.columns
+            for row in ex_df.itertuples(index=False):
+                existing_records.append(
+                    {
+                        "timestamp": row.timestamp,
+                        "symbol": cache_id,
+                        "open": row.open,
+                        "high": row.high,
+                        "low": row.low,
+                        "close": row.close,
+                        "volume": row.volume,
+                        "amount": getattr(row, "amount", 0.0) if has_amt else 0.0,
+                    }
+                )
+
+    current_year = str(datetime.now(ZoneInfo("Asia/Shanghai")).year)
+    fetched_records: list[dict[str, Any]] = []
     for yr in years:
+        exp_cnt = expected_by_year.get(yr)
+        cached_cnt, cached_gap = cached_by_year.get(yr, (0, 999))
+        is_complete_hist = (
+            yr != current_year
+            and cached_cnt > 0
+            and cached_gap <= 30
+            and (exp_cnt is None or cached_cnt >= exp_cnt)
+        )
+        if is_complete_hist:
+            continue
+
+        time.sleep(0.18)
         try:
             yr_payload = _request_ths_jsonp(
                 THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
@@ -1127,14 +1192,17 @@ def fetch_ths_industry_daily(
                 retries=retries,
             )
             if yr_payload.get("data"):
-                records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
+                fetched_records.extend(_parse_ths_kline_data(str(yr_payload["data"]), cache_id))
         except Exception as exc:
             logger.warning("THS year %s unavailable for %s (%s): %s", yr, cache_id, ths_code, exc)
 
     if last_payload.get("data"):
-        records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
+        fetched_records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
 
-    existing_max_ts = max((pd.Timestamp(r["timestamp"]) for r in records), default=None)
+    existing_max_ts = max(
+        (pd.Timestamp(r["timestamp"]) for r in (existing_records + fetched_records)),
+        default=None,
+    )
     try:
         today_payload = _request_ths_jsonp(
             THS_KLINE_TODAY_URL.format(ths_code=ths_code),
@@ -1146,11 +1214,11 @@ def fetch_ths_industry_daily(
             rec_ts = pd.Timestamp(rec["timestamp"])
             if existing_max_ts is None or rec_ts > existing_max_ts:
                 rec.setdefault("amount", 0.0)
-                records.append(rec)
+                fetched_records.append(rec)
     except Exception as exc:
         logger.debug("THS today.js fallback skipped for %s (%s): %s", cache_id, ths_code, exc)
 
-    cols_with_amt = CANONICAL_COLUMNS + ["amount"]
+    records = existing_records + fetched_records
     if not records:
         return pd.DataFrame(columns=cols_with_amt)
 
@@ -1158,10 +1226,22 @@ def fetch_ths_industry_daily(
         rec.setdefault("amount", 0.0)
 
     raw_df = pd.DataFrame(records)
+    raw_df["timestamp"] = pd.to_datetime(raw_df["timestamp"], errors="coerce")
+    raw_df = raw_df.dropna(subset=["timestamp"]).drop_duplicates(subset=["timestamp"], keep="last")
     raw_df["amount"] = pd.to_numeric(raw_df["amount"], errors="coerce").replace([np.inf, -np.inf], np.nan).fillna(0.0).astype("float64")
     clean_df = clean_ohlcv(raw_df[CANONICAL_COLUMNS], cache_id, timeframe="1d")
     if clean_df.empty:
         return pd.DataFrame(columns=cols_with_amt)
+
+    if len(clean_df) >= 2:
+        max_merged_gap = int(clean_df["timestamp"].sort_values().diff().dt.days.max())
+        if max_merged_gap > 30:
+            logger.warning(
+                "THS merged 1d still has %d-day gap (>30d) for %s (%s)",
+                max_merged_gap,
+                cache_id,
+                ths_code,
+            )
 
     amt_df = (
         raw_df[["timestamp", "amount"]]
@@ -1514,8 +1594,9 @@ def process_one_item(
                 df_1d_full = fetch_ths_industry_daily(
                     ths_code,
                     cache_id,
+                    existing_1d=existing_1d,
                     timeout=timeout,
-                    retries=retries,
+                    retries=max(retries, 5),
                 )
             df_1d = df_1d_full[CANONICAL_COLUMNS].copy()
             save_ohlcv(df_1d, cache_id, "1d", cache_dir=cache_dir)
@@ -1713,6 +1794,9 @@ def _fetch_items_concurrently(
     hourly_bars = int(pag_cfg.get("hourly_fetch_bars", 320))
     resolved_cache_dir = Path(cache_dir) if cache_dir is not None else (ROOT_DIR / ds_cfg.get("cache", {}).get("dir", "data/cache"))
     concurrency = int(max_workers) if max_workers is not None else int(ds_cfg.get("concurrency", 6))
+    # 2026-12-25: 定案——同花顺行业（sector / source=ths）并发上限压到 min(concurrency, 3) 避免打爆同花顺接口导致 502
+    if any(str(item.get("board", "")) == "sector" or str(item.get("source", "")) == "ths" for item in items):
+        concurrency = min(concurrency, 3)
     timeout = int(ds_cfg.get("timeout_seconds", 15))
     retries = int(ds_cfg.get("retry_count", 3))
 
