@@ -689,6 +689,9 @@ def test_exported_241_symbols_scoring_invariants(universe: list[dict[str, str]])
                 ma_by_tf.setdefault(tf, []).append(float(sc))
 
         assert climax_anchors <= 2, f"{fpath.name}: climax_anchor count={climax_anchors} > 2"
+        assert sum(1 for item in trig if item.get("type") == "consolidation_zone") == 0, (
+            f"{fpath.name}: consolidation_zone must not appear in triggered_structures"
+        )
         assert all(tf == "1w" for tf in vp_poc_tfs) and len(vp_poc_tfs) <= 1, (
             f"{fpath.name}: invalid vp_poc timeframes {vp_poc_tfs}"
         )

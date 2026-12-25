@@ -339,6 +339,16 @@ def test_four_interaction_types_and_weighted_scoring() -> None:
     )
     assert _classify_interaction(df_rt, atr_s, base_lv, True, prox) == "breakout_retest"
 
+    # 5. Interaction multipliers: only fakeout=1.50, all others=1.00
+    from src.price_action.scorer import INTERACTION_MULT
+    assert INTERACTION_MULT == {
+        "fakeout": 1.50,
+        "breakout_retest": 1.00,
+        "breakout": 1.00,
+        "approaching": 1.00,
+        "none": 1.00,
+    }
+
 
 @pytest.mark.parametrize("symbol", ["588000", "518880", "159915", "513030", "512400"])
 def test_real_etf_three_timeframe_analysis_and_weights(symbol: str) -> None:
@@ -1506,7 +1516,7 @@ def test_pattern_origin_near_1x_swing_pivot() -> None:
 
 
 def test_six_tier_scoring_core_rules() -> None:
-    """Verify 6-tier scoring core rules: touches, zone duration, climax_latest > anchor (<=2), vp_poc 1w-only, fib/ma caps."""
+    """Verify 6-tier scoring core rules: 0.5-step touch_mult, fakeout=1.5x only, consolidation_zone excluded, climax_latest > anchor (<=2), vp_poc 1w-only."""
     common_kw = dict(
         pattern_map={},
         tf_ts_list=[],
@@ -1520,23 +1530,50 @@ def test_six_tier_scoring_core_rules() -> None:
         dist=0.0,
     )
 
-    # 1. Multi-touch horizontal_sr and trendline: more touches -> strictly higher score
+    # 1. Multi-touch horizontal_sr, trendline, pattern_upper/lower: exact 0.5-step touch_mult
     hsr_1 = _score_key_level({"type": "horizontal_sr", "touches": 1, "price_ref": 10.0}, "1d", **common_kw)
     hsr_2 = _score_key_level({"type": "horizontal_sr", "touches": 2, "price_ref": 10.0}, "1d", **common_kw)
+    hsr_3 = _score_key_level({"type": "horizontal_sr", "touches": 3, "price_ref": 10.0}, "1d", **common_kw)
     hsr_4 = _score_key_level({"type": "horizontal_sr", "touches": 4, "price_ref": 10.0}, "1d", **common_kw)
-    assert hsr_1 is not None and hsr_2 is not None and hsr_4 is not None
-    assert hsr_4[0] > hsr_2[0] > hsr_1[0]
+    assert hsr_1 is not None and hsr_2 is not None and hsr_3 is not None and hsr_4 is not None
+    assert hsr_1[0] == pytest.approx(1.5, abs=1e-6)
+    assert hsr_2[0] == pytest.approx(2.0, abs=1e-6)
+    assert hsr_3[0] == pytest.approx(3.0, abs=1e-6)
+    assert hsr_4[0] == pytest.approx(4.0, abs=1e-6)
+    assert "3触×1.50" in hsr_3[1] and "4触×2.00" in hsr_4[1]
 
     tl_2 = _score_key_level({"type": "trendline", "touches": 2, "bars_span": 15, "price_ref": 10.0}, "1d", **common_kw)
-    tl_4 = _score_key_level({"type": "trendline", "touches": 4, "bars_span": 15, "price_ref": 10.0}, "1d", **common_kw)
-    assert tl_2 is not None and tl_4 is not None
-    assert tl_4[0] > tl_2[0]
+    tl_3 = _score_key_level({"type": "trendline", "touches": 3, "bars_span": 15, "price_ref": 10.0}, "1d", **common_kw)
+    tl_4_long = _score_key_level({"type": "trendline", "touches": 4, "bars_span": 35, "price_ref": 10.0}, "1d", **common_kw)
+    assert tl_2 is not None and tl_3 is not None and tl_4_long is not None
+    assert tl_2[0] == pytest.approx(2.0, abs=1e-6)
+    assert tl_3[0] == pytest.approx(3.0, abs=1e-6)
+    assert tl_4_long[0] == pytest.approx(5.0, abs=1e-6)  # (2.0 + 0.5) * 2.0
+    assert "4触×2.00" in tl_4_long[1]
 
-    # 2. Longer consolidation_zone (bars_count >= 30) > shorter platform (bars_count < 15)
-    zone_short = _score_key_level({"type": "consolidation_zone", "bars_count": 10, "touches": 4, "price_ref": 10.0}, "1d", **common_kw)
-    zone_long = _score_key_level({"type": "consolidation_zone", "bars_count": 35, "touches": 4, "price_ref": 10.0}, "1d", **common_kw)
-    assert zone_short is not None and zone_long is not None
-    assert zone_long[0] > zone_short[0]
+    pu_2 = _score_key_level({"type": "pattern_upper", "touches": 2, "status": "ongoing", "price_ref": 10.0}, "1d", **common_kw)
+    pu_3 = _score_key_level({"type": "pattern_upper", "touches": 3, "status": "ongoing", "price_ref": 10.0}, "1d", **common_kw)
+    pl_4 = _score_key_level({"type": "pattern_lower", "touches": 4, "status": "ongoing", "price_ref": 10.0}, "1d", **common_kw)
+    assert pu_2 is not None and pu_3 is not None and pl_4 is not None
+    assert pu_2[0] == pytest.approx(3.3, abs=1e-6)
+    assert pu_3[0] == pytest.approx(4.95, abs=1e-6)
+    assert pl_4[0] == pytest.approx(6.6, abs=1e-6)
+    assert "3触×1.50" in pu_3[1] and "4触×2.00" in pl_4[1]
+
+    # 1b. Interaction multiplier: only fakeout=1.50, others=1.00
+    fo_kw = dict(common_kw, interaction="fakeout")
+    br_kw = dict(common_kw, interaction="breakout_retest")
+    bo_kw = dict(common_kw, interaction="breakout")
+    hsr_fo = _score_key_level({"type": "horizontal_sr", "touches": 2, "price_ref": 10.0}, "1d", **fo_kw)
+    hsr_br = _score_key_level({"type": "horizontal_sr", "touches": 2, "price_ref": 10.0}, "1d", **br_kw)
+    hsr_bo = _score_key_level({"type": "horizontal_sr", "touches": 2, "price_ref": 10.0}, "1d", **bo_kw)
+    assert hsr_fo is not None and hsr_br is not None and hsr_bo is not None
+    assert hsr_fo[0] == pytest.approx(3.0, abs=1e-6)
+    assert hsr_br[0] == pytest.approx(2.0, abs=1e-6)
+    assert hsr_bo[0] == pytest.approx(2.0, abs=1e-6)
+
+    # 2. consolidation_zone is display-only and must return None from _score_key_level
+    assert _score_key_level({"type": "consolidation_zone", "bars_count": 35, "touches": 4, "price_ref": 10.0}, "1d", **common_kw) is None
 
     # 3. vp_poc only scores on 1w (never 1M/1d/1h)
     vp_lv = {"type": "vp_poc", "price_ref": 10.0}

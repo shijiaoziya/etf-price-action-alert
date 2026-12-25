@@ -594,26 +594,39 @@ def _build_schema_dict(total_count: int = 223) -> dict[str, Any]:
             "watchlist": "data/watchlist.json",
         },
         "interactions": {
-            "fakeout": {"priority": 4, "mult": 1.30, "label": "假突破", "meaning": "刺穿关键位后迅速收回，常对应破底翻或假突破反转"},
-            "breakout_retest": {"priority": 3, "mult": 1.25, "label": "突破回踩", "meaning": "突破关键位后回踩确认，右侧高胜率结构"},
-            "breakout": {"priority": 2, "mult": 1.15, "label": "突破", "meaning": "近期刚突破关键位"},
+            "fakeout": {"priority": 4, "mult": 1.50, "label": "假突破", "meaning": "刺穿关键位后迅速收回，常对应破底翻或假突破反转"},
+            "breakout_retest": {"priority": 3, "mult": 1.00, "label": "突破回踩", "meaning": "突破关键位后回踩确认，右侧高胜率结构"},
+            "breakout": {"priority": 2, "mult": 1.00, "label": "突破", "meaning": "近期刚突破关键位"},
             "approaching": {"priority": 1, "mult": 1.00, "label": "即将到达", "meaning": "现价处于 proximity_threshold 内贴近关键位"},
             "none": {"priority": 0, "mult": 1.00, "label": "无近价交互", "meaning": "当前未贴近任何关键位（半空中）"},
         },
         "six_tier_scoring": {
             "tier_1_patterns": {
                 "pattern_neckline": {"base": 3.5, "cap": 5.0, "bonuses": ["ongoing +1.0", "triple/head_shoulders +0.5"]},
-                "pattern_upper_lower": {"base": 2.5, "cap": 4.0, "bonuses": ["ongoing +0.8", "touches>=5 +0.7"]},
+                "pattern_upper_lower": {
+                    "base": 2.5,
+                    "cap": 3.3,
+                    "bonuses": ["ongoing +0.8"],
+                    "touch_mult": "1.0 + 0.5 * max(0, touches - 2)",
+                },
                 "pattern_top_bottom": {"base": 2.5, "cap": 3.5, "bonuses": ["ongoing +1.0"]},
                 "pattern_measured_move_or_origin": {"base": 2.0, "cap": 2.5, "bonuses": ["ongoing +0.5"]},
             },
             "tier_2_platforms_sr": {
-                "consolidation_zone": {"base": 2.5, "cap": 5.0, "bonuses": ["+0.5 per 15 bars (max +2.0)", "touches>=5 +0.5"]},
-                "horizontal_sr_multi": {"base": 2.0, "cap": 4.4, "bonuses": ["+0.8 per extra touch above 2 (max +2.4)"]},
+                "horizontal_sr_multi": {
+                    "base": 2.0,
+                    "cap": 2.0,
+                    "touch_mult": "1.0 + 0.5 * max(0, touches - 2)",
+                },
                 "horizontal_sr_single": {"base": 1.5, "cap": 2.0, "bonuses": ["trend_extreme +0.5"]},
             },
             "tier_3_trendline": {
-                "trendline": {"base": 2.0, "cap": 4.9, "bonuses": ["+0.8 per extra touch above 2 (max +2.4)", "span>=30bars +0.5"]},
+                "trendline": {
+                    "base": 2.0,
+                    "cap": 2.5,
+                    "bonuses": ["span>=30bars +0.5"],
+                    "touch_mult": "1.0 + 0.5 * max(0, touches - 2)",
+                },
             },
             "tier_4_volume_gaps": {
                 "vp_poc_1w": {"base": 2.2, "cap": 2.5, "bonuses": ["near VA edge +0.3"]},
@@ -624,8 +637,8 @@ def _build_schema_dict(total_count: int = 223) -> dict[str, Any]:
                 "fib_levels": {"base": 0.8, "cap": 1.0, "bonuses": ["0.500/0.618 +0.2"]},
                 "ma_levels": {"base": 0.5, "cap": 1.0, "bonuses": ["period>=60 +0.5"]},
             },
-            "excluded_from_scoring": ["climax_day", "candle_pattern"],
-            "formula": "single_score = round(min(base + bonus, cap) * INTERACTION_MULT[interaction] * tightness_mult(dist, prox), 2)",
+            "excluded_from_scoring": ["climax_day", "candle_pattern", "consolidation_zone"],
+            "formula": "single_score = round(min(base + bonus, cap) * touch_mult * INTERACTION_MULT[interaction] * tightness_mult(dist, prox), 2)  # touch_mult = 1.0 + 0.5 * max(0, touches - 2) for multi-touch horizontal_sr, trendline, pattern_upper, pattern_lower; consolidation_zone is display-only",
         },
         "shared_vp_tuple3": {
             "format": "tuple3",

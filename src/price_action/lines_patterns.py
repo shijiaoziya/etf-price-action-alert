@@ -785,6 +785,8 @@ def detect_triangles_wedges_channels(
             "neckline_price": round(float(d_end), 4),
             "measured_move_price": round(float(measured), 4),
             "touches": len(win),
+            "upper_touches": len(u_conf),
+            "lower_touches": len(d_conf),
             "priority": (1.6 if is_live else 0.8) + 0.1 * min(len(win) - 5, 3),
         }
         if break_idx is not None:
@@ -2010,6 +2012,7 @@ def detect_classic_patterns(
                     "price_ref": pat["top_bottom_price"],
                     "price_low": pat["top_bottom_price"],
                     "price_high": pat["top_bottom_price"],
+                    "touches": int(pat.get("upper_touches") or 2),
                     "start_ts": pat["upper_points"][0]["ts"],
                     "end_ts": pat["upper_points"][-1]["ts"],
                 }
@@ -2029,6 +2032,7 @@ def detect_classic_patterns(
                     "price_ref": pat["neckline_price"],
                     "price_low": pat["neckline_price"],
                     "price_high": pat["neckline_price"],
+                    "touches": int(pat.get("lower_touches") or 2),
                     "start_ts": pat["lower_points"][0]["ts"],
                     "end_ts": pat["lower_points"][-1]["ts"],
                 }

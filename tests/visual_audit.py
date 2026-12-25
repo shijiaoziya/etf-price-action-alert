@@ -1047,7 +1047,9 @@ def run_audit() -> dict[str, Any]:
             sector_best_sym = next(
                 str(it["id"])
                 for it in pool_sector
-                if (it.get("best_etf") or {}).get("id") and it.get("dedup_keep", True) is not False
+                if (it.get("best_etf") or {}).get("id")
+                and (it.get("best_etf") or {}).get("in_pool", True) is not False
+                and it.get("dedup_keep", True) is not False
             )
             for src_board, src_sym, src_map in (
                 ("sector", sector_best_sym, sector_by_id),

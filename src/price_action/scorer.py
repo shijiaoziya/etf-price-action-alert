@@ -53,15 +53,17 @@ INTERACTION_LABELS_CN = {
     "none": "无近价交互",
 }
 
+# 2026-12-25: 仅假突破（插针）保留 1.50x 乘子，其余交互统一为 1.00x。
 INTERACTION_MULT = {
-    "fakeout": 1.30,
-    "breakout_retest": 1.25,
-    "breakout": 1.15,
+    "fakeout": 1.50,
+    "breakout_retest": 1.00,
+    "breakout": 1.00,
     "approaching": 1.00,
     "none": 1.00,
 }
 
-NON_SCORING_LEVEL_TYPES = {"climax_day", "candle_pattern"}
+# 2026-12-25: consolidation_zone（前期中枢）仅作图面展示，不参与关键度计分。
+NON_SCORING_LEVEL_TYPES = {"climax_day", "candle_pattern", "consolidation_zone"}
 
 # 2026-12-13: 4 个级别 (1M/1w/1d/1h) 各自独立计算浮点关键度分值，total_score 默认 1w + 1d 等权求和。
 DISPLAY_ONLY_TIMEFRAMES: set[str] = set()
@@ -133,6 +135,8 @@ def _score_key_level(
     base = 0.0
     bonus = 0.0
     cap = 0.0
+    touch_mult = 1.0
+    touches_for_reason: int | None = None
     parts: list[str] = []
     category_tag = "normal"
 
@@ -151,7 +155,7 @@ def _score_key_level(
         status = str((pat or lv).get("status", "ongoing"))
         is_ongoing = status == "ongoing"
         pat_type = str((pat or lv).get("pattern_type", ""))
-        touches = int((pat or lv).get("touches") or lv.get("touches") or 0)
+        touches = int(lv.get("touches") or (pat or {}).get("touches") or 0)
 
         if lv_type == "pattern_neckline":
             base, cap = 3.5, 5.0
@@ -175,38 +179,23 @@ def _score_key_level(
                 bonus += 0.5
                 parts.append("进行中+0.5")
         else:  # pattern_upper / pattern_lower
-            base, cap = 2.5, 4.0
+            base, cap = 2.5, 3.3
             parts.append("形态上下沿基础2.5")
             if is_ongoing:
                 bonus += 0.8
                 parts.append("进行中+0.8")
-            if touches >= 5:
-                bonus += 0.7
-                parts.append(f"{touches}触+0.7")
+            touches_eff = max(2, touches) if touches > 0 else 2
+            touch_mult = 1.0 + 0.5 * max(0, touches_eff - 2)
+            touches_for_reason = touches_eff
 
-    # Tier 2: Platforms & Horizontal S/R
-    elif lv_type == "consolidation_zone":
-        base, cap = 2.5, 5.0
-        bars_count = int(lv.get("bars_count") or 0)
-        touches = int(lv.get("touches") or 0)
-        parts.append("中枢平台基础2.5")
-        dur_bonus = min(2.0, 0.5 * (bars_count // 15))
-        if dur_bonus > 0:
-            bonus += dur_bonus
-            parts.append(f"{bars_count}bar+{dur_bonus:.1f}")
-        if touches >= 5:
-            bonus += 0.5
-            parts.append(f"{touches}触+0.5")
-
+    # Tier 2: Horizontal S/R (consolidation_zone excluded via NON_SCORING_LEVEL_TYPES)
     elif lv_type == "horizontal_sr":
         touches = int(lv.get("touches") or 0)
         if touches >= 2:
-            base, cap = 2.0, 4.4
+            base, cap = 2.0, 2.0
             parts.append("水平S/R基础2.0")
-            t_bonus = min(2.4, 0.8 * max(0, touches - 2))
-            if t_bonus > 0:
-                bonus += t_bonus
-                parts.append(f"{touches}触+{t_bonus:.1f}")
+            touch_mult = 1.0 + 0.5 * max(0, touches - 2)
+            touches_for_reason = touches
         else:
             base, cap = 1.5, 2.0
             parts.append("前高/前低基础1.5")
@@ -221,13 +210,9 @@ def _score_key_level(
 
     # Tier 3: Trendlines
     elif lv_type == "trendline":
-        base, cap = 2.0, 4.9
+        base, cap = 2.0, 2.5
         touches = int(lv.get("touches") or 0)
         parts.append("趋势斜线基础2.0")
-        t_bonus = min(2.4, 0.8 * max(0, touches - 2))
-        if t_bonus > 0:
-            bonus += t_bonus
-            parts.append(f"{touches}触+{t_bonus:.1f}")
         bars_span = lv.get("bars_span")
         if bars_span is None and tf_ts_list and lv.get("start_ts") is not None and lv.get("end_ts") is not None:
             s_ts, e_ts = int(lv["start_ts"]), int(lv["end_ts"])
@@ -235,6 +220,9 @@ def _score_key_level(
         if int(bars_span or 0) >= 30:
             bonus += 0.5
             parts.append(f"跨{int(bars_span)}bar+0.5")
+        touches_eff = max(2, touches) if touches > 0 else 2
+        touch_mult = 1.0 + 0.5 * max(0, touches_eff - 2)
+        touches_for_reason = touches_eff
 
     # Tier 4: Volume & Gaps (climax_bars are scored separately)
     elif lv_type == "gap":
@@ -293,8 +281,9 @@ def _score_key_level(
         return None
 
     raw_base = min(base + bonus, cap)
-    single_score = round(raw_base * inter_mult * tight_mult, 2)
-    reason = f"{'+'.join(parts)}(封顶{raw_base:.2f})，{inter_cn}×{inter_mult:.2f}，贴近度×{tight_mult:.2f} → {single_score:.2f}分"
+    single_score = round(raw_base * touch_mult * inter_mult * tight_mult, 2)
+    touch_seg = f"，{touches_for_reason}触×{touch_mult:.2f}" if touches_for_reason is not None else ""
+    reason = f"{'+'.join(parts)}(封顶{raw_base:.2f}){touch_seg}，{inter_cn}×{inter_mult:.2f}，贴近度×{tight_mult:.2f} → {single_score:.2f}分"
     return single_score, reason, category_tag
 
 
