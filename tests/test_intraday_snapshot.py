@@ -1069,4 +1069,89 @@ def test_ths_industry_daily_incremental_skip_self_heal_and_preserve_on_502(
     assert len(df[df["timestamp"].dt.year == cur_year]) == len(dates_cur)
 
 
+def test_ths_seed_merges_and_skips_redundant_year_fetches(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    """Verify bundled THS seed fills missing years and skips {latest_year}.js when existing_1d + last.js is continuous."""
+    monkeypatch.setattr(fetcher.time, "sleep", lambda *_: None)
+
+    cur_year = datetime.now(ZoneInfo("Asia/Shanghai")).year
+    prev_year = cur_year - 1
+    dates_prev = list(pd.bdate_range(f"{prev_year}-01-02", f"{prev_year}-12-31"))[:242]
+    dates_cur_full = list(pd.bdate_range(f"{cur_year}-01-02", periods=160))
+    # Seed covers prev_year completely + cur_year up to bar 100
+    seed_dates = dates_prev + dates_cur_full[:100]
+    seed_rows = [
+        (dt.strftime("%Y-%m-%d"), 1000.0, 1010.0, 990.0, 1005.0, 50000.0)
+        for dt in seed_dates
+    ]
+    seed_df = _make_1d_df(seed_rows, symbol="sec_ths881273")
+    other_df = _make_1d_df(
+        [(f"{prev_year}-01-02", 500.0, 510.0, 490.0, 505.0, 10000.0)],
+        symbol="sec_ths881121",
+    )
+    seed_path = tmp_path / "ths_sector_seed_1d.parquet"
+    pd.concat([seed_df, other_df], ignore_index=True).to_parquet(seed_path, index=False, compression="zstd")
+
+    monkeypatch.setattr(fetcher, "DEFAULT_THS_SEED_PATH", seed_path)
+    fetcher._THS_SEED_CACHE.pop(seed_path.resolve(), None)
+
+    # Local cache only has a few recent bars (e.g. bar 100..110 with updated close=1050)
+    cache_dir = tmp_path / "cache"
+    local_existing = _make_1d_df(
+        [
+            (dt.strftime("%Y-%m-%d"), 1040.0, 1060.0, 1030.0, 1050.0, 60000.0)
+            for dt in dates_cur_full[95:110]
+        ],
+        symbol="sec_ths881273",
+    )
+    fetcher.save_ohlcv(local_existing, "sec_ths881273", "1d", cache_dir=cache_dir)
+
+    def _fmt_data(dts: list[pd.Timestamp], close_val: float) -> str:
+        return ";".join(
+            f"{dt.strftime('%Y%m%d')},1000,1010,990,{close_val},50000,100000" for dt in dts
+        )
+
+    requested_urls: list[str] = []
+
+    def fake_jsonp(url: str, timeout: int = 15, retries: int = 5) -> dict:
+        requested_urls.append(url)
+        if "last.js" in url:
+            return {
+                "year": {
+                    str(prev_year): len(dates_prev),
+                    str(cur_year): len(dates_cur_full),
+                },
+                # last.js covers recent ~140 bars (bar 20..160), overlapping seed+existing
+                "data": _fmt_data(dates_cur_full[20:], 1200.0),
+            }
+        if "today.js" in url:
+            return {}
+        raise AssertionError(f"Redundant yearly URL requested: {url}")
+
+    monkeypatch.setattr(fetcher, "_request_ths_jsonp", fake_jsonp)
+
+    res = fetcher.process_one_item(
+        {"id": "sec_ths881273", "symbol": "sec_ths881273", "code": "881273", "source": "ths", "board": "sector"},
+        start_date="1990-01-01",
+        cache_dir=cache_dir,
+        hourly_bars=320,
+        timeout=15,
+        retries=2,
+        full_history=False,
+        intraday=False,
+    )
+    assert res["error"] is None
+    assert not any(f"/{prev_year}.js" in u for u in requested_urls)
+    assert not any(f"/{cur_year}.js" in u for u in requested_urls)
+
+    saved_1d = fetcher.load_ohlcv("sec_ths881273", "1d", cache_dir=cache_dir)
+    assert saved_1d is not None
+    assert len(saved_1d) == len(dates_prev) + len(dates_cur_full)
+    # Existing local cache bar (bar 95) preserved over seed before last.js, and last.js updates bar 159
+    assert saved_1d["close"].iloc[-1] == pytest.approx(1200.0)
+
+
+
 

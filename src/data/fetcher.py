@@ -42,11 +42,14 @@ THS_KLINE_LAST_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/last.js"
 THS_KLINE_TODAY_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/today.js"
 THS_KLINE_YEAR_URL = "https://d.10jqka.com.cn/v4/line/bk_{ths_code}/01/{year}.js"
 DEFAULT_HISTORY_START = "1990-01-01"
+DEFAULT_THS_SEED_PATH = ROOT_DIR / "data" / "ths_sector_seed_1d.parquet"
 
 _thread_local = threading.local()
 _backfill_lock = threading.Lock()
 _ths_v_lock = threading.Lock()
+_ths_seed_lock = threading.Lock()
 _BACKFILL_DONE_CACHE: dict[Path, set[str]] = {}
+_THS_SEED_CACHE: dict[Path, dict[str, pd.DataFrame]] = {}
 
 
 def _get_session() -> requests.Session:
@@ -1098,6 +1101,33 @@ def _parse_ths_kline_data(data_str: str, cache_id: str) -> list[dict[str, Any]]:
     return records
 
 
+def _load_ths_seed_1d(
+    cache_id: str,
+    seed_path: Path | None = None,
+) -> pd.DataFrame:
+    """Thread-safely load and cache bundled THS 1d historical seed grouped by symbol."""
+    # 2026-12-25: 定案——同花顺 90 行业历史底库只读一次按 symbol 分组缓存，避免冷启动 90 行业全量重拉历史年触发 403/502
+    resolved = Path(seed_path if seed_path is not None else DEFAULT_THS_SEED_PATH).resolve()
+    with _ths_seed_lock:
+        grouped = _THS_SEED_CACHE.get(resolved)
+        if grouped is None:
+            grouped = {}
+            if resolved.exists():
+                try:
+                    seed_df = pd.read_parquet(resolved)
+                    if not seed_df.empty and "symbol" in seed_df.columns:
+                        seed_df = seed_df[CANONICAL_COLUMNS].copy()
+                        seed_df["timestamp"] = pd.to_datetime(seed_df["timestamp"], errors="coerce")
+                        seed_df = seed_df.dropna(subset=["timestamp"])
+                        for sym, grp in seed_df.groupby("symbol", sort=False):
+                            grouped[str(sym)] = grp.sort_values("timestamp", kind="mergesort").reset_index(drop=True)
+                except Exception as exc:
+                    logger.warning("Failed to load THS seed %s: %s", resolved, exc)
+            _THS_SEED_CACHE[resolved] = grouped
+        hit = grouped.get(cache_id)
+        return hit.copy() if hit is not None else pd.DataFrame(columns=CANONICAL_COLUMNS)
+
+
 def fetch_ths_industry_daily(
     ths_code: str,
     cache_id: str,
@@ -1106,7 +1136,7 @@ def fetch_ths_industry_daily(
     retries: int = 5,
 ) -> pd.DataFrame:
     """Fetch daily OHLCV + amount for a THS industry index with incremental year skipping & 502 preservation."""
-    # 2026-12-25: 定案——同花顺行业日线增量跳过完整历史年、残缺年自愈、502 保留旧缓存并集去重，防止断年跳空与历史被抹除
+    # 2026-12-25: 定案——同花顺行业日线先解析 last.js 并与 existing_1d 合并统计每年覆盖度（含当年），连续则跳过 {yr}.js，残缺年低并发礼貌补拉
     cols_with_amt = CANONICAL_COLUMNS + ["amount"]
 
     try:
@@ -1128,6 +1158,12 @@ def fetch_ths_industry_daily(
                 return preserved[cols_with_amt].reset_index(drop=True)
         raise
 
+    last_records: list[dict[str, Any]] = (
+        _parse_ths_kline_data(str(last_payload["data"]), cache_id)
+        if last_payload.get("data")
+        else []
+    )
+
     years_raw = last_payload.get("year")
     expected_by_year: dict[str, int | None] = {}
     if isinstance(years_raw, dict):
@@ -1143,18 +1179,14 @@ def fetch_ths_industry_daily(
     else:
         years = []
 
-    cached_by_year: dict[str, tuple[int, int]] = {}
     existing_records: list[dict[str, Any]] = []
+    existing_ts_list: list[pd.Timestamp] = []
     if existing_1d is not None and not existing_1d.empty:
         ex_df = existing_1d.copy()
         ex_df["timestamp"] = pd.to_datetime(ex_df["timestamp"], errors="coerce")
         ex_df = ex_df.dropna(subset=["timestamp"]).sort_values("timestamp", kind="mergesort")
         if not ex_df.empty:
-            for yr_val, grp in ex_df.groupby(ex_df["timestamp"].dt.year.astype(str)):
-                ts_vals = grp["timestamp"].drop_duplicates().sort_values()
-                cnt = int(len(ts_vals))
-                max_gap = int(ts_vals.diff().dt.days.max()) if cnt >= 2 else 999
-                cached_by_year[str(yr_val)] = (cnt, max_gap)
+            existing_ts_list = list(ex_df["timestamp"].drop_duplicates().sort_values())
             has_amt = "amount" in ex_df.columns
             for row in ex_df.itertuples(index=False):
                 existing_records.append(
@@ -1170,21 +1202,53 @@ def fetch_ths_industry_daily(
                     }
                 )
 
+    last_ts_list = [pd.Timestamp(r["timestamp"]) for r in last_records if r.get("timestamp") is not None]
+    existing_by_year: dict[str, pd.DatetimeIndex] = {}
+    if existing_ts_list:
+        ex_idx = pd.DatetimeIndex(existing_ts_list).unique().sort_values()
+        for yr_val in ex_idx.year.unique():
+            existing_by_year[str(yr_val)] = ex_idx[ex_idx.year == yr_val]
+
+    last_by_year: dict[str, pd.DatetimeIndex] = {}
+    if last_ts_list:
+        la_idx = pd.DatetimeIndex(last_ts_list).unique().sort_values()
+        for yr_val in la_idx.year.unique():
+            last_by_year[str(yr_val)] = la_idx[la_idx.year == yr_val]
+
+    merged_all_ts = pd.DatetimeIndex(existing_ts_list + last_ts_list).unique().sort_values()
+    merged_by_year: dict[str, pd.DatetimeIndex] = {}
+    for yr_val in merged_all_ts.year.unique():
+        merged_by_year[str(yr_val)] = merged_all_ts[merged_all_ts.year == yr_val]
+
     current_year = str(datetime.now(ZoneInfo("Asia/Shanghai")).year)
+    latest_year = years[-1] if years else current_year
     fetched_records: list[dict[str, Any]] = []
     for yr in years:
         exp_cnt = expected_by_year.get(yr)
-        cached_cnt, cached_gap = cached_by_year.get(yr, (0, 999))
-        is_complete_hist = (
-            yr != current_year
-            and cached_cnt > 0
-            and cached_gap <= 30
-            and (exp_cnt is None or cached_cnt >= exp_cnt)
-        )
-        if is_complete_hist:
+        yr_ts = merged_by_year.get(yr, pd.DatetimeIndex([]))
+        cnt = int(len(yr_ts))
+        max_gap = int(yr_ts.to_series().diff().dt.days.max()) if cnt >= 2 else (0 if cnt == 1 else 999)
+
+        if yr == latest_year:
+            prev_ts = merged_all_ts[merged_all_ts < pd.Timestamp(f"{yr}-01-01")]
+            anchor_ts = prev_ts[-1] if len(prev_ts) > 0 else pd.Timestamp(f"{yr}-01-01")
+            head_gap = int((yr_ts[0] - anchor_ts).days) if cnt > 0 else 999
+            ex_yr = existing_by_year.get(yr, pd.DatetimeIndex([]))
+            la_yr = last_by_year.get(yr, pd.DatetimeIndex([]))
+            has_overlap = len(ex_yr) > 0 and len(la_yr) > 0 and ex_yr.max() >= la_yr.min()
+            enough_bars = exp_cnt is None or cnt >= int(exp_cnt * 0.9)
+            is_complete = cnt > 0 and head_gap <= 30 and max_gap <= 30 and (enough_bars or has_overlap)
+        else:
+            is_complete = (
+                cnt > 0
+                and (cnt >= 2 and max_gap <= 30 or cnt == 1 and exp_cnt == 1)
+                and (exp_cnt is None or cnt >= exp_cnt)
+            )
+
+        if is_complete:
             continue
 
-        time.sleep(0.18)
+        time.sleep(0.5)
         try:
             yr_payload = _request_ths_jsonp(
                 THS_KLINE_YEAR_URL.format(ths_code=ths_code, year=yr),
@@ -1196,8 +1260,8 @@ def fetch_ths_industry_daily(
         except Exception as exc:
             logger.warning("THS year %s unavailable for %s (%s): %s", yr, cache_id, ths_code, exc)
 
-    if last_payload.get("data"):
-        fetched_records.extend(_parse_ths_kline_data(str(last_payload["data"]), cache_id))
+    if last_records:
+        fetched_records.extend(last_records)
 
     existing_max_ts = max(
         (pd.Timestamp(r["timestamp"]) for r in (existing_records + fetched_records)),
@@ -1582,6 +1646,22 @@ def process_one_item(
                 or item.get("ths_code")
                 or str(cache_id).removeprefix("sec_ths")
             )
+            seed_1d = _load_ths_seed_1d(cache_id)
+            if not seed_1d.empty:
+                if existing_1d is not None and not existing_1d.empty:
+                    merged_seed = pd.concat(
+                        [seed_1d[CANONICAL_COLUMNS], existing_1d[CANONICAL_COLUMNS]],
+                        ignore_index=True,
+                    )
+                    merged_seed["timestamp"] = pd.to_datetime(merged_seed["timestamp"], errors="coerce")
+                    existing_1d = (
+                        merged_seed.dropna(subset=["timestamp"])
+                        .sort_values("timestamp", kind="mergesort")
+                        .drop_duplicates(subset=["timestamp"], keep="last")
+                        .reset_index(drop=True)
+                    )
+                else:
+                    existing_1d = seed_1d[CANONICAL_COLUMNS].copy()
             if intraday:
                 df_1d_full = fetch_ths_industry_intraday(
                     ths_code,
@@ -1794,9 +1874,9 @@ def _fetch_items_concurrently(
     hourly_bars = int(pag_cfg.get("hourly_fetch_bars", 320))
     resolved_cache_dir = Path(cache_dir) if cache_dir is not None else (ROOT_DIR / ds_cfg.get("cache", {}).get("dir", "data/cache"))
     concurrency = int(max_workers) if max_workers is not None else int(ds_cfg.get("concurrency", 6))
-    # 2026-12-25: 定案——同花顺行业（sector / source=ths）并发上限压到 min(concurrency, 3) 避免打爆同花顺接口导致 502
+    # 2026-12-25: 定案——同花顺行业（sector / source=ths）并发上限压到 min(concurrency, 2) + 礼貌间隔避免触发 403/502
     if any(str(item.get("board", "")) == "sector" or str(item.get("source", "")) == "ths" for item in items):
-        concurrency = min(concurrency, 3)
+        concurrency = min(concurrency, 2)
     timeout = int(ds_cfg.get("timeout_seconds", 15))
     retries = int(ds_cfg.get("retry_count", 3))
 
